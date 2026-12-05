@@ -1,0 +1,57 @@
+{
+  "version": 5,
+  "next_id": 4,
+  "symmetry": false,
+  "segments": 32,
+  "rings": 24,
+  "generation": {
+    "mode": "fused",
+    "cell_size": 0.07,
+    "blend": 0.04,
+    "refine": true
+  },
+  "points": [
+    {
+      "id": 1,
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "radius": 0.85,
+      "width": 3.4,
+      "depth": 1,
+      "color": [
+        0.15,
+        0.55,
+        0.95
+      ]
+    },
+    {
+      "id": 2,
+      "position": [
+        -0.75,
+        0,
+        0
+      ],
+      "radius": 0.24,
+      "width": 0.48,
+      "depth": 2.2,
+      "negative": true,
+      "blend": 0.3
+    },
+    {
+      "id": 3,
+      "position": [
+        0.75,
+        0,
+        0
+      ],
+      "radius": 0.24,
+      "width": 0.48,
+      "depth": 2.2,
+      "negative": true
+    }
+  ],
+  "edges": []
+}

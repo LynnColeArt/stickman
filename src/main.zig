@@ -1,0 +1,60 @@
+const std = @import("std");
+const core = @import("core");
+const ui = @import("ui.zig");
+const view = @import("viewport.zig");
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.gpa;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 1) return ui.run(a, init.io);
+    if (std.mem.eql(u8, args[1], "--help")) {
+        std.debug.print("Stick Man\n  stick-man                 Open the native editor\n  stick-man --demo DIR      Write a demo project, GLB and preview\n  stick-man --carved-demo DIR  Write an elliptical form with a subtractive branch\n  stick-man --colored-demo DIR  Write two colored objects and a cutter\n  stick-man --export PROJECT GLB\n  stick-man --render PROJECT PNG\n  stick-man --mesh PROJECT JSON\n  stick-man --ui-smoke DIR  Exercise native editor and capture its window\n", .{});
+        return;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--ui-smoke")) return ui.smoke(a, init.io, args[2]);
+    if (args.len == 3 and (std.mem.eql(u8, args[1], "--demo") or std.mem.eql(u8, args[1], "--carved-demo") or std.mem.eql(u8, args[1], "--colored-demo"))) {
+        const doc = if (std.mem.eql(u8, args[1], "--colored-demo")) core.document.Document.coloredDemo() else if (std.mem.eql(u8, args[1], "--carved-demo")) core.document.Document.carvedDemo() else core.document.Document.figure();
+        try std.Io.Dir.cwd().createDirPath(init.io, args[2]);
+        const project = try std.fs.path.join(a, &.{ args[2], "figure.stick.json" });
+        defer a.free(project);
+        const glb = try std.fs.path.join(a, &.{ args[2], "figure.glb" });
+        defer a.free(glb);
+        const png = try std.fs.path.join(a, &.{ args[2], "figure.png" });
+        defer a.free(png);
+        const bytes = try doc.encode(a);
+        defer a.free(bytes);
+        try ui.atomicWrite(a, init.io, project, bytes);
+        try exportFile(a, init.io, doc, glb);
+        var mesh = try core.generation.generate(a, .{ .document = doc });
+        defer mesh.deinit(a);
+        const path = try a.dupeZ(u8, png);
+        defer a.free(path);
+        try view.png(a, path, doc, mesh);
+        return;
+    }
+    if (args.len != 4) return error.InvalidArguments;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], a, .limited(1024 * 1024));
+    defer a.free(bytes);
+    var doc = try core.document.Document.decode(a, bytes);
+    const reference_mesh = std.mem.eql(u8, args[1], "--reference-mesh");
+    if (reference_mesh) doc.generation.mode = .ordinary;
+    if (std.mem.eql(u8, args[1], "--export")) return exportFile(a, init.io, doc, args[3]);
+    var mesh = if (reference_mesh) try core.generation.referenceMesh(a, doc) else try core.generation.generate(a, .{ .document = doc });
+    defer mesh.deinit(a);
+    if (std.mem.eql(u8, args[1], "--render") or std.mem.eql(u8, args[1], "--render-raw")) {
+        const path = try a.dupeZ(u8, args[3]);
+        defer a.free(path);
+        return view.pngWithSamples(a, path, doc, mesh, if (std.mem.eql(u8, args[1], "--render-raw")) 1 else 2);
+    }
+    if (reference_mesh or std.mem.eql(u8, args[1], "--mesh")) {
+        const encoded = try std.json.Stringify.valueAlloc(a, .{ .positions = mesh.positions, .normals = mesh.normals, .indices = mesh.indices, .colors = mesh.colors }, .{});
+        defer a.free(encoded);
+        return ui.atomicWrite(a, init.io, args[3], encoded);
+    }
+    return error.InvalidArguments;
+}
+fn exportFile(a: std.mem.Allocator, io: std.Io, doc: core.document.Document, path: []const u8) !void {
+    const bytes = try core.exportGlb(a, doc);
+    defer a.free(bytes);
+    try ui.atomicWrite(a, io, path, bytes);
+}

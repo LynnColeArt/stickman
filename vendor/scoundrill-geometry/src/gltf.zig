@@ -1,0 +1,877 @@
+//! Closed native glTF2 triangle/skin/morph interchange profile. Embedded buffers
+//! only. Unknown semantics are rejected by the typed reader, never discarded.
+const std = @import("std");
+const g = @import("root.zig");
+const A = std.mem.Allocator;
+const V = std.json.Value;
+pub const Shape = struct { name: []const u8, deltas: []const g.Vec3, context: ?g.corrective.Context = null, revision: ?u64 = null };
+const ShapeContext = struct { context: g.corrective.Context, revision: u64 };
+pub const Skeleton = struct { parents: []const ?u32, rest_local: []const g.math.Mat4, inverse_bind: ?[]const g.math.Mat4 = null, root: ?u32 = null, name: ?[]const u8 = null };
+pub const Asset = struct { schema_version: u32 = 1, mesh: g.Mesh, shapes: []const Shape = &.{}, skeleton: ?Skeleton = null, name: []const u8 = "mesh", node_name: ?[]const u8 = null, scene_name: ?[]const u8 = null, shape_weights: []const f32 = &.{}, color_attribute: ?[]const u8 = null, tangent_attribute: ?[]const u8 = null };
+pub const Owned = struct {
+    arena: std.heap.ArenaAllocator,
+    asset: Asset,
+    pub fn deinit(self: *Owned) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+const Buffer = struct { byteLength: usize, uri: ?[]const u8 = null };
+const View = struct { buffer: usize, byteOffset: usize = 0, byteLength: usize, byteStride: ?usize = null, target: ?u32 = null };
+const Accessor = struct { bufferView: usize, byteOffset: usize = 0, componentType: u32, count: usize, type: []const u8, normalized: bool = false, min: ?[]const f64 = null, max: ?[]const f64 = null };
+const Attributes = struct { POSITION: usize, NORMAL: ?usize = null, TANGENT: ?usize = null, TEXCOORD_0: ?usize = null, COLOR_0: ?usize = null, JOINTS_0: ?usize = null, WEIGHTS_0: ?usize = null };
+const Target = struct { POSITION: usize };
+const Primitive = struct { attributes: Attributes, indices: ?usize = null, material: ?u32 = null, mode: u32 = 4, targets: []const Target = &.{} };
+const TriangleMeta = struct { face_sets: []const ?u32, face_set_names: []const []const u8, face_objects: []const ?u32, object_names: []const []const u8, face_smooth: []const bool };
+const Extras = struct { SCG_attributes: []const g.attributes.Layer = &.{}, SCG_shape_contexts: []const ?ShapeContext = &.{}, SCG_color_attribute: ?[]const u8 = null, SCG_tangent_attribute: ?[]const u8 = null, SCG_triangle_meta: ?TriangleMeta = null, targetNames: []const []const u8 = &.{} };
+const Mesh = struct { name: ?[]const u8 = null, primitives: []const Primitive, weights: []const f32 = &.{}, extras: Extras = .{} };
+const Node = struct { name: ?[]const u8 = null, mesh: ?usize = null, skin: ?usize = null, children: []const usize = &.{}, matrix: ?[16]f64 = null, translation: ?[3]f64 = null, rotation: ?[4]f64 = null, scale: ?[3]f64 = null };
+const Skin = struct { joints: []const usize, inverseBindMatrices: ?usize = null, skeleton: ?usize = null, name: ?[]const u8 = null };
+const Scene = struct { nodes: []const usize, name: ?[]const u8 = null };
+const Document = struct { asset: struct { version: []const u8, generator: ?[]const u8 = null, minVersion: ?[]const u8 = null }, buffers: []const Buffer, bufferViews: []const View, accessors: []const Accessor, meshes: []const Mesh, nodes: []const Node, scenes: []const Scene, scene: usize = 0, skins: []const Skin = &.{}, materials: []const struct { name: []const u8 } = &.{} };
+fn value(a: A, x: anytype) !V {
+    const bytes = try std.json.Stringify.valueAlloc(a, x, .{});
+    return std.json.parseFromSliceLeaky(V, a, bytes, .{ .allocate = .alloc_always });
+}
+fn object(_: A) V {
+    return .{ .object = .{} };
+}
+fn array(a: A) V {
+    return .{ .array = std.json.Array.init(a) };
+}
+fn set(a: A, o: *V, key: []const u8, x: anytype) !void {
+    try o.object.put(a, key, try value(a, x));
+}
+fn append(a: A, o: *V, x: anytype) !void {
+    try o.array.append(try value(a, x));
+}
+fn u32bytes(list: *std.ArrayList(u8), a: A, x: u32) !void {
+    var bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &bytes, x, .little);
+    try list.appendSlice(a, &bytes);
+}
+const Writer = struct {
+    a: A,
+    bytes: std.ArrayList(u8) = .empty,
+    views: V,
+    accessors: V,
+    fn init(a: A) Writer {
+        return .{ .a = a, .views = array(a), .accessors = array(a) };
+    }
+    fn floats(self: *Writer, flat: []const f32, components: usize, kind: []const u8, bounds: bool) !usize {
+        if (flat.len == 0 or flat.len % components != 0) return error.InvalidGltfAccessor;
+        const offset = self.bytes.items.len;
+        for (flat) |x| {
+            if (!std.math.isFinite(x)) return error.NonFiniteGltf;
+            try u32bytes(&self.bytes, self.a, @bitCast(x));
+        }
+        return self.finish(offset, flat.len * 4, flat.len / components, 5126, kind, if (bounds) flat else null, components);
+    }
+    fn indices(self: *Writer, ids: []const u32) !usize {
+        const offset = self.bytes.items.len;
+        for (ids) |id| try u32bytes(&self.bytes, self.a, id);
+        return self.finish(offset, ids.len * 4, ids.len, 5125, "SCALAR", null, 1);
+    }
+    fn joints(self: *Writer, ids: []const [4]u16) !usize {
+        const offset = self.bytes.items.len;
+        for (ids) |row| for (row) |id| {
+            var bytes: [2]u8 = undefined;
+            std.mem.writeInt(u16, &bytes, id, .little);
+            try self.bytes.appendSlice(self.a, &bytes);
+        };
+        return self.finish(offset, ids.len * 8, ids.len, 5123, "VEC4", null, 4);
+    }
+    fn finish(self: *Writer, offset: usize, length: usize, count: usize, component: u32, kind: []const u8, bounds: ?[]const f32, components: usize) !usize {
+        const view_id = self.views.array.items.len;
+        var view = object(self.a);
+        try set(self.a, &view, "buffer", @as(u32, 0));
+        try set(self.a, &view, "byteOffset", offset);
+        try set(self.a, &view, "byteLength", length);
+        if (!std.mem.eql(u8, kind, "MAT4")) try set(self.a, &view, "target", @as(u32, if (component == 5125) 34963 else 34962));
+        try self.views.array.append(view);
+        var accessor = object(self.a);
+        try set(self.a, &accessor, "bufferView", view_id);
+        try set(self.a, &accessor, "componentType", component);
+        try set(self.a, &accessor, "count", count);
+        try set(self.a, &accessor, "type", kind);
+        if (bounds) |flat| {
+            const low = try self.a.alloc(f64, components);
+            const high = try self.a.alloc(f64, components);
+            @memset(low, std.math.inf(f64));
+            @memset(high, -std.math.inf(f64));
+            for (flat, 0..) |x, i| {
+                low[i % components] = @min(low[i % components], x);
+                high[i % components] = @max(high[i % components], x);
+            }
+            try set(self.a, &accessor, "min", low);
+            try set(self.a, &accessor, "max", high);
+        }
+        const result = self.accessors.array.items.len;
+        try self.accessors.array.append(accessor);
+        return result;
+    }
+};
+fn flatten(a: A, rows: anytype) ![]f32 {
+    const n = @typeInfo(std.meta.Child(@TypeOf(rows))).array.len;
+    const out = try a.alloc(f32, rows.len * n);
+    for (rows, 0..) |row, i| for (row, 0..) |x, j| {
+        out[i * n + j] = @floatCast(x);
+    };
+    return out;
+}
+fn columnMajor(matrix: g.math.Mat4) [16]f64 {
+    var out: [16]f64 = undefined;
+    for (0..4) |row| for (0..4) |column| {
+        out[column * 4 + row] = matrix[row][column];
+    };
+    return out;
+}
+fn fromColumns(matrix: [16]f64) !g.math.Mat4 {
+    var out: g.math.Mat4 = undefined;
+    for (0..4) |row| for (0..4) |column| {
+        out[row][column] = matrix[column * 4 + row];
+    };
+    try g.math.validateAffine(out);
+    return out;
+}
+pub fn encode(backing: A, asset: Asset) ![]u8 {
+    if (asset.schema_version != 1) return error.UnsupportedSchema;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rendered = try g.render.build(a, asset.mesh, .{ .color_attribute = asset.color_attribute });
+    defer rendered.deinit();
+    if (rendered.indices.len == 0) return error.EmptyGltfMesh;
+    var writer = Writer.init(a);
+    const n = rendered.vertices.len;
+    const positions = try a.alloc(g.Vec3, n);
+    const normals = try a.alloc(g.Vec3, n);
+    const uvs = try a.alloc(g.Vec2, n);
+    const colors = try a.alloc([4]f32, n);
+    const tangents = try a.alloc([4]f32, n);
+    var any_uv = false;
+    var all_uv = true;
+    var all_tangent = true;
+    for (rendered.vertices, 0..) |v, i| {
+        positions[i] = v.position;
+        normals[i] = v.normal;
+        uvs[i] = v.uv;
+        colors[i] = v.color;
+        tangents[i] = v.tangent;
+        if (v.flags & g.render.has_normal == 0) return error.InvalidGltfNormal;
+        any_uv = any_uv or v.flags & g.render.has_uv != 0;
+        all_uv = all_uv and v.flags & g.render.has_uv != 0;
+        all_tangent = all_tangent and v.flags & g.render.has_tangent != 0;
+    }
+    if (any_uv and !all_uv) return error.PartialGltfUv;
+    var attributes = object(a);
+    try set(a, &attributes, "POSITION", try writer.floats(try flatten(a, positions), 3, "VEC3", true));
+    try set(a, &attributes, "NORMAL", try writer.floats(try flatten(a, normals), 3, "VEC3", false));
+    if (all_uv) try set(a, &attributes, "TEXCOORD_0", try writer.floats(try flatten(a, uvs), 2, "VEC2", false));
+    if (asset.tangent_attribute) |name| {
+        var found = false;
+        for (rendered.attributes) |layer| if (std.mem.eql(u8, layer.name, name)) {
+            if (layer.data != .color4) return error.InvalidGltfTangent;
+            for (layer.data.color4, 0..) |t, i| {
+                if (t[3] != 1 and t[3] != -1) return error.InvalidGltfTangent;
+                var length: f64 = 0;
+                var dot: f64 = 0;
+                for (0..3) |axis| {
+                    length += @as(f64, t[axis]) * t[axis];
+                    dot += @as(f64, t[axis]) * normals[i][axis];
+                }
+                if (@abs(length - 1) > 1e-5 or @abs(dot) > 1e-5) return error.InvalidGltfTangent;
+            }
+            try set(a, &attributes, "TANGENT", try writer.floats(try flatten(a, layer.data.color4), 4, "VEC4", false));
+            found = true;
+        };
+        if (!found) return error.InvalidGltfTangent;
+    } else if (all_uv and all_tangent and rendered.attributes.len < 64) try set(a, &attributes, "TANGENT", try writer.floats(try flatten(a, tangents), 4, "VEC4", false));
+    if (asset.color_attribute != null) {
+        for (colors) |color| for (color) |x| {
+            if (x < 0 or x > 1) return error.InvalidGltfColor;
+        };
+        try set(a, &attributes, "COLOR_0", try writer.floats(try flatten(a, colors), 4, "VEC4", false));
+    }
+    var nodes = array(a);
+    var mesh_node = object(a);
+    try set(a, &mesh_node, "mesh", @as(u32, 0));
+    try set(a, &mesh_node, "name", asset.node_name orelse asset.name);
+    var skins = array(a);
+    var scene_nodes = array(a);
+    try append(a, &scene_nodes, @as(u32, 0));
+    if (asset.skeleton) |skeleton| {
+        if (skeleton.parents.len != asset.mesh.group_names.len or skeleton.rest_local.len != skeleton.parents.len or skeleton.parents.len == 0 or skeleton.parents.len > 65535) return error.InvalidGltfSkin;
+        const world = try g.deform.worldTransforms(a, skeleton.parents, skeleton.rest_local);
+        const inverse = try a.alloc([16]f64, world.len);
+        if (skeleton.inverse_bind) |binds| if (binds.len != world.len) return error.InvalidGltfSkin;
+        for (world, 0..) |matrix, i| {
+            const bind = if (skeleton.inverse_bind) |binds| binds[i] else try g.math.inverse(matrix);
+            try g.math.validateAffine(bind);
+            _ = try g.math.inverse(bind);
+            inverse[i] = columnMajor(bind);
+        }
+        const ids = try a.alloc([4]u16, n);
+        const weights = try a.alloc([4]f32, n);
+        const counts = try a.alloc(u32, n);
+        @memset(ids, .{ 0, 0, 0, 0 });
+        @memset(weights, .{ 0, 0, 0, 0 });
+        @memset(counts, 0);
+        for (rendered.weights) |w| {
+            if (w.weight == 0) continue;
+            const count = counts[w.vertex];
+            if (count == 4) return error.TooManyGltfInfluences;
+            for (0..count) |j| if (ids[w.vertex][j] == w.group) return error.DuplicateInfluence;
+            ids[w.vertex][count] = @intCast(w.group);
+            weights[w.vertex][count] = w.weight;
+            counts[w.vertex] += 1;
+        }
+        for (weights) |row| {
+            var sum: f64 = 0;
+            var count: u32 = 0;
+            for (row) |w| {
+                sum += w;
+                if (w > 0) count += 1;
+            }
+            if (count == 0) return error.UnweightedGltfVertex;
+            if (@abs(sum - 1) > 2e-7 * @as(f64, @floatFromInt(count))) return error.UnnormalizedGltfWeights;
+        }
+        try set(a, &attributes, "JOINTS_0", try writer.joints(ids));
+        try set(a, &attributes, "WEIGHTS_0", try writer.floats(try flatten(a, weights), 4, "VEC4", false));
+        try set(a, &mesh_node, "skin", @as(u32, 0));
+        try nodes.array.append(mesh_node);
+        var joints = array(a);
+        for (skeleton.parents, skeleton.rest_local, 0..) |parent, matrix, i| {
+            try g.math.validateAffine(matrix);
+            var node = object(a);
+            try set(a, &node, "name", asset.mesh.group_names[i]);
+            try set(a, &node, "matrix", columnMajor(matrix));
+            var children = array(a);
+            for (skeleton.parents, 0..) |p, j| if (p != null and p.? == i) {
+                try append(a, &children, j + 1);
+            };
+            if (children.array.items.len != 0) try node.object.put(a, "children", children);
+            try nodes.array.append(node);
+            try append(a, &joints, i + 1);
+            if (parent == null) try append(a, &scene_nodes, i + 1);
+        }
+        var skin = object(a);
+        try skin.object.put(a, "joints", joints);
+        if (skeleton.root) |root_joint| {
+            if (root_joint >= skeleton.parents.len or skeleton.parents[root_joint] != null) return error.InvalidGltfSkin;
+            for (skeleton.parents, 0..) |parent, i| if (parent == null and i != root_joint) return error.InvalidGltfSkin;
+            try set(a, &skin, "skeleton", root_joint + 1);
+        }
+        if (skeleton.name) |name| try set(a, &skin, "name", name);
+        try set(a, &skin, "inverseBindMatrices", try writer.floats(try flatten(a, inverse), 16, "MAT4", false));
+        try skins.array.append(skin);
+    } else {
+        if (asset.mesh.weights.len != 0 or asset.mesh.group_names.len != 0) return error.MissingGltfSkin;
+        try nodes.array.append(mesh_node);
+    }
+    var targets = array(a);
+    var target_names = array(a);
+    var shape_contexts = array(a);
+    var has_contexts = false;
+    for (asset.shapes) |shape| {
+        if (shape.deltas.len != asset.mesh.positions.len) return error.InvalidShapeSize;
+        const rows = try a.alloc(g.Vec3, n);
+        for (rows, rendered.vertex_sources) |*out, id| out.* = shape.deltas[id];
+        var target = object(a);
+        try set(a, &target, "POSITION", try writer.floats(try flatten(a, rows), 3, "VEC3", true));
+        try targets.array.append(target);
+        try append(a, &target_names, shape.name);
+        if (shape.context) |context| {
+            try g.corrective.validateContext(context);
+            const revision = shape.revision orelse return error.InvalidCorrectiveContext;
+            try g.corrective.validateRevision(revision);
+            try append(a, &shape_contexts, ShapeContext{ .context = context, .revision = revision });
+            has_contexts = true;
+        } else {
+            if (shape.revision != null) return error.InvalidCorrectiveContext;
+            try shape_contexts.array.append(.null);
+        }
+    }
+    var primitives = array(a);
+    for (rendered.draws) |draw| {
+        var primitive = object(a);
+        try primitive.object.put(a, "attributes", attributes);
+        try set(a, &primitive, "indices", try writer.indices(rendered.indices[draw.first_index..][0..draw.index_count]));
+        if (draw.material) |material| try set(a, &primitive, "material", material);
+        try set(a, &primitive, "mode", @as(u32, 4));
+        if (asset.shapes.len != 0) try primitive.object.put(a, "targets", targets);
+        try primitives.array.append(primitive);
+    }
+    const triangle_count = rendered.triangle_faces.len;
+    const sets = try a.alloc(?u32, triangle_count);
+    const objects = try a.alloc(?u32, triangle_count);
+    const smooth = try a.alloc(bool, triangle_count);
+    for (rendered.triangle_faces, 0..) |face, i| {
+        sets[i] = if (asset.mesh.face_sets.len == 0) null else asset.mesh.face_sets[face];
+        objects[i] = if (asset.mesh.face_objects.len == 0) null else asset.mesh.face_objects[face];
+        smooth[i] = if (asset.mesh.face_smooth.len == 0) true else asset.mesh.face_smooth[face];
+    }
+    var extras = object(a);
+    if (asset.color_attribute) |name| try set(a, &extras, "SCG_color_attribute", name);
+    if (asset.tangent_attribute) |name| try set(a, &extras, "SCG_tangent_attribute", name);
+    if (rendered.attributes.len != 0) try set(a, &extras, "SCG_attributes", rendered.attributes);
+    if (asset.shapes.len != 0) try extras.object.put(a, "targetNames", target_names);
+    if (has_contexts) try extras.object.put(a, "SCG_shape_contexts", shape_contexts);
+    try set(a, &extras, "SCG_triangle_meta", TriangleMeta{ .face_sets = sets, .face_set_names = asset.mesh.face_set_names, .face_objects = objects, .object_names = asset.mesh.object_names, .face_smooth = smooth });
+    var mesh = object(a);
+    try set(a, &mesh, "name", asset.name);
+    try mesh.object.put(a, "primitives", primitives);
+    try mesh.object.put(a, "extras", extras);
+    if (asset.shape_weights.len != 0) {
+        if (asset.shape_weights.len != asset.shapes.len) return error.InvalidShapeSize;
+        for (asset.shape_weights) |weight| if (!std.math.isFinite(weight)) return error.NonFiniteGltf;
+        try set(a, &mesh, "weights", asset.shape_weights);
+    }
+    var meshes = array(a);
+    try meshes.array.append(mesh);
+    var materials = array(a);
+    for (asset.mesh.material_names) |name| try append(a, &materials, .{ .name = name });
+    var root = object(a);
+    try set(a, &root, "asset", .{ .version = "2.0", .generator = "Scoundrill native interchange v1" });
+    try root.object.put(a, "meshes", meshes);
+    try root.object.put(a, "nodes", nodes);
+    if (skins.array.items.len != 0) try root.object.put(a, "skins", skins);
+    if (materials.array.items.len != 0) try root.object.put(a, "materials", materials);
+    var scene = object(a);
+    if (asset.scene_name) |name| try set(a, &scene, "name", name);
+    try scene.object.put(a, "nodes", scene_nodes);
+    var scenes = array(a);
+    try scenes.array.append(scene);
+    try root.object.put(a, "scenes", scenes);
+    try set(a, &root, "scene", @as(u32, 0));
+    const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(writer.bytes.items.len));
+    _ = std.base64.standard.Encoder.encode(encoded, writer.bytes.items);
+    const uri = try std.mem.concat(a, u8, &.{ "data:application/octet-stream;base64,", encoded });
+    var buffers = array(a);
+    try append(a, &buffers, .{ .byteLength = writer.bytes.items.len, .uri = uri });
+    try root.object.put(a, "buffers", buffers);
+    try root.object.put(a, "bufferViews", writer.views);
+    try root.object.put(a, "accessors", writer.accessors);
+    const output = try std.json.Stringify.valueAlloc(backing, root, .{});
+    errdefer backing.free(output);
+    if (output.len > 128 * 1024 * 1024) return error.GltfTooLarge;
+    return output;
+}
+fn add(x: usize, y: usize) !usize {
+    return std.math.add(usize, x, y) catch error.InvalidGltfBounds;
+}
+fn mul(x: usize, y: usize) !usize {
+    return std.math.mul(usize, x, y) catch error.InvalidGltfBounds;
+}
+const Reader = struct {
+    a: A,
+    doc: Document,
+    bytes: []const u8,
+    const Span = struct { offset: usize, stride: usize, count: usize, component: u32 };
+    fn span(self: Reader, index: usize, components: usize, kind: []const u8) !Span {
+        if (index >= self.doc.accessors.len) return error.InvalidGltfAccessor;
+        const accessor = self.doc.accessors[index];
+        if (!std.mem.eql(u8, accessor.type, kind) or accessor.normalized or accessor.count == 0 or accessor.count > 10000000 or accessor.bufferView >= self.doc.bufferViews.len) return error.UnsupportedGltfAccessor;
+        const size: usize = switch (accessor.componentType) {
+            5121 => 1,
+            5123 => 2,
+            5125, 5126 => 4,
+            else => return error.UnsupportedGltfAccessor,
+        };
+        const view = self.doc.bufferViews[accessor.bufferView];
+        if (view.buffer != 0) return error.UnsupportedGltfBuffer;
+        const element = try mul(size, components);
+        const stride = view.byteStride orelse element;
+        if (stride < element or (view.byteStride != null and (stride < 4 or stride > 252 or stride % 4 != 0)) or accessor.byteOffset % size != 0 or view.byteOffset % size != 0) return error.InvalidGltfBounds;
+        if (try add(view.byteOffset, view.byteLength) > self.bytes.len or try add(accessor.byteOffset, try add(try mul(accessor.count - 1, stride), element)) > view.byteLength) return error.InvalidGltfBounds;
+        return .{ .offset = try add(view.byteOffset, accessor.byteOffset), .stride = stride, .count = accessor.count, .component = accessor.componentType };
+    }
+    fn floats(self: Reader, index: usize, components: usize, kind: []const u8) ![]f32 {
+        const s = try self.span(index, components, kind);
+        if (s.component != 5126) return error.UnsupportedGltfAccessor;
+        const out = try self.a.alloc(f32, try mul(s.count, components));
+        for (0..s.count) |i| for (0..components) |j| {
+            const offset = s.offset + i * s.stride + j * 4;
+            const x: f32 = @bitCast(std.mem.readInt(u32, self.bytes[offset..][0..4], .little));
+            if (!std.math.isFinite(x)) return error.NonFiniteGltf;
+            out[i * components + j] = x;
+        };
+        return out;
+    }
+    fn uints(self: Reader, index: usize, components: usize, kind: []const u8) ![]u32 {
+        const s = try self.span(index, components, kind);
+        const size: usize = switch (s.component) {
+            5121 => 1,
+            5123 => 2,
+            5125 => 4,
+            else => return error.UnsupportedGltfAccessor,
+        };
+        const out = try self.a.alloc(u32, try mul(s.count, components));
+        for (0..s.count) |i| for (0..components) |j| {
+            const offset = s.offset + i * s.stride + j * size;
+            out[i * components + j] = switch (size) {
+                1 => self.bytes[offset],
+                2 => std.mem.readInt(u16, self.bytes[offset..][0..2], .little),
+                4 => std.mem.readInt(u32, self.bytes[offset..][0..4], .little),
+                else => unreachable,
+            };
+        };
+        return out;
+    }
+};
+fn unflatten(comptime n: usize, a: A, flat: []const f32) ![][n]f32 {
+    if (flat.len % n != 0) return error.InvalidGltfAccessor;
+    const out = try a.alloc([n]f32, flat.len / n);
+    for (out, 0..) |*row, i| @memcpy(row, flat[i * n ..][0..n]);
+    return out;
+}
+fn nodeMatrix(node: Node) !g.math.Mat4 {
+    if (node.matrix) |matrix| {
+        if (node.translation != null or node.rotation != null or node.scale != null) return error.UnsupportedGltfNode;
+        return fromColumns(matrix);
+    }
+    const input_rotation = node.rotation orelse .{ 0, 0, 0, 1 };
+    var squared: f64 = 0;
+    for (input_rotation) |x| squared += x * x;
+    if (!std.math.isFinite(squared) or @abs(squared - 1) > 1e-5) return error.InvalidGltfQuaternion;
+    return g.animation.matrix(.{ .rotation = input_rotation, .translation = node.translation orelse .{ 0, 0, 0 }, .scale = node.scale orelse .{ 1, 1, 1 } });
+}
+fn positionBounds(reader: Reader, index: usize, points: []const g.Vec3) !void {
+    const accessor = reader.doc.accessors[index];
+    const low = accessor.min orelse return error.InvalidGltfBounds;
+    const high = accessor.max orelse return error.InvalidGltfBounds;
+    if (low.len != 3 or high.len != 3) return error.InvalidGltfBounds;
+    for (0..3) |axis| {
+        var minimum: f32 = std.math.inf(f32);
+        var maximum: f32 = -std.math.inf(f32);
+        for (points) |point| {
+            minimum = @min(minimum, point[axis]);
+            maximum = @max(maximum, point[axis]);
+        }
+        if (!std.math.isFinite(low[axis]) or !std.math.isFinite(high[axis]) or @as(f32, @floatCast(low[axis])) != minimum or @as(f32, @floatCast(high[axis])) != maximum) return error.InvalidGltfBounds;
+    }
+}
+fn channelName(a: A, layers: []const g.attributes.Layer, base: []const u8) ![]const u8 {
+    var candidate = base;
+    var index: usize = 0;
+    while (true) {
+        var found = false;
+        for (layers) |layer| if (std.mem.eql(u8, layer.name, candidate)) {
+            found = true;
+            break;
+        };
+        if (!found) return candidate;
+        index += 1;
+        candidate = try std.fmt.allocPrint(a, "{s}-{d}", .{ base, index });
+    }
+}
+fn standardLayer(a: A, layers: *std.ArrayList(g.attributes.Layer), name: []const u8, data: []const [4]f32) !void {
+    for (layers.items) |layer| if (std.mem.eql(u8, layer.name, name)) {
+        if (layer.domain != .point or layer.data != .color4 or !std.mem.eql(u8, std.mem.sliceAsBytes(layer.data.color4), std.mem.sliceAsBytes(data))) return error.InvalidGltfMetadata;
+        return;
+    };
+    try layers.append(a, .{ .name = name, .domain = .point, .data = .{ .color4 = data } });
+}
+pub fn decode(backing: A, input: []const u8) !Owned {
+    if (input.len > 128 * 1024 * 1024) return error.GltfTooLarge;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var json = input;
+    var bin: ?[]const u8 = null;
+    if (input.len >= 4 and std.mem.eql(u8, input[0..4], "glTF")) {
+        if (input.len < 20 or std.mem.readInt(u32, input[4..8], .little) != 2 or std.mem.readInt(u32, input[8..12], .little) != input.len) return error.InvalidGlb;
+        const length = std.mem.readInt(u32, input[12..16], .little);
+        const end = try add(20, length);
+        if (end > input.len or length % 4 != 0 or !std.mem.eql(u8, input[16..20], "JSON")) return error.InvalidGlb;
+        json = input[20..end];
+        if (end < input.len) {
+            if (input.len - end < 8 or !std.mem.eql(u8, input[end + 4 .. end + 8], "BIN\x00")) return error.InvalidGlb;
+            const size = std.mem.readInt(u32, input[end..][0..4], .little);
+            if (size % 4 != 0 or try add(end + 8, size) != input.len) return error.InvalidGlb;
+            bin = input[end + 8 ..];
+        }
+    }
+    const doc = try std.json.parseFromSliceLeaky(Document, a, json, .{ .allocate = .alloc_always });
+    var mesh_node_id: ?usize = null;
+    for (doc.nodes, 0..) |node, i| if (node.mesh != null) {
+        if (mesh_node_id != null or node.mesh.? != 0) return error.UnsupportedGltfProfile;
+        mesh_node_id = i;
+    };
+    const mesh_index = mesh_node_id orelse return error.UnsupportedGltfProfile;
+    if (!std.mem.eql(u8, doc.asset.version, "2.0") or doc.buffers.len != 1 or doc.meshes.len != 1 or doc.scenes.len != 1 or doc.scene != 0 or doc.nodes.len == 0 or doc.nodes[mesh_index].mesh != 0 or !std.meta.eql(try nodeMatrix(doc.nodes[mesh_index]), g.math.identity) or doc.nodes[mesh_index].children.len != 0) return error.UnsupportedGltfProfile;
+    if (doc.asset.minVersion) |version| if (!std.mem.eql(u8, version, "2.0")) return error.UnsupportedGltfProfile;
+    const buffer = doc.buffers[0];
+    var bytes: []const u8 = undefined;
+    if (buffer.uri) |uri| {
+        if (bin != null) return error.UnsupportedGltfBuffer;
+        const prefix = "data:application/octet-stream;base64,";
+        if (!std.mem.startsWith(u8, uri, prefix)) return error.UnsupportedGltfBuffer;
+        const encoded = uri[prefix.len..];
+        const size = try std.base64.standard.Decoder.calcSizeForSlice(encoded);
+        if (size > 128 * 1024 * 1024) return error.GltfTooLarge;
+        const decoded = try a.alloc(u8, size);
+        try std.base64.standard.Decoder.decode(decoded, encoded);
+        bytes = decoded;
+    } else {
+        bytes = bin orelse return error.UnsupportedGltfBuffer;
+    }
+    if (buffer.byteLength > bytes.len or bytes.len - buffer.byteLength > 3) return error.InvalidGltfBounds;
+    bytes = bytes[0..buffer.byteLength];
+    const reader = Reader{ .a = a, .doc = doc, .bytes = bytes };
+    for (doc.bufferViews) |view| {
+        if (view.buffer != 0 or try add(view.byteOffset, view.byteLength) > bytes.len) return error.InvalidGltfBounds;
+        if (view.target) |target| if (target != 34962 and target != 34963) return error.UnsupportedGltfProfile;
+    }
+    for (doc.accessors, 0..) |accessor, i| {
+        const components: usize = if (std.mem.eql(u8, accessor.type, "SCALAR")) 1 else if (std.mem.eql(u8, accessor.type, "VEC2")) 2 else if (std.mem.eql(u8, accessor.type, "VEC3")) 3 else if (std.mem.eql(u8, accessor.type, "VEC4")) 4 else if (std.mem.eql(u8, accessor.type, "MAT4")) 16 else return error.UnsupportedGltfAccessor;
+        _ = try reader.span(i, components, accessor.type);
+    }
+    const model = doc.meshes[0];
+    if (model.primitives.len == 0) return error.UnsupportedGltfProfile;
+    const first = model.primitives[0];
+    const attr = first.attributes;
+    if (model.weights.len != 0 and model.weights.len != first.targets.len) return error.InvalidShapeSize;
+    for (model.weights) |weight| if (!std.math.isFinite(weight)) return error.NonFiniteGltf;
+    const positions = try unflatten(3, a, try reader.floats(attr.POSITION, 3, "VEC3"));
+    const n = positions.len;
+    try positionBounds(reader, attr.POSITION, positions);
+    const normals: []const g.Vec3 = if (attr.NORMAL) |id| try unflatten(3, a, try reader.floats(id, 3, "VEC3")) else &.{};
+    if (normals.len != 0 and normals.len != n) return error.InvalidGltfAccessor;
+    const uvs: []const g.Vec2 = if (attr.TEXCOORD_0) |id| try unflatten(2, a, try reader.floats(id, 2, "VEC2")) else &.{};
+    if (uvs.len != 0 and uvs.len != n) return error.InvalidGltfAccessor;
+    var layers: std.ArrayList(g.attributes.Layer) = .empty;
+    try layers.appendSlice(a, model.extras.SCG_attributes);
+    for (layers.items) |layer| if (layer.domain != .point) return error.UnsupportedGltfProfile;
+    for (normals) |normal| {
+        var length: f64 = 0;
+        for (normal) |x| length += @as(f64, x) * x;
+        if (@abs(length - 1) > 1e-5) return error.InvalidGltfNormal;
+    }
+    if (attr.TANGENT != null and attr.NORMAL == null) return error.InvalidGltfTangent;
+    var tangent_name: ?[]const u8 = null;
+    if (attr.TANGENT) |id| {
+        const data = try unflatten(4, a, try reader.floats(id, 4, "VEC4"));
+        if (data.len != n) return error.InvalidGltfAccessor;
+        for (data, 0..) |t, i| {
+            if (t[3] != 1 and t[3] != -1) return error.InvalidGltfTangent;
+            var length: f64 = 0;
+            var dot: f64 = 0;
+            for (0..3) |axis| {
+                length += @as(f64, t[axis]) * t[axis];
+                if (normals.len != 0) dot += @as(f64, t[axis]) * normals[i][axis];
+            }
+            if (@abs(length - 1) > 1e-5 or @abs(dot) > 1e-5) return error.InvalidGltfTangent;
+        }
+        tangent_name = model.extras.SCG_tangent_attribute orelse try channelName(a, layers.items, "gltf-tangent");
+        try standardLayer(a, &layers, tangent_name.?, data);
+    } else if (model.extras.SCG_tangent_attribute != null) return error.InvalidGltfTangent;
+    var color_name: ?[]const u8 = null;
+    if (attr.COLOR_0) |id| {
+        const colors = try unflatten(4, a, try reader.floats(id, 4, "VEC4"));
+        if (colors.len != n) return error.InvalidGltfAccessor;
+        for (colors) |color| for (color) |x| {
+            if (x < 0 or x > 1) return error.InvalidGltfColor;
+        };
+        color_name = model.extras.SCG_color_attribute orelse try channelName(a, layers.items, "gltf-color");
+        try standardLayer(a, &layers, color_name.?, colors);
+    }
+    if (attr.COLOR_0 == null and model.extras.SCG_color_attribute != null) return error.InvalidGltfColor;
+    var corners: std.ArrayList(u32) = .empty;
+    var offsets: std.ArrayList(u32) = .empty;
+    var materials: std.ArrayList(?u32) = .empty;
+    try offsets.append(a, 0);
+    for (model.primitives) |primitive| {
+        if (primitive.mode != 4 or !std.meta.eql(primitive.attributes, attr) or primitive.targets.len != first.targets.len) return error.UnsupportedGltfProfile;
+        for (primitive.targets, first.targets) |x, y| if (x.POSITION != y.POSITION) return error.UnsupportedGltfProfile;
+        if (primitive.material) |id| if (id >= doc.materials.len) return error.InvalidFaceAttributeIndex;
+        if (primitive.indices) |id| {
+            const indices = try reader.uints(id, 1, "SCALAR");
+            try corners.appendSlice(a, indices);
+        } else {
+            for (0..n) |i| try corners.append(a, @intCast(i));
+        }
+        const count = corners.items.len - offsets.items[offsets.items.len - 1];
+        if (count == 0 or count % 3 != 0) return error.InvalidGltfTriangles;
+        for (0..count / 3) |_| {
+            try offsets.append(a, @intCast(offsets.items[offsets.items.len - 1] + 3));
+            try materials.append(a, primitive.material);
+        }
+    }
+    const material_names = try a.alloc([]const u8, doc.materials.len);
+    for (doc.materials, material_names) |material, *name| name.* = material.name;
+    const cuvs = try a.alloc(?u32, if (uvs.len == 0) 0 else corners.items.len);
+    const cnormals = try a.alloc(?u32, if (normals.len == 0) 0 else corners.items.len);
+    for (corners.items) |id| if (id >= n) return error.InvalidVertexIndex;
+    for (cuvs, corners.items[0..cuvs.len]) |*id, vertex| id.* = vertex;
+    for (cnormals, corners.items[0..cnormals.len]) |*id, vertex| id.* = vertex;
+    var skeleton: ?Skeleton = null;
+    var group_names: []const []const u8 = &.{};
+    var weights: std.ArrayList(g.Influence) = .empty;
+    if (doc.nodes[mesh_index].skin) |skin_id| {
+        if (skin_id != 0 or doc.skins.len != 1 or attr.JOINTS_0 == null or attr.WEIGHTS_0 == null) return error.InvalidGltfSkin;
+        const skin = doc.skins[0];
+
+        if (skin.joints.len == 0 or skin.joints.len > 65535 or doc.nodes.len != skin.joints.len + 1) return error.InvalidGltfSkin;
+        const lookup = try a.alloc(?u32, doc.nodes.len);
+        @memset(lookup, null);
+        const names = try a.alloc([]const u8, skin.joints.len);
+        const parents = try a.alloc(?u32, names.len);
+        @memset(parents, null);
+        const rest = try a.alloc(g.math.Mat4, names.len);
+        for (skin.joints, 0..) |node_id, i| {
+            if (node_id == mesh_index or node_id >= lookup.len or lookup[node_id] != null or doc.nodes[node_id].mesh != null or doc.nodes[node_id].skin != null) return error.InvalidGltfSkin;
+            lookup[node_id] = @intCast(i);
+            names[i] = doc.nodes[node_id].name orelse return error.InvalidGltfSkin;
+            rest[i] = try nodeMatrix(doc.nodes[node_id]);
+        }
+        for (skin.joints, 0..) |node_id, i| for (doc.nodes[node_id].children) |child| {
+            if (child >= lookup.len or lookup[child] == null) return error.InvalidGltfSkin;
+            const child_id = lookup[child].?;
+            if (parents[child_id] != null) return error.InvalidGltfSkin;
+            parents[child_id] = @intCast(i);
+        };
+        _ = try g.deform.worldTransforms(a, parents, rest);
+        var root_joint: ?u32 = null;
+        if (skin.skeleton) |root_node| {
+            if (root_node >= lookup.len or lookup[root_node] == null) return error.InvalidGltfSkin;
+            root_joint = lookup[root_node].?;
+            if (parents[root_joint.?] != null) return error.InvalidGltfSkin;
+            for (parents, 0..) |parent, i| if (parent == null and i != root_joint.?) return error.InvalidGltfSkin;
+        }
+        var inverse: ?[]const g.math.Mat4 = null;
+        if (skin.inverseBindMatrices) |id| {
+            const flat = try reader.floats(id, 16, "MAT4");
+            if (flat.len != names.len * 16) return error.InvalidGltfSkin;
+            const matrices = try a.alloc(g.math.Mat4, names.len);
+            for (matrices, 0..) |*matrix, i| {
+                var columns: [16]f64 = undefined;
+                for (&columns, 0..) |*x, j| x.* = flat[i * 16 + j];
+                matrix.* = try fromColumns(columns);
+                _ = try g.math.inverse(matrix.*);
+            }
+            inverse = matrices;
+        }
+        if ((try reader.span(attr.JOINTS_0.?, 4, "VEC4")).component == 5125) return error.UnsupportedGltfAccessor;
+        if (inverse == null) {
+            const identities = try a.alloc(g.math.Mat4, names.len);
+            @memset(identities, g.math.identity);
+            inverse = identities;
+        }
+        const joint_values = try reader.uints(attr.JOINTS_0.?, 4, "VEC4");
+        const weight_values = try reader.floats(attr.WEIGHTS_0.?, 4, "VEC4");
+        if (joint_values.len != n * 4 or weight_values.len != n * 4) return error.InvalidGltfSkin;
+        for (0..n) |i| {
+            var sum: f64 = 0;
+            var positive: u32 = 0;
+            for (0..4) |j| {
+                const w = weight_values[i * 4 + j];
+                const joint = joint_values[i * 4 + j];
+                if (joint >= names.len or w < 0 or w > 1) return error.InvalidWeight;
+                sum += w;
+                if (w > 0) {
+                    positive += 1;
+                    for (0..j) |k| if (joint_values[i * 4 + k] == joint and weight_values[i * 4 + k] > 0) return error.DuplicateInfluence;
+                    try weights.append(a, .{ .vertex = @intCast(i), .group = joint, .weight = w });
+                }
+            }
+            if (positive == 0) return error.UnweightedGltfVertex;
+            if (@abs(sum - 1) > 2e-7 * @as(f64, @floatFromInt(positive))) return error.UnnormalizedGltfWeights;
+        }
+        skeleton = .{ .parents = parents, .rest_local = rest, .inverse_bind = inverse, .root = root_joint, .name = skin.name };
+        group_names = names;
+    } else if (doc.skins.len != 0 or doc.nodes.len != 1 or attr.JOINTS_0 != null or attr.WEIGHTS_0 != null) return error.InvalidGltfSkin;
+    const visited = try a.alloc(bool, doc.nodes.len);
+    @memset(visited, false);
+    for (doc.scenes[0].nodes) |root| {
+        if (root >= visited.len or visited[root]) return error.InvalidGltfScene;
+        if (root != mesh_index) {
+            const sk = skeleton orelse return error.InvalidGltfScene;
+            const joints = doc.skins[0].joints;
+            var found = false;
+            for (joints, 0..) |id, i| if (id == root) {
+                if (sk.parents[i] != null) return error.InvalidGltfScene;
+                found = true;
+            };
+            if (!found) return error.InvalidGltfScene;
+        }
+        visited[root] = true;
+    }
+    if (!visited[mesh_index]) return error.InvalidGltfScene;
+    if (skeleton) |sk| for (sk.parents, 0..) |parent, i| if (parent == null and !visited[doc.skins[0].joints[i]]) return error.InvalidGltfScene;
+    var mesh = g.Mesh{ .positions = positions, .face_offsets = offsets.items, .corner_vertices = corners.items, .uv_coordinates = uvs, .corner_uvs = cuvs, .normal_coordinates = normals, .corner_normals = cnormals, .material_names = material_names, .face_materials = materials.items, .group_names = group_names, .weights = weights.items, .attributes = layers.items };
+    if (normals.len == 0) {
+        const flat = try a.alloc(bool, mesh.faceCount());
+        @memset(flat, false);
+        mesh.face_smooth = flat;
+    }
+    if (model.extras.SCG_triangle_meta) |meta| {
+        if (normals.len == 0) for (meta.face_smooth) |flag| {
+            if (flag) return error.InvalidGltfMetadata;
+        };
+        mesh.face_sets = meta.face_sets;
+        mesh.face_set_names = meta.face_set_names;
+        mesh.face_objects = meta.face_objects;
+        mesh.object_names = meta.object_names;
+        mesh.face_smooth = meta.face_smooth;
+    }
+    try mesh.validate();
+    const shapes = try a.alloc(Shape, first.targets.len);
+    if (model.extras.targetNames.len != 0 and model.extras.targetNames.len != shapes.len) return error.InvalidShapeSize;
+    if (model.extras.SCG_shape_contexts.len != 0 and model.extras.SCG_shape_contexts.len != shapes.len) return error.InvalidShapeSize;
+    for (first.targets, shapes, 0..) |target, *shape, i| {
+        const deltas = try unflatten(3, a, try reader.floats(target.POSITION, 3, "VEC3"));
+        if (deltas.len != n) return error.InvalidShapeSize;
+        try positionBounds(reader, target.POSITION, deltas);
+        const metadata = if (model.extras.SCG_shape_contexts.len == 0) null else model.extras.SCG_shape_contexts[i];
+        if (metadata) |data| {
+            try g.corrective.validateContext(data.context);
+            try g.corrective.validateRevision(data.revision);
+        }
+        shape.* = .{ .context = if (metadata) |data| data.context else null, .revision = if (metadata) |data| data.revision else null, .name = if (model.extras.targetNames.len != 0) model.extras.targetNames[i] else try std.fmt.allocPrint(a, "target-{d}", .{i}), .deltas = deltas };
+    }
+    return .{ .arena = arena, .asset = .{ .mesh = mesh, .shapes = shapes, .skeleton = skeleton, .name = model.name orelse doc.nodes[mesh_index].name orelse "mesh", .node_name = doc.nodes[mesh_index].name, .scene_name = doc.scenes[0].name, .shape_weights = model.weights, .color_attribute = color_name, .tangent_attribute = tangent_name } };
+}
+/// Serialize the same profile as GLB2 with JSON/BIN chunks and four-byte padding.
+pub fn encodeGlb(a: A, asset: Asset) ![]u8 {
+    const text = try encode(a, asset);
+    defer a.free(text);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    var doc = try std.json.parseFromSliceLeaky(V, temp, text, .{ .allocate = .alloc_always });
+    const buffer = &doc.object.getPtr("buffers").?.array.items[0];
+    const uri = buffer.object.get("uri").?.string;
+    const encoded = uri["data:application/octet-stream;base64,".len..];
+    const bin = try temp.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
+    try std.base64.standard.Decoder.decode(bin, encoded);
+    _ = buffer.object.swapRemove("uri");
+    const json = try std.json.Stringify.valueAlloc(temp, doc, .{});
+    const json_len = (try add(json.len, 3)) & ~@as(usize, 3);
+    const bin_len = (try add(bin.len, 3)) & ~@as(usize, 3);
+    const total = try add(28, try add(json_len, bin_len));
+    if (total > 128 * 1024 * 1024) return error.GltfTooLarge;
+    const out = try a.alloc(u8, total);
+    @memcpy(out[0..4], "glTF");
+    std.mem.writeInt(u32, out[4..8], 2, .little);
+    std.mem.writeInt(u32, out[8..12], @intCast(total), .little);
+    std.mem.writeInt(u32, out[12..16], @intCast(json_len), .little);
+    @memcpy(out[16..20], "JSON");
+    @memset(out[20 .. 20 + json_len], ' ');
+    @memcpy(out[20..][0..json.len], json);
+    const offset = 20 + json_len;
+    std.mem.writeInt(u32, out[offset..][0..4], @intCast(bin_len), .little);
+    @memcpy(out[offset + 4 .. offset + 8], "BIN\x00");
+    @memset(out[offset + 8 ..], 0);
+    @memcpy(out[offset + 8 ..][0..bin.len], bin);
+    return out;
+}
+
+const fixture = Asset{ .mesh = .{ .positions = &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 } }, .face_offsets = &.{ 0, 3 }, .corner_vertices = &.{ 0, 1, 2 }, .uv_coordinates = &.{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 } }, .corner_uvs = &.{ 0, 1, 2 }, .group_names = &.{"root"}, .weights = &.{ .{ .vertex = 0, .group = 0, .weight = 1 }, .{ .vertex = 1, .group = 0, .weight = 1 }, .{ .vertex = 2, .group = 0, .weight = 1 } }, .attributes = &.{.{ .name = "paint", .domain = .point, .data = .{ .color4 = &.{ .{ 1, 0, 0, 1 }, .{ 0, 1, 0, 1 }, .{ 0, 0, 1, 1 } } } }} }, .color_attribute = "paint", .skeleton = .{ .parents = &.{null}, .rest_local = &.{g.math.identity}, .root = 0, .name = "test-skin" }, .shapes = &.{.{ .name = "raise", .context = .{ .identity = "A", .pose = "bend" }, .revision = 3, .deltas = &.{ .{ 0, 0, 0.2 }, .{ 0, 0, 0.2 }, .{ 0, 0, 0.2 } } }} };
+fn allocationExercise(a: A) !void {
+    const encoded = try encode(a, fixture);
+    defer a.free(encoded);
+    var imported = try decode(a, encoded);
+    defer imported.deinit();
+    try std.testing.expectEqual(@as(usize, 3), imported.asset.mesh.positions.len);
+    try std.testing.expectEqual(@as(usize, 3), imported.asset.mesh.weights.len);
+    try std.testing.expectEqual(@as(usize, 1), imported.asset.shapes.len);
+    try std.testing.expectEqualStrings("paint", imported.asset.color_attribute.?);
+    const glb = try encodeGlb(a, imported.asset);
+    defer a.free(glb);
+    var roundtrip = try decode(a, glb);
+    defer roundtrip.deinit();
+    try std.testing.expectEqualSlices(g.Vec3, fixture.mesh.positions, roundtrip.asset.mesh.positions);
+    try std.testing.expectEqual(@as(usize, 2), roundtrip.asset.mesh.attributes.len);
+    var converted = try convertCoordinates(a, roundtrip.asset, .{ .axes = .{ -1, 2, 3 }, .units = 0.1 });
+    defer converted.deinit();
+    const posed = try evaluate(a, roundtrip.asset, &.{}, &.{0.5});
+    defer a.free(posed);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), posed[0][2], 1e-6);
+    const converted_bytes = try encode(a, converted.asset);
+    defer a.free(converted_bytes);
+}
+test "native glTF and GLB skin morph color tangent round trips own all data" {
+    try allocationExercise(std.testing.allocator);
+}
+test "asset encoder reader and GLB allocation failures release all owners" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationExercise, .{});
+}
+
+/// Convert an entire asset consistently: mesh/corner winding, morph vectors,
+/// joint local and inverse-bind matrices, and the explicit tangent channel.
+pub fn convertCoordinates(backing: A, source: Asset, basis: g.coordinate.Basis) !Owned {
+    if (source.schema_version != 1) return error.UnsupportedSchema;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    // Nested arena allocations use the result arena as their backing owner.
+    // The outer arena releases all chunks, including nested ownership metadata.
+    const converted = try g.coordinate.mesh(a, source.mesh, basis);
+    const mesh = converted.mesh;
+    if (source.tangent_attribute) |name| {
+        var found = false;
+        for (@constCast(mesh.attributes)) |*layer| if (std.mem.eql(u8, layer.name, name)) {
+            if (layer.data != .color4) return error.InvalidGltfTangent;
+            layer.data = .{ .color4 = try g.coordinate.tangents(a, layer.data.color4, basis) };
+            found = true;
+        };
+        if (!found) return error.InvalidGltfTangent;
+    }
+    const shapes = try a.alloc(Shape, source.shapes.len);
+    for (source.shapes, shapes) |shape, *out| {
+        if (shape.deltas.len != mesh.positions.len) return error.InvalidShapeSize;
+        out.* = .{ .name = try a.dupe(u8, shape.name), .deltas = try g.coordinate.vectors(a, shape.deltas, basis), .revision = shape.revision, .context = if (shape.context) |context| .{ .identity = try a.dupe(u8, context.identity), .pose = try a.dupe(u8, context.pose) } else null };
+    }
+    var skeleton: ?Skeleton = null;
+    if (source.skeleton) |s| {
+        if (s.parents.len != s.rest_local.len or s.parents.len != mesh.group_names.len) return error.InvalidGltfSkin;
+        _ = try g.deform.worldTransforms(a, s.parents, s.rest_local);
+        const local = try a.alloc(g.math.Mat4, s.rest_local.len);
+        for (s.rest_local, local) |matrix, *out| out.* = try g.coordinate.transform(matrix, basis);
+        var binds: ?[]const g.math.Mat4 = null;
+        if (s.inverse_bind) |input| {
+            if (input.len != local.len) return error.InvalidGltfSkin;
+            const converted_binds = try a.alloc(g.math.Mat4, input.len);
+            for (input, converted_binds) |matrix, *out| out.* = try g.coordinate.transform(matrix, basis);
+            binds = converted_binds;
+        }
+        skeleton = .{ .parents = try a.dupe(?u32, s.parents), .rest_local = local, .inverse_bind = binds, .root = s.root, .name = if (s.name) |name| try a.dupe(u8, name) else null };
+    }
+    return .{ .arena = arena, .asset = .{ .mesh = mesh, .skeleton = skeleton, .shapes = shapes, .shape_weights = try a.dupe(f32, source.shape_weights), .name = try a.dupe(u8, source.name), .node_name = if (source.node_name) |name| try a.dupe(u8, name) else null, .scene_name = if (source.scene_name) |name| try a.dupe(u8, name) else null, .color_attribute = if (source.color_attribute) |name| try a.dupe(u8, name) else null, .tangent_attribute = if (source.tangent_attribute) |name| try a.dupe(u8, name) else null } };
+}
+
+/// Sample a decoded/native asset using explicit local pose deltas and shape
+/// weights. Null weights select file defaults. Imported inverse binds retain
+/// their actual glTF meaning, including the standard identity default.
+pub fn evaluate(a: A, asset: Asset, pose_delta: []const g.math.Mat4, shape_weights: ?[]const f64) ![]g.Vec3 {
+    if (asset.schema_version != 1) return error.UnsupportedSchema;
+    try asset.mesh.validate();
+    if (shape_weights) |weights| {
+        if (weights.len != asset.shapes.len) return error.InvalidShapeSize;
+    }
+    if (asset.shape_weights.len != 0 and asset.shape_weights.len != asset.shapes.len) return error.InvalidShapeSize;
+    const layers = try a.alloc(g.morph.Layer, asset.shapes.len);
+    defer a.free(layers);
+    for (asset.shapes, layers, 0..) |shape, *layer, i| layer.* = .{ .deltas = shape.deltas, .weight = if (shape_weights) |weights| weights[i] else if (asset.shape_weights.len != 0) asset.shape_weights[i] else 0 };
+    const composed = try g.morph.compose(a, asset.mesh.positions, layers);
+    if (asset.skeleton) |skeleton| {
+        defer a.free(composed);
+        if (skeleton.parents.len != asset.mesh.group_names.len) return error.InvalidGltfSkin;
+        var identities: []g.math.Mat4 = &.{};
+        defer if (identities.len != 0) a.free(identities);
+        const delta = if (pose_delta.len != 0) pose_delta else blk: {
+            identities = try a.alloc(g.math.Mat4, skeleton.parents.len);
+            @memset(identities, g.math.identity);
+            break :blk identities;
+        };
+        const palette = try g.deform.evaluatePaletteWithBind(a, skeleton.parents, skeleton.rest_local, delta, skeleton.inverse_bind);
+        defer palette.deinit(a);
+        return g.deform.linearBlendSkinning(a, composed, asset.mesh.weights, palette.skin);
+    }
+    if (pose_delta.len != 0 or asset.mesh.weights.len != 0) {
+        a.free(composed);
+        return error.MissingGltfSkin;
+    }
+    return composed;
+}

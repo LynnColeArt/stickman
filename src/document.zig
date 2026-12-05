@@ -1,0 +1,1103 @@
+const std = @import("std");
+const color = @import("color.zig");
+pub const Vec3 = [3]f32;
+pub const MirrorAxis = enum { x, y };
+pub const max_points = 128;
+pub const max_edges = 256;
+pub const Mode = enum { ordinary, fused };
+pub const Generation = struct { mode: Mode = .ordinary, cell_size: f32 = 0.05, blend: f32 = 0.08, refine: bool = true };
+pub const Point = struct {
+    id: u32,
+    position: Vec3,
+    radius: f32,
+    mirror: ?u32 = null,
+    width: ?f32 = null,
+    depth: ?f32 = null,
+    negative: bool = false,
+    color: color.RGB = color.default_srgb,
+    blend: ?f32 = null,
+    pub fn size(self: Point) Vec3 {
+        return .{ self.width orelse self.radius * 2, self.radius * 2, self.depth orelse self.radius * 2 };
+    }
+};
+pub const Edge = struct { a: u32, b: u32, width_scale: f32 = 1, depth_scale: f32 = 1, negative: bool = false, blend: ?f32 = null };
+const V5Edge = struct { a: u32, b: u32, width_scale: f32 = 1, depth_scale: f32 = 1, negative: bool = false };
+const LegacyPoint = struct { id: u32, position: Vec3, radius: f32, mirror: ?u32 = null };
+const LegacyEdge = struct { a: u32, b: u32 };
+const LegacyDisk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, points: []const LegacyPoint, edges: []const LegacyEdge };
+const V2Point = struct { id: u32, position: Vec3, radius: f32, mirror: ?u32 = null, width: ?f32 = null, depth: ?f32 = null, negative: bool = false };
+const LegacyGeneration = struct { mode: Mode = .ordinary, cell_size: f32 = 0.05, blend: f32 = 0.08 };
+const V2Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: LegacyGeneration, points: []const V2Point, edges: []const V5Edge };
+const V4Point = struct { id: u32, position: Vec3, radius: f32, mirror: ?u32 = null, width: ?f32 = null, depth: ?f32 = null, negative: bool = false, color: color.RGB = color.default_srgb };
+const V3Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: LegacyGeneration, points: []const V4Point, edges: []const V5Edge };
+const V4Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const V4Point, edges: []const V5Edge };
+const V5Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const V5Edge };
+pub const Disk = struct { version: u32 = 6, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const Edge };
+pub const Document = struct {
+    points: [max_points]Point = undefined,
+    edges: [max_edges]Edge = undefined,
+    point_count: usize = 0,
+    edge_count: usize = 0,
+    next_id: u32 = 1,
+    symmetry: bool = true,
+    segments: u32 = 32,
+    rings: u32 = 24,
+    generation: Generation = .{},
+
+    pub fn pointSlice(self: *const Document) []const Point {
+        return self.points[0..self.point_count];
+    }
+    pub fn edgeSlice(self: *const Document) []const Edge {
+        return self.edges[0..self.edge_count];
+    }
+    pub fn index(self: *const Document, id: u32) ?usize {
+        for (self.pointSlice(), 0..) |p, i| if (p.id == id) return i;
+        return null;
+    }
+    pub fn add(self: *Document, position: Vec3, r: f32) !u32 {
+        if (self.point_count == max_points or self.next_id == std.math.maxInt(u32)) return error.PointLimit;
+        for (position) |v| if (!std.math.isFinite(v) or @abs(v) > 100) return error.InvalidPosition;
+        if (!std.math.isFinite(r) or r < 0.02 or r > 3) return error.InvalidRadius;
+        const id = self.next_id;
+        self.next_id += 1;
+        self.points[self.point_count] = .{ .id = id, .position = position, .radius = r };
+        self.point_count += 1;
+        return id;
+    }
+    fn edgeBetween(self: *const Document, a: u32, b: u32) ?usize {
+        for (self.edgeSlice(), 0..) |e, i| if ((e.a == a and e.b == b) or (e.a == b and e.b == a)) return i;
+        return null;
+    }
+    pub fn connect(self: *Document, a: u32, b: u32) !void {
+        if (a == b or self.index(a) == null or self.index(b) == null) return error.InvalidEdge;
+        if (self.edgeBetween(a, b) != null) return error.DuplicateEdge;
+        if (self.edge_count == max_edges) return error.EdgeLimit;
+        self.edges[self.edge_count] = .{ .a = a, .b = b };
+        self.edge_count += 1;
+    }
+    pub fn figure() Document {
+        @setEvalBranchQuota(10000);
+        var d: Document = .{};
+        const positions = [_]Vec3{ .{ 0, 0, 0 }, .{ 0, 0.65, 0 }, .{ 0, 1.12, 0 }, .{ 0, 1.62, 0 }, .{ -0.55, 0.88, 0 }, .{ -1, 0.48, 0 }, .{ -1.3, 0.22, 0 }, .{ 0.55, 0.88, 0 }, .{ 1, 0.48, 0 }, .{ 1.3, 0.22, 0 }, .{ -0.32, -0.65, 0 }, .{ -0.4, -1.3, 0 }, .{ -0.4, -1.38, 0.25 }, .{ 0.32, -0.65, 0 }, .{ 0.4, -1.3, 0 }, .{ 0.4, -1.38, 0.25 } };
+        const radii = [_]f32{ 0.28, 0.32, 0.15, 0.34, 0.2, 0.14, 0.16, 0.2, 0.14, 0.16, 0.23, 0.15, 0.18, 0.23, 0.15, 0.18 };
+        for (positions, radii) |p, r| _ = d.add(p, r) catch unreachable;
+        const links = [_][2]u32{ .{ 1, 2 }, .{ 2, 3 }, .{ 3, 4 }, .{ 2, 5 }, .{ 5, 6 }, .{ 6, 7 }, .{ 2, 8 }, .{ 8, 9 }, .{ 9, 10 }, .{ 1, 11 }, .{ 11, 12 }, .{ 12, 13 }, .{ 1, 14 }, .{ 14, 15 }, .{ 15, 16 } };
+        for (links) |e| d.connect(e[0], e[1]) catch unreachable;
+        for ([_][2]u32{ .{ 5, 8 }, .{ 6, 9 }, .{ 7, 10 }, .{ 11, 14 }, .{ 12, 15 }, .{ 13, 16 } }) |pair| {
+            d.points[pair[0] - 1].mirror = pair[1];
+            d.points[pair[1] - 1].mirror = pair[0];
+        }
+        return d;
+    }
+    pub fn setQuality(self: *Document, fine: bool) void {
+        self.generation.refine = true;
+        self.segments = if (fine) 64 else 32;
+        self.rings = if (fine) 48 else 24;
+        self.generation.cell_size = if (fine) 0.025 else 0.05;
+    }
+    pub fn carvedDemo() Document {
+        var doc: Document = .{ .symmetry = false, .generation = .{ .mode = .fused, .cell_size = 0.06, .blend = 0.05 } };
+        const body = doc.add(.{ 0, 0, 0 }, 0.8) catch unreachable;
+        doc.dimensions(body, .{ 1.8, 1.6, 1.0 }) catch unreachable;
+        const left = doc.add(.{ -1.1, 0.6, 0 }, 0.3) catch unreachable;
+        doc.dimensions(left, .{ 0.5, 0.6, 0.4 }) catch unreachable;
+        const right = doc.add(.{ 1.1, 0.6, 0 }, 0.3) catch unreachable;
+        doc.dimensions(right, .{ 0.5, 0.6, 0.4 }) catch unreachable;
+        doc.connect(body, left) catch unreachable;
+        doc.connect(body, right) catch unreachable;
+        doc.branchScale(0, 0.8, 0.65) catch unreachable;
+        doc.branchScale(1, 0.8, 0.65) catch unreachable;
+        const cut = doc.add(.{ 0, 0.15, -0.8 }, 0.28) catch unreachable;
+        doc.setNegative(cut, true, false) catch unreachable;
+        _ = doc.extend(cut, .{ 0, 0, 1.6 }) catch unreachable;
+        return doc;
+    }
+    pub fn coloredDemo() Document {
+        var doc: Document = .{ .symmetry = false, .generation = .{ .mode = .fused, .cell_size = 0.06, .blend = 0.04 } };
+        const first = doc.add(.{ -0.9, 0, 0 }, 0.45) catch unreachable;
+        _ = doc.extend(first, .{ 0, 0.8, 0 }) catch unreachable;
+        doc.setObjectColor(first, .{ 0.15, 0.55, 0.95 }) catch unreachable;
+        const second = doc.add(.{ 0.9, 0.1, 0 }, 0.55) catch unreachable;
+        doc.setObjectColor(second, .{ 0.95, 0.68, 0.15 }) catch unreachable;
+        const cut = doc.add(.{ -0.9, 0.1, 0 }, 0.18) catch unreachable;
+        doc.dimensions(cut, .{ 0.36, 0.36, 1.2 }) catch unreachable;
+        doc.setNegative(cut, true, false) catch unreachable;
+        doc.setObjectColor(cut, .{ 0.1, 0.9, 0.2 }) catch unreachable;
+        return doc;
+    }
+    pub fn setPointBlend(self: *Document, id: u32, blend: ?f32) !void {
+        if (blend) |value| if (!std.math.isFinite(value) or value < 0 or value > 0.5) return error.InvalidPointBlend;
+        const index_ = self.index(id) orelse return error.InvalidSelection;
+        var next = self.*;
+        next.points[index_].blend = blend;
+        if (next.symmetry) if (next.points[index_].mirror) |m| {
+            next.points[next.index(m) orelse return error.InvalidMirror].blend = blend;
+        };
+        try next.validate();
+        self.* = next;
+    }
+    fn connectedPoints(self: *const Document, id: u32) ![max_points]bool {
+        var selected = [_]bool{false} ** max_points;
+        selected[self.index(id) orelse return error.InvalidSelection] = true;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (self.edgeSlice()) |e| {
+                const a = self.index(e.a).?;
+                const b = self.index(e.b).?;
+                if (selected[a] != selected[b]) {
+                    selected[a] = true;
+                    selected[b] = true;
+                    changed = true;
+                }
+            }
+        }
+        return selected;
+    }
+    pub fn translateObject(self: *Document, id: u32, delta: Vec3) !void {
+        const selected = try self.connectedPoints(id);
+        var next = self.*;
+        for (next.points[0..next.point_count], 0..) |*p, i| {
+            if (selected[i]) for (0..3) |k| {
+                p.position[k] += delta[k];
+            };
+        }
+        try next.validate();
+        self.* = next;
+    }
+    pub fn setObjectColor(self: *Document, id: u32, rgb: color.RGB) !void {
+        for (rgb) |v| if (!std.math.isFinite(v) or v < 0 or v > 1) return error.InvalidColor;
+        const selected = try self.connectedPoints(id);
+        for (self.points[0..self.point_count], 0..) |*p, i| if (selected[i]) {
+            p.color = rgb;
+        };
+    }
+    pub fn move(self: *Document, id: u32, position: Vec3) !void {
+        for (position) |v| if (!std.math.isFinite(v) or @abs(v) > 100) return error.InvalidPosition;
+        const i = self.index(id) orelse return error.InvalidSelection;
+        var next = self.*;
+        var adjusted = position;
+        if (next.symmetry and next.points[i].mirror == null and @abs(next.points[i].position[0]) < 0.0001) adjusted[0] = 0;
+        next.points[i].position = adjusted;
+        if (next.symmetry) if (next.points[i].mirror) |mirror| {
+            const j = next.index(mirror) orelse return error.InvalidMirror;
+            next.points[j].position = .{ -adjusted[0], adjusted[1], adjusted[2] };
+        };
+        try next.validate();
+        self.* = next;
+    }
+    pub fn translateBranch(self: *Document, edge: usize, delta: Vec3) !void {
+        if (edge >= self.edge_count) return error.InvalidEdge;
+        for (delta) |v| if (!std.math.isFinite(v)) return error.InvalidPosition;
+        var next = self.*;
+        const e = self.edges[edge];
+        const indices = [_]usize{ self.index(e.a) orelse return error.InvalidEdge, self.index(e.b) orelse return error.InvalidEdge };
+        var adjusted = delta;
+        // A rigid symmetric translation must keep centerline points on X=0.
+        // A branch joining a mirror pair likewise cannot translate across X.
+        if (self.symmetry) for (indices) |i| {
+            const p = self.points[i];
+            if ((p.mirror == null and @abs(p.position[0]) < 0.0001) or p.mirror == e.a or p.mirror == e.b) adjusted[0] = 0;
+        };
+        for (indices) |i| for (0..3) |k| {
+            next.points[i].position[k] = self.points[i].position[k] + adjusted[k];
+        };
+        if (self.symmetry) for (indices) |i| {
+            if (self.points[i].mirror) |id| {
+                if (id == e.a or id == e.b) continue;
+                const j = self.index(id) orelse return error.InvalidMirror;
+                const position = next.points[i].position;
+                next.points[j].position = .{ -position[0], position[1], position[2] };
+            }
+        };
+        // Validate once after the complete batch, never between endpoint moves.
+        try next.validate();
+        self.* = next;
+    }
+    pub fn radius(self: *Document, id: u32, r: f32) !void {
+        if (!std.math.isFinite(r) or r < 0.02 or r > 3) return error.InvalidRadius;
+        const i = self.index(id) orelse return error.InvalidSelection;
+        var next = self.*;
+        const ratio = r / next.points[i].radius;
+        if (next.points[i].width) |w| next.points[i].width = w * ratio;
+        if (next.points[i].depth) |z| next.points[i].depth = z * ratio;
+        next.points[i].radius = r;
+        if (next.symmetry) if (next.points[i].mirror) |mirror| {
+            const j = next.index(mirror) orelse return error.InvalidMirror;
+            next.points[j].radius = r;
+            next.points[j].width = next.points[i].width;
+            next.points[j].depth = next.points[i].depth;
+        };
+        try next.validate();
+        self.* = next;
+    }
+    pub fn dimensions(self: *Document, id: u32, size: Vec3) !void {
+        for (size) |v| if (!std.math.isFinite(v) or v < 0.04 or v > 6) return error.InvalidDimensions;
+        var next = self.*;
+        const i = next.index(id) orelse return error.InvalidSelection;
+        next.points[i].radius = size[1] / 2;
+        next.points[i].width = if (size[0] == size[1]) null else size[0];
+        next.points[i].depth = if (size[2] == size[1]) null else size[2];
+        if (next.symmetry) if (next.points[i].mirror) |m| {
+            const j = next.index(m) orelse return error.InvalidMirror;
+            next.points[j].radius = next.points[i].radius;
+            next.points[j].width = next.points[i].width;
+            next.points[j].depth = next.points[i].depth;
+        };
+        try next.validate();
+        self.* = next;
+    }
+    pub fn branchScale(self: *Document, edge: usize, width: f32, depth: f32) !void {
+        if (edge >= self.edge_count) return error.InvalidEdge;
+        var next = self.*;
+        next.edges[edge].width_scale = width;
+        next.edges[edge].depth_scale = depth;
+        const e = next.edges[edge];
+        const pa = next.points[next.index(e.a).?];
+        const pb = next.points[next.index(e.b).?];
+        if (next.symmetry) {
+            const ma = pa.mirror orelse if (@abs(pa.position[0]) < 0.0001) pa.id else 0;
+            const mb = pb.mirror orelse if (@abs(pb.position[0]) < 0.0001) pb.id else 0;
+            for (next.edges[0..next.edge_count]) |*q| if ((q.a == ma and q.b == mb) or (q.a == mb and q.b == ma)) {
+                q.width_scale = width;
+                q.depth_scale = depth;
+            };
+        }
+        try next.validate();
+        self.* = next;
+    }
+    pub fn branchBlend(self: *Document, edge: usize, blend: ?f32) !void {
+        if (edge >= self.edge_count) return error.InvalidEdge;
+        if (blend) |value| if (!std.math.isFinite(value) or value < 0 or value > 0.5) return error.InvalidBranchBlend;
+        var next = self.*;
+        next.edges[edge].blend = blend;
+        const e = next.edges[edge];
+        const a = next.points[next.index(e.a).?];
+        const b = next.points[next.index(e.b).?];
+        if (next.symmetry) {
+            const ma = a.mirror orelse if (@abs(a.position[0]) < 0.0001) a.id else 0;
+            const mb = b.mirror orelse if (@abs(b.position[0]) < 0.0001) b.id else 0;
+            for (next.edges[0..next.edge_count]) |*other| if ((other.a == ma and other.b == mb) or (other.a == mb and other.b == ma)) {
+                other.blend = blend;
+            };
+        }
+        try next.validate();
+        self.* = next;
+    }
+    pub fn branchNegative(self: *Document, edge: usize, negative: bool) !void {
+        if (edge >= self.edge_count) return error.InvalidEdge;
+        var next = self.*;
+        next.edges[edge].negative = negative;
+        const e = next.edges[edge];
+        const a = next.points[next.index(e.a).?];
+        const b = next.points[next.index(e.b).?];
+        if (next.symmetry) {
+            const ma = a.mirror orelse if (@abs(a.position[0]) < 0.0001) a.id else 0;
+            const mb = b.mirror orelse if (@abs(b.position[0]) < 0.0001) b.id else 0;
+            for (next.edges[0..next.edge_count]) |*other| if ((other.a == ma and other.b == mb) or (other.a == mb and other.b == ma)) {
+                other.negative = negative;
+            };
+        }
+        if (negative) next.generation.mode = .fused;
+        try next.validate();
+        self.* = next;
+    }
+    pub fn setNegative(self: *Document, id: u32, negative: bool, structure: bool) !void {
+        var next = self.*;
+        var selected = [_]bool{false} ** max_points;
+        selected[next.index(id) orelse return error.InvalidSelection] = true;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            if (next.symmetry) for (next.pointSlice(), 0..) |p, i| {
+                if (selected[i]) if (p.mirror) |m| {
+                    const other = next.index(m).?;
+                    if (!selected[other]) {
+                        selected[other] = true;
+                        changed = true;
+                    }
+                };
+            };
+            if (structure) for (next.edgeSlice()) |e| {
+                const a = next.index(e.a).?;
+                const b = next.index(e.b).?;
+                if (selected[a] != selected[b]) {
+                    selected[a] = true;
+                    selected[b] = true;
+                    changed = true;
+                }
+            };
+        }
+        for (next.points[0..next.point_count], 0..) |*p, i| if (selected[i]) {
+            p.negative = negative;
+        };
+        if (structure) for (next.edges[0..next.edge_count]) |*e| {
+            if (selected[next.index(e.a).?] and selected[next.index(e.b).?]) e.negative = negative;
+        };
+        if (negative) next.generation.mode = .fused;
+        try next.validate();
+        self.* = next;
+    }
+    fn appendReflectedPoint(self: *Document, point: Point, axis: MirrorAxis) !usize {
+        var copy = point;
+        copy.position[@intFromEnum(axis)] *= -1;
+        copy.mirror = null;
+        copy.id = try self.add(copy.position, copy.radius);
+        const index_ = self.point_count - 1;
+        self.points[index_] = copy;
+        return index_;
+    }
+
+    fn pairPoints(self: *Document, a: usize, b: usize) void {
+        self.points[a].mirror = self.points[b].id;
+        self.points[b].mirror = self.points[a].id;
+    }
+
+    fn copyEdge(self: *Document, edge: Edge, a: u32, b: u32) !usize {
+        try self.connect(a, b);
+        const i = self.edge_count - 1;
+        self.edges[i] = edge;
+        self.edges[i].a = a;
+        self.edges[i].b = b;
+        return i;
+    }
+
+    pub fn mirrorCopy(self: *Document, axis: MirrorAxis) !void {
+        var next = self.*;
+        var targets: [max_points]usize = undefined;
+        const coordinate = @intFromEnum(axis);
+        for (self.pointSlice(), 0..) |p, i| {
+            targets[i] = i;
+            if (p.position[coordinate] == 0) continue;
+
+            targets[i] = try next.appendReflectedPoint(p, axis);
+            if (axis == .x and p.mirror == null) next.pairPoints(i, targets[i]);
+        }
+        // Keep an existing edit pair inside the copy when both partners are new.
+        // A shared joint on the plane keeps its original partner.
+        for (self.pointSlice(), 0..) |p, i| {
+            if (targets[i] == i) continue;
+            const partner = self.index(p.mirror orelse continue) orelse return error.InvalidMirror;
+            if (targets[partner] != partner) next.points[targets[i]].mirror = next.points[targets[partner]].id;
+        }
+        for (self.edgeSlice()) |edge| {
+            const a = self.index(edge.a) orelse return error.InvalidEdge;
+            const b = self.index(edge.b) orelse return error.InvalidEdge;
+            if (targets[a] == a and targets[b] == b) continue;
+            _ = try next.copyEdge(edge, next.points[targets[a]].id, next.points[targets[b]].id);
+        }
+        try next.validate();
+        self.* = next;
+    }
+
+    // Projects drawn with live symmetry off can have matching endpoints without
+    // pair metadata. Prefer an explicit link, then a unique reflected control.
+    fn splitMirrorEndpoint(self: *Document, id: u32) !u32 {
+        const i = self.index(id) orelse return error.InvalidEdge;
+        const p = self.points[i];
+        if (p.mirror) |paired| return paired;
+        if (@abs(p.position[0]) < 0.0001) return id;
+        const reflected: Vec3 = .{ -p.position[0], p.position[1], p.position[2] };
+        var match: ?usize = null;
+        for (self.pointSlice(), 0..) |other, j| {
+            if (other.mirror != null or other.negative != p.negative or !std.meta.eql(other.position, reflected)) continue;
+            if (match != null) return error.AmbiguousMirrorPoint;
+            match = j;
+        }
+        const j = match orelse try self.appendReflectedPoint(p, .x);
+        self.pairPoints(i, j);
+        return self.points[j].id;
+    }
+
+    pub fn splitBranch(self: *Document, edge: usize) !u32 {
+        if (edge >= self.edge_count) return error.InvalidEdge;
+        var next = self.*;
+        const counterpart = if (self.symmetry) blk: {
+            const e = self.edges[edge];
+            const a = try next.splitMirrorEndpoint(e.a);
+            const b = try next.splitMirrorEndpoint(e.b);
+            break :blk next.edgeBetween(a, b) orelse try next.copyEdge(e, a, b);
+        } else edge;
+        const fresh = try next.insertMidpoint(edge);
+        if (counterpart != edge) {
+            const paired = try next.insertMidpoint(counterpart);
+            next.pairPoints(next.index(fresh).?, next.index(paired).?);
+        }
+        try next.validate();
+        self.* = next;
+        return fresh;
+    }
+
+    fn insertMidpoint(self: *Document, edge: usize) !u32 {
+        if (self.edge_count == max_edges) return error.EdgeLimit;
+        const e = self.edges[edge];
+        const a = self.points[self.index(e.a).?];
+        const b = self.points[self.index(e.b).?];
+        var position: Vec3 = undefined;
+        var size: Vec3 = undefined;
+        for (0..3) |i| {
+            position[i] = (a.position[i] + b.position[i]) * 0.5;
+            size[i] = (a.size()[i] + b.size()[i]) * 0.5;
+        }
+        const id = try self.add(position, size[1] * 0.5);
+        const joint = &self.points[self.point_count - 1];
+        joint.width = if (size[0] == size[1]) null else size[0];
+        joint.depth = if (size[2] == size[1]) null else size[2];
+        joint.negative = e.negative;
+        for (0..3) |i| joint.color[i] = (a.color[i] + b.color[i]) * 0.5;
+        joint.blend = e.blend orelse if (a.blend != null or b.blend != null)
+            ((a.blend orelse self.generation.blend) + (b.blend orelse self.generation.blend)) * 0.5
+        else
+            null;
+        self.edges[edge].b = id;
+        self.edges[self.edge_count] = e;
+        self.edges[self.edge_count].a = id;
+        self.edge_count += 1;
+        return id;
+    }
+
+    pub fn extend(self: *Document, id: u32, delta: Vec3) !u32 {
+        // Work on a copy: capacity errors never leave half an edit.
+        var next = self.*;
+        const p = next.points[next.index(id) orelse return error.InvalidSelection];
+        var position = p.position;
+        for (0..3) |k| position[k] += delta[k];
+        const fresh = try next.add(position, p.radius);
+        next.points[next.index(fresh).?].width = p.width;
+        next.points[next.index(fresh).?].depth = p.depth;
+        next.points[next.index(fresh).?].negative = p.negative;
+        next.points[next.index(fresh).?].color = p.color;
+        try next.connect(id, fresh);
+        next.edges[next.edge_count - 1].negative = p.negative;
+        if (next.symmetry and (p.mirror != null or @abs(position[0]) > 0.0001)) {
+            const mirror_parent = p.mirror orelse id;
+            const other = try next.add(.{ -position[0], position[1], position[2] }, p.radius);
+            next.points[next.index(other).?].width = next.points[next.index(fresh).?].width;
+            next.points[next.index(other).?].depth = next.points[next.index(fresh).?].depth;
+            next.points[next.index(other).?].negative = p.negative;
+            next.points[next.index(other).?].color = next.points[next.index(mirror_parent).?].color;
+            try next.connect(mirror_parent, other);
+            next.edges[next.edge_count - 1].negative = p.negative;
+            next.points[next.index(fresh).?].mirror = other;
+            next.points[next.index(other).?].mirror = fresh;
+        }
+        try next.validate();
+        self.* = next;
+        return fresh;
+    }
+    pub fn delete(self: *Document, id: u32) !void {
+        const i = self.index(id) orelse return error.InvalidSelection;
+        const other = if (self.symmetry) self.points[i].mirror else null;
+        var n: usize = 0;
+        for (self.pointSlice()) |p| if (p.id != id and p.id != (other orelse id)) {
+            self.points[n] = p;
+            n += 1;
+        };
+        self.point_count = n;
+        n = 0;
+        for (self.edgeSlice()) |e| if (self.index(e.a) != null and self.index(e.b) != null) {
+            self.edges[n] = e;
+            n += 1;
+        };
+        self.edge_count = n;
+        for (self.points[0..self.point_count]) |*p| if (p.mirror == id or p.mirror == other) {
+            p.mirror = null;
+        };
+    }
+    pub fn validate(self: *const Document) !void {
+        if (!std.math.isFinite(self.generation.cell_size) or self.generation.cell_size < 0.005 or self.generation.cell_size > 0.5 or !std.math.isFinite(self.generation.blend) or self.generation.blend < 0 or self.generation.blend > 0.5) return error.InvalidGenerationSettings;
+        if (self.point_count > max_points or self.edge_count > max_edges or self.segments < 6 or self.segments > 64 or self.rings < 4 or self.rings > 48) return error.InvalidLimits;
+        for (self.pointSlice(), 0..) |p, i| {
+            if (p.id == 0 or p.id >= self.next_id) return error.InvalidIdentity;
+            for (self.points[0..i]) |q| if (p.id == q.id) return error.DuplicateIdentity;
+            for (p.position) |v| if (!std.math.isFinite(v) or @abs(v) > 100) return error.InvalidPosition;
+            if (!std.math.isFinite(p.radius) or p.radius < 0.02 or p.radius > 3) return error.InvalidRadius;
+            if (p.blend) |value| if (!std.math.isFinite(value) or value < 0 or value > 0.5) return error.InvalidPointBlend;
+            for (p.color) |v| if (!std.math.isFinite(v) or v < 0 or v > 1) return error.InvalidColor;
+            for (p.size()) |v| if (!std.math.isFinite(v) or v < 0.04 or v > 6) return error.InvalidDimensions;
+            if (p.negative and self.generation.mode != .fused) return error.SubtractionRequiresFused;
+            if (p.mirror) |m| {
+                const j = self.index(m) orelse return error.InvalidMirror;
+                if (m == p.id or self.points[j].mirror != p.id) return error.InvalidMirror;
+            }
+        }
+        for (self.edgeSlice(), 0..) |e, i| {
+            if (!std.math.isFinite(e.width_scale) or !std.math.isFinite(e.depth_scale) or e.width_scale < 0.1 or e.width_scale > 3 or e.depth_scale < 0.1 or e.depth_scale > 3) return error.InvalidBranchScale;
+            if (e.blend) |value| if (!std.math.isFinite(value) or value < 0 or value > 0.5) return error.InvalidBranchBlend;
+            if (e.negative and self.generation.mode != .fused) return error.SubtractionRequiresFused;
+            if (e.a == e.b or self.index(e.a) == null or self.index(e.b) == null) return error.InvalidEdge;
+            const a = self.points[self.index(e.a).?].position;
+            const b = self.points[self.index(e.b).?].position;
+            var length: f32 = 0;
+            for (0..3) |k| length += (a[k] - b[k]) * (a[k] - b[k]);
+            if (length < 0.000001) return error.CollapsedEdge;
+            for (self.edges[0..i]) |q| if ((e.a == q.a and e.b == q.b) or (e.a == q.b and e.b == q.a)) return error.DuplicateEdge;
+        }
+    }
+    pub fn eql(self: *const Document, other: *const Document) bool {
+        if (self.point_count != other.point_count or self.edge_count != other.edge_count or self.next_id != other.next_id or self.symmetry != other.symmetry or self.segments != other.segments or self.rings != other.rings or !std.meta.eql(self.generation, other.generation)) return false;
+        for (self.pointSlice(), other.pointSlice()) |a, b| if (!std.meta.eql(a, b)) return false;
+        for (self.edgeSlice(), other.edgeSlice()) |a, b| if (!std.meta.eql(a, b)) return false;
+        return true;
+    }
+    pub fn encode(self: *const Document, a: std.mem.Allocator) ![]u8 {
+        try self.validate();
+        return std.json.Stringify.valueAlloc(a, Disk{ .next_id = self.next_id, .symmetry = self.symmetry, .segments = self.segments, .rings = self.rings, .generation = self.generation, .points = self.pointSlice(), .edges = self.edgeSlice() }, .{ .whitespace = .indent_2 });
+    }
+    pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Document {
+        if (bytes.len > 1024 * 1024) return error.ProjectTooLarge;
+        const header = try std.json.parseFromSlice(struct { version: u32 }, a, bytes, .{ .ignore_unknown_fields = true });
+        defer header.deinit();
+        var doc: Document = .{};
+        switch (header.value.version) {
+            1 => {
+                const parsed = try std.json.parseFromSlice(LegacyDisk, a, bytes, .{});
+                defer parsed.deinit();
+                const disk = parsed.value;
+                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
+                doc.next_id = disk.next_id;
+                doc.symmetry = disk.symmetry;
+                doc.segments = disk.segments;
+                doc.rings = disk.rings;
+                for (disk.points, 0..) |p, i| doc.points[i] = .{ .id = p.id, .position = p.position, .radius = p.radius, .mirror = p.mirror };
+                for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b };
+                doc.point_count = disk.points.len;
+                doc.edge_count = disk.edges.len;
+            },
+            2 => {
+                const parsed = try std.json.parseFromSlice(V2Disk, a, bytes, .{});
+                defer parsed.deinit();
+                const disk = parsed.value;
+                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
+                doc = .{ .next_id = disk.next_id, .symmetry = disk.symmetry, .segments = disk.segments, .rings = disk.rings, .generation = .{ .mode = disk.generation.mode, .cell_size = disk.generation.cell_size, .blend = disk.generation.blend }, .point_count = disk.points.len, .edge_count = disk.edges.len };
+                for (disk.points, 0..) |p, i| doc.points[i] = .{ .id = p.id, .position = p.position, .radius = p.radius, .mirror = p.mirror, .width = p.width, .depth = p.depth, .negative = p.negative };
+                for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b, .width_scale = e.width_scale, .depth_scale = e.depth_scale, .negative = e.negative };
+            },
+            3 => {
+                const parsed = try std.json.parseFromSlice(V3Disk, a, bytes, .{});
+                defer parsed.deinit();
+                const disk = parsed.value;
+                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
+                doc = .{ .next_id = disk.next_id, .symmetry = disk.symmetry, .segments = disk.segments, .rings = disk.rings, .generation = .{ .mode = disk.generation.mode, .cell_size = disk.generation.cell_size, .blend = disk.generation.blend }, .point_count = disk.points.len, .edge_count = disk.edges.len };
+                for (disk.points, 0..) |p, i| doc.points[i] = .{ .id = p.id, .position = p.position, .radius = p.radius, .mirror = p.mirror, .width = p.width, .depth = p.depth, .negative = p.negative, .color = p.color };
+                for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b, .width_scale = e.width_scale, .depth_scale = e.depth_scale, .negative = e.negative };
+            },
+            4 => {
+                const parsed = try std.json.parseFromSlice(V4Disk, a, bytes, .{});
+                defer parsed.deinit();
+                const disk = parsed.value;
+                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
+                doc = .{ .next_id = disk.next_id, .symmetry = disk.symmetry, .segments = disk.segments, .rings = disk.rings, .generation = disk.generation, .point_count = disk.points.len, .edge_count = disk.edges.len };
+                for (disk.points, 0..) |p, i| doc.points[i] = .{ .id = p.id, .position = p.position, .radius = p.radius, .mirror = p.mirror, .width = p.width, .depth = p.depth, .negative = p.negative, .color = p.color };
+                for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b, .width_scale = e.width_scale, .depth_scale = e.depth_scale, .negative = e.negative };
+            },
+            5 => {
+                const parsed = try std.json.parseFromSlice(V5Disk, a, bytes, .{});
+                defer parsed.deinit();
+                const disk = parsed.value;
+                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
+                doc = .{ .next_id = disk.next_id, .symmetry = disk.symmetry, .segments = disk.segments, .rings = disk.rings, .generation = disk.generation, .point_count = disk.points.len, .edge_count = disk.edges.len };
+                @memcpy(doc.points[0..doc.point_count], disk.points);
+                for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b, .width_scale = e.width_scale, .depth_scale = e.depth_scale, .negative = e.negative };
+            },
+            6 => {
+                const parsed = try std.json.parseFromSlice(Disk, a, bytes, .{});
+                defer parsed.deinit();
+                const disk = parsed.value;
+                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
+                doc = .{ .next_id = disk.next_id, .symmetry = disk.symmetry, .segments = disk.segments, .rings = disk.rings, .generation = disk.generation, .point_count = disk.points.len, .edge_count = disk.edges.len };
+                @memcpy(doc.points[0..doc.point_count], disk.points);
+                @memcpy(doc.edges[0..doc.edge_count], disk.edges);
+            },
+            else => return error.UnsupportedVersion,
+        }
+        try doc.validate();
+        return doc;
+    }
+};
+pub const History = struct {
+    undo_items: [64]Document = undefined,
+    redo_items: [64]Document = undefined,
+    undo_count: usize = 0,
+    redo_count: usize = 0,
+    fn push(items: *[64]Document, count: *usize, d: Document) void {
+        if (count.* == 64) {
+            std.mem.copyForwards(Document, items[0..63], items[1..64]);
+            count.* = 63;
+        }
+        items[count.*] = d;
+        count.* += 1;
+    }
+    pub fn record(self: *History, before: Document) void {
+        push(&self.undo_items, &self.undo_count, before);
+        self.redo_count = 0;
+    }
+    pub fn undo(self: *History, doc: *Document) bool {
+        if (self.undo_count == 0) return false;
+        push(&self.redo_items, &self.redo_count, doc.*);
+        self.undo_count -= 1;
+        doc.* = self.undo_items[self.undo_count];
+        return true;
+    }
+    pub fn redo(self: *History, doc: *Document) bool {
+        if (self.redo_count == 0) return false;
+        push(&self.undo_items, &self.undo_count, doc.*);
+        self.redo_count -= 1;
+        doc.* = self.redo_items[self.redo_count];
+        return true;
+    }
+};
+test "symmetry, branching, delete and history survive project roundtrip" {
+    const a = std.testing.allocator;
+    var d = Document.figure();
+    const original = try d.encode(a);
+    defer a.free(original);
+    var h = try a.create(History);
+    defer a.destroy(h);
+    h.* = .{};
+    h.record(d);
+    const id = try d.extend(7, .{ -0.3, 0.2, 0 });
+    try d.move(id, .{ -1.6, 0.5, 0.2 });
+    try d.radius(id, 0.24);
+    try d.validate();
+    const bytes = try d.encode(a);
+    defer a.free(bytes);
+    var reopened = try Document.decode(a, bytes);
+    try std.testing.expectEqual(d.point_count, reopened.point_count);
+    try reopened.delete(id);
+    try reopened.validate();
+    try std.testing.expectEqual(@as(usize, 16), reopened.point_count);
+    try std.testing.expect(h.undo(&d));
+    const restored = try d.encode(a);
+    defer a.free(restored);
+    try std.testing.expectEqualStrings(original, restored);
+    try std.testing.expect(h.redo(&d));
+    try std.testing.expectEqual(@as(usize, 18), d.point_count);
+}
+test "malformed project and failed edits preserve document" {
+    const a = std.testing.allocator;
+    var d = Document.figure();
+    try std.testing.expectError(error.InvalidRadius, d.radius(1, std.math.nan(f32)));
+    d.edges[0].b = 999;
+    try std.testing.expectError(error.InvalidEdge, d.validate());
+    try std.testing.expectError(error.MissingField, Document.decode(a, "{\"oops\":1}"));
+}
+
+test "capacity and collapsed-edge failures are atomic" {
+    var d = Document.figure();
+    const before = d;
+    try std.testing.expectError(error.CollapsedEdge, d.move(4, d.points[2].position));
+    try std.testing.expect(d.eql(&before));
+    while (d.point_count < max_points - 1) _ = try d.add(.{ 2, 2, 0 }, 0.1);
+    const full = d;
+    try std.testing.expectError(error.PointLimit, d.extend(7, .{ -0.4, 0, 0 }));
+    try std.testing.expect(d.eql(&full));
+}
+
+test "version migration, anisotropic profiles and subtractive structures roundtrip" {
+    const a = std.testing.allocator;
+    const legacy = "{\"version\":1,\"next_id\":2,\"symmetry\":false,\"segments\":12,\"rings\":8,\"points\":[{\"id\":1,\"position\":[0,0,0],\"radius\":0.5}],\"edges\":[]}";
+    var doc = try Document.decode(a, legacy);
+    try std.testing.expectEqual(Mode.ordinary, doc.generation.mode);
+    try std.testing.expectEqual(@as(f32, 1), doc.points[0].size()[0]);
+    try doc.dimensions(1, .{ 1.8, 1.2, 0.4 });
+    const next = try doc.extend(1, .{ 0, 1, 0 });
+    try doc.branchScale(0, 1.3, 0.6);
+    try doc.setNegative(next, true, true);
+    try std.testing.expect(doc.points[0].negative and doc.points[1].negative and doc.edges[0].negative);
+    const bytes = try doc.encode(a);
+    defer a.free(bytes);
+    const reopened = try Document.decode(a, bytes);
+    try std.testing.expect(doc.eql(&reopened));
+    const before = doc;
+    try std.testing.expectError(error.InvalidDimensions, doc.dimensions(1, .{ 0, 1, 1 }));
+    try std.testing.expect(doc.eql(&before));
+    try std.testing.expectError(error.UnsupportedVersion, Document.decode(a, "{\"version\":7}"));
+}
+
+test "object colors isolate disconnected structures and survive history and format migration" {
+    const a = std.testing.allocator;
+    var doc: Document = .{ .symmetry = false };
+    const one = try doc.add(.{ -1, 0, 0 }, 0.3);
+    const two = try doc.extend(one, .{ 0, 1, 0 });
+    const other = try doc.add(.{ 1, 0, 0 }, 0.3);
+    const before = doc;
+    try doc.setObjectColor(two, .{ 0.1, 0.6, 1 });
+    try std.testing.expectEqual(@as(f32, 0.1), doc.points[doc.index(one).?].color[0]);
+    try std.testing.expectEqual(color.default_srgb, doc.points[doc.index(other).?].color);
+    const child = try doc.extend(two, .{ 0, 1, 0 });
+    try std.testing.expectEqual(doc.points[0].color, doc.points[doc.index(child).?].color);
+    const encoded = try doc.encode(a);
+    defer a.free(encoded);
+    const reopened = try Document.decode(a, encoded);
+    try std.testing.expect(doc.eql(&reopened));
+    const stable = doc;
+    try std.testing.expectError(error.InvalidColor, doc.setObjectColor(one, .{ 1.1, 0, 0 }));
+    try std.testing.expect(doc.eql(&stable));
+    try std.testing.expect(!doc.eql(&before));
+}
+
+test "mirrored branch children inherit their own parent object's color" {
+    var doc: Document = .{};
+    const one = try doc.add(.{ -1, 0, 0 }, 0.3);
+    const two = try doc.add(.{ 1, 0, 0 }, 0.3);
+    doc.points[0].mirror = two;
+    doc.points[1].mirror = one;
+    try doc.setObjectColor(one, .{ 0.1, 0.5, 0.9 });
+    try doc.setObjectColor(two, .{ 0.9, 0.7, 0.1 });
+    const fresh = try doc.extend(one, .{ 0, 0.6, 0 });
+    const counterpart = doc.points[doc.index(fresh).?].mirror.?;
+    try std.testing.expectEqual(doc.points[0].color, doc.points[doc.index(fresh).?].color);
+    try std.testing.expectEqual(doc.points[1].color, doc.points[doc.index(counterpart).?].color);
+}
+test "version 2 projects migrate with the previous warm object color" {
+    const a = std.testing.allocator;
+    const bytes = "{\"version\":2,\"next_id\":2,\"symmetry\":false,\"segments\":16,\"rings\":12,\"generation\":{},\"points\":[{\"id\":1,\"position\":[0,0,0],\"radius\":0.4}],\"edges\":[]}";
+    const doc = try Document.decode(a, bytes);
+    try std.testing.expectEqual(color.default_srgb, doc.points[0].color);
+}
+
+test "point blend overrides are local, mirrored deliberately, resettable and persistent" {
+    const a = std.testing.allocator;
+    var doc = Document.figure();
+    const global = doc.generation.blend;
+    try doc.setPointBlend(7, 0.25);
+    try std.testing.expectEqual(@as(?f32, 0.25), doc.points[6].blend);
+    try std.testing.expectEqual(@as(?f32, 0.25), doc.points[9].blend);
+    try std.testing.expectEqual(@as(?f32, null), doc.points[0].blend);
+    try std.testing.expectEqual(global, doc.generation.blend);
+    doc.symmetry = false;
+    try doc.setPointBlend(7, 0);
+    try std.testing.expectEqual(@as(?f32, 0), doc.points[6].blend);
+    const bytes = try doc.encode(a);
+    defer a.free(bytes);
+    const reopened = try Document.decode(a, bytes);
+    try std.testing.expect(doc.eql(&reopened));
+    const before = doc;
+    try std.testing.expectError(error.InvalidPointBlend, doc.setPointBlend(7, std.math.nan(f32)));
+    try std.testing.expect(doc.eql(&before));
+    try doc.setPointBlend(7, null);
+    try std.testing.expectEqual(@as(?f32, null), doc.points[6].blend);
+}
+
+test "branch blends preserve point settings, mirror, reset, history and roundtrip" {
+    const a = std.testing.allocator;
+    var doc = Document.figure();
+    try doc.setPointBlend(5, 0.12);
+    const before = doc;
+    try doc.branchBlend(3, 0.3); // 2->5 mirrors 2->8.
+    try std.testing.expectEqual(@as(?f32, 0.3), doc.edges[3].blend);
+    try std.testing.expectEqual(@as(?f32, 0.3), doc.edges[6].blend);
+    try std.testing.expectEqual(@as(?f32, null), doc.edges[4].blend);
+    try std.testing.expectEqual(before.points[4].blend, doc.points[4].blend);
+    try std.testing.expectEqual(before.generation.blend, doc.generation.blend);
+    var history: History = .{};
+    history.record(before);
+    const edited = doc;
+    try std.testing.expect(history.undo(&doc));
+    try std.testing.expect(doc.eql(&before));
+    try std.testing.expect(history.redo(&doc));
+    try std.testing.expect(doc.eql(&edited));
+    doc.symmetry = false;
+    try doc.branchBlend(3, 0);
+    try std.testing.expectEqual(@as(?f32, 0), doc.edges[3].blend);
+    try std.testing.expectEqual(@as(?f32, 0.3), doc.edges[6].blend);
+    const encoded = try doc.encode(a);
+    defer a.free(encoded);
+    const decoded = try Document.decode(a, encoded);
+    try std.testing.expect(doc.eql(&decoded));
+    const valid = doc;
+    try std.testing.expectError(error.InvalidBranchBlend, doc.branchBlend(3, std.math.nan(f32)));
+    try std.testing.expectError(error.InvalidBranchBlend, doc.branchBlend(3, 0.51));
+    try std.testing.expectError(error.InvalidEdge, doc.branchBlend(doc.edge_count, 0.1));
+    try std.testing.expect(doc.eql(&valid));
+    try doc.branchBlend(3, null);
+    try std.testing.expectEqual(@as(?f32, null), doc.edges[3].blend);
+}
+
+test "branch translation is atomic, rigid and preserves settings and neighbors" {
+    var doc: Document = .{ .symmetry = false };
+    const a = try doc.add(.{ 0, 0, 0 }, 0.2);
+    const b = try doc.add(.{ 1, 0, 0 }, 0.3);
+    try doc.connect(a, b);
+    try doc.branchBlend(0, 0.2);
+    const before = doc;
+    try doc.translateBranch(0, .{ 1, 0, 0 }); // First endpoint passes through the old second position.
+    try std.testing.expectEqual(Vec3{ 1, 0, 0 }, doc.points[0].position);
+    try std.testing.expectEqual(Vec3{ 2, 0, 0 }, doc.points[1].position);
+    try std.testing.expectEqual(before.edges[0], doc.edges[0]);
+    const neighbor = try doc.add(.{ 0, 0, 0 }, 0.2);
+    try doc.connect(a, neighbor);
+    const valid = doc;
+    try std.testing.expectError(error.CollapsedEdge, doc.translateBranch(0, .{ -1, 0, 0 }));
+    try std.testing.expectError(error.InvalidPosition, doc.translateBranch(0, .{ 100, 0, 0 }));
+    try std.testing.expectError(error.InvalidPosition, doc.translateBranch(0, .{ std.math.nan(f32), 0, 0 }));
+    try std.testing.expectError(error.InvalidEdge, doc.translateBranch(doc.edge_count, .{ 0, 0, 0 }));
+    try std.testing.expect(doc.eql(&valid));
+    try doc.translateBranch(0, .{ 0, 0.5, 0.25 });
+    try std.testing.expectEqual(valid.points[2], doc.points[2]);
+    const bytes = try doc.encode(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+    const reopened = try Document.decode(std.testing.allocator, bytes);
+    try std.testing.expect(doc.eql(&reopened));
+}
+test "placing a whole object translates its graph atomically and leaves other objects alone" {
+    var doc = Document.figure();
+    const loose = try doc.add(.{ 0, 0, 0 }, 0.3);
+    const before = doc;
+    const delta: Vec3 = .{ 0.5, -0.25, 1.25 };
+    try doc.translateObject(7, delta);
+    var expected = before;
+    for (expected.points[0 .. expected.point_count - 1]) |*p| {
+        for (0..3) |axis| p.position[axis] += delta[axis];
+    }
+    try std.testing.expect(doc.eql(&expected));
+    try std.testing.expectError(error.InvalidPosition, doc.translateObject(7, .{ 100, 0, 0 }));
+    try std.testing.expectError(error.InvalidSelection, doc.translateObject(999, delta));
+    try std.testing.expect(doc.eql(&expected));
+    try doc.translateObject(loose, delta);
+    try std.testing.expectEqual(delta, doc.points[doc.index(loose).?].position);
+}
+
+test "branch translation mirrors once and preserves rigid centerline and mirror-pair links" {
+    var doc = Document.figure();
+    const before = doc;
+    try doc.translateBranch(4, .{ -0.2, 0.3, 0.1 }); // 5->6 mirrors 8->9.
+    for ([_]usize{ 4, 5 }) |i| {
+        const p = doc.points[i];
+        for ([_]f32{ -0.2, 0.3, 0.1 }, 0..) |delta, k| try std.testing.expectApproxEqAbs(before.points[i].position[k] + delta, p.position[k], 1e-6);
+        const q = doc.points[doc.index(p.mirror.?).?];
+        try std.testing.expectEqual(Vec3{ -p.position[0], p.position[1], p.position[2] }, q.position);
+    }
+    doc = before;
+    try doc.translateBranch(3, .{ 0.4, 0.2, 0 }); // 2->5 includes the centerline.
+    try std.testing.expectEqual(before.points[1].position[0], doc.points[1].position[0]);
+    try std.testing.expectEqual(before.points[4].position[0], doc.points[4].position[0]);
+    var pair: Document = .{ .symmetry = false };
+    _ = try pair.add(.{ -1, 0, 0 }, 0.2);
+    _ = try pair.add(.{ 1, 0, 0 }, 0.2);
+    try pair.connect(1, 2);
+    pair.points[0].mirror = 2;
+    pair.points[1].mirror = 1;
+    pair.symmetry = true;
+    try pair.translateBranch(0, .{ 0.5, 0.3, 0 });
+    try std.testing.expectEqual(Vec3{ -1, 0.3, 0 }, pair.points[0].position);
+    try std.testing.expectEqual(Vec3{ 1, 0.3, 0 }, pair.points[1].position);
+}
+
+test "split a tapered cutter and its mirrored branch as one topology edit" {
+    var doc = Document.figure();
+    try doc.dimensions(5, .{ 0.7, 0.4, 0.2 });
+    try doc.branchScale(3, 0.7, 1.3);
+    try doc.branchBlend(3, 0.12);
+    try doc.branchNegative(3, true);
+    const before = doc;
+    const id = try doc.splitBranch(3);
+    const joint = doc.points[doc.index(id).?];
+    const other = doc.points[doc.index(joint.mirror.?).?];
+    try std.testing.expectEqual(before.point_count + 2, doc.point_count);
+    try std.testing.expectEqual(before.edge_count + 2, doc.edge_count);
+    try std.testing.expectEqual(id, other.mirror.?);
+    try std.testing.expectEqual(-joint.position[0], other.position[0]);
+    try std.testing.expectEqual(before.points[4].position[0] * 0.5, joint.position[0]);
+    try std.testing.expectEqual(@as(?f32, 0.12), joint.blend);
+    try std.testing.expect(joint.negative and other.negative);
+    for (joint.size(), before.points[1].size(), before.points[4].size()) |d, a, b| try std.testing.expectEqual((a + b) * 0.5, d);
+    for ([_]usize{ 3, 6, before.edge_count, before.edge_count + 1 }) |i| {
+        const e = doc.edges[i];
+        try std.testing.expect(e.negative and e.blend == 0.12 and e.width_scale == 0.7 and e.depth_scale == 1.3);
+    }
+    const original = before.edges[3];
+    try std.testing.expectEqual(original.a, doc.edges[3].a);
+    try std.testing.expectEqual(id, doc.edges[3].b);
+    try std.testing.expectEqual(id, doc.edges[before.edge_count].a);
+    try std.testing.expectEqual(original.b, doc.edges[before.edge_count].b);
+    const saved = try doc.encode(std.testing.allocator);
+    defer std.testing.allocator.free(saved);
+    const reopened = try Document.decode(std.testing.allocator, saved);
+    try std.testing.expect(doc.eql(&reopened));
+}
+
+test "branch split keeps centerline single and rejects partial and collapsed splits" {
+    var doc = Document.figure();
+    const middle = try doc.splitBranch(0);
+    try std.testing.expectEqual(@as(usize, 17), doc.point_count);
+    try std.testing.expectEqual(@as(?u32, null), doc.points[doc.index(middle).?].mirror);
+    try std.testing.expectEqual(@as(?f32, null), doc.points[doc.index(middle).?].blend);
+    while (doc.point_count < max_points - 1) _ = try doc.add(.{ 0, 0, 2 }, 0.2);
+    const full = doc;
+    try std.testing.expectError(error.PointLimit, doc.splitBranch(3));
+    try std.testing.expect(doc.eql(&full));
+    doc = .{};
+    _ = try doc.add(.{ 0, 0, 0 }, 0.2);
+    _ = try doc.add(.{ 0, 0.0015, 0 }, 0.2);
+    try doc.connect(1, 2);
+    const short = doc;
+    try std.testing.expectError(error.CollapsedEdge, doc.splitBranch(0));
+    try std.testing.expect(doc.eql(&short));
+}
+
+test "whole-model mirror copies share plane joints and preserve point and edge properties" {
+    for ([_]MirrorAxis{ .x, .y }) |axis| {
+        var doc: Document = .{ .symmetry = false };
+        const root = try doc.add(.{ 0, 0, 0 }, 0.3);
+        const tip = try doc.add(.{ -1, 2, 0.4 }, 0.2);
+        const seam = try doc.add(.{ 0, 0, 1 }, 0.12);
+        const cutter = try doc.add(.{ 2, -0.5, 0.1 }, 0.4);
+        try doc.connect(root, tip);
+        try doc.connect(root, seam);
+        try doc.setNegative(cutter, true, false);
+        try doc.dimensions(tip, .{ 0.8, 0.4, 0.6 });
+        try doc.setObjectColor(root, .{ 0.3, 0.4, 0.7 });
+        try doc.setPointBlend(tip, 0.17);
+        try doc.branchNegative(0, true);
+        try doc.branchScale(0, 1.3, 0.8);
+        try doc.branchBlend(0, 0.15);
+        const before = doc;
+        try doc.mirrorCopy(axis);
+        try std.testing.expectEqual(@as(usize, 6), doc.point_count);
+        try std.testing.expectEqual(@as(usize, 3), doc.edge_count);
+        for (before.pointSlice(), doc.pointSlice()[0..4], 0..) |p, actual, i| {
+            var expected = p;
+            if (axis == .x and (i == 1 or i == 3)) expected.mirror = doc.points[if (i == 1) @as(usize, 4) else 5].id;
+            try std.testing.expectEqual(expected, actual);
+        }
+        try std.testing.expectEqualSlices(Edge, before.edgeSlice(), doc.edgeSlice()[0..2]);
+        for ([_]usize{ 1, 3 }, doc.pointSlice()[4..], 0..) |i, actual, offset| {
+            var expected = before.points[i];
+            expected.id = before.next_id + @as(u32, @intCast(offset));
+            expected.position[@intFromEnum(axis)] *= -1;
+            if (axis == .x) expected.mirror = before.points[i].id;
+            try std.testing.expectEqual(expected, actual);
+        }
+        var edge = before.edges[0];
+        edge.b = doc.points[4].id;
+        try std.testing.expectEqual(edge, doc.edges[2]);
+        const bytes = try doc.encode(std.testing.allocator);
+        defer std.testing.allocator.free(bytes);
+        const reopened = try Document.decode(std.testing.allocator, bytes);
+        try std.testing.expect(doc.eql(&reopened));
+    }
+}
+
+test "mirror copies remap internal X edit pairs without reassigning shared joints" {
+    var doc: Document = .{};
+    const a = try doc.add(.{ 0, 1, 0 }, 0.2);
+    const arm = try doc.extend(a, .{ 1, 0, 0 });
+    const original_partner = doc.points[doc.index(arm).?].mirror.?;
+    try doc.mirrorCopy(.y);
+    try std.testing.expectEqual(original_partner, doc.points[doc.index(arm).?].mirror.?);
+    const left = doc.points[4];
+    const right = doc.points[5];
+    try std.testing.expectEqual(right.id, left.mirror.?);
+    try doc.move(left.id, .{ 0.75, -1.5, 0 });
+    try std.testing.expectEqual(Vec3{ -0.75, -1.5, 0 }, doc.points[5].position);
+    try std.testing.expectEqual(Vec3{ 1, 1, 0 }, doc.points[doc.index(arm).?].position);
+
+    doc = .{ .symmetry = false };
+    _ = try doc.add(.{ 1, 0, 0 }, 0.2);
+    _ = try doc.add(.{ -1, 1, 0 }, 0.2);
+    doc.points[0].mirror = 2;
+    doc.points[1].mirror = 1;
+    try doc.mirrorCopy(.y);
+    try std.testing.expectEqual(@as(?u32, 2), doc.points[0].mirror);
+    try std.testing.expectEqual(@as(?u32, 1), doc.points[1].mirror);
+    try std.testing.expectEqual(@as(?u32, null), doc.points[2].mirror);
+}
+
+test "plane-only reflection is a no-op and mirror-copy capacity failures are atomic" {
+    var doc: Document = .{};
+    for (0..max_points) |i| _ = try doc.add(.{ 0, @as(f32, @floatFromInt(i)) * 0.1, 0 }, 0.2);
+    const full = doc;
+    try doc.mirrorCopy(.x);
+    try std.testing.expect(doc.eql(&full));
+    try std.testing.expectError(error.PointLimit, doc.mirrorCopy(.y));
+    try std.testing.expect(doc.eql(&full));
+
+    doc = .{};
+    for (0..24) |i| _ = try doc.add(.{ @floatFromInt(i + 1), 0, 0 }, 0.2);
+    outer: for (doc.pointSlice(), 0..) |a, i| {
+        for (doc.pointSlice()[i + 1 ..]) |b| {
+            try doc.connect(a.id, b.id);
+            if (doc.edge_count == max_edges) break :outer;
+        }
+    }
+    const dense = doc;
+    try std.testing.expectError(error.EdgeLimit, doc.mirrorCopy(.x));
+    try std.testing.expect(doc.eql(&dense));
+}
+
+test "live split finds an unlinked reversed branch or adds its missing reflection" {
+    for ([_]bool{ true, false }) |has_reflection| {
+        var doc: Document = .{};
+        const origin = try doc.add(.{ 0, 0, 0 }, 0.3);
+        const tip = try doc.add(.{ 1, 2, 0.5 }, 0.2);
+        try doc.connect(origin, tip);
+        try doc.branchScale(0, 0.6, 1.2);
+        if (has_reflection) {
+            const opposite = try doc.add(.{ -1, 2, 0.5 }, 0.2);
+            try doc.connect(opposite, origin);
+        }
+        const joint_id = try doc.splitBranch(0);
+        const joint = doc.points[doc.index(joint_id).?];
+        try std.testing.expectEqual(@as(usize, 5), doc.point_count);
+        try std.testing.expectEqual(@as(usize, 4), doc.edge_count);
+        const opposite = doc.points[doc.index(doc.points[1].mirror.?).?];
+        const paired_joint = doc.points[doc.index(joint.mirror.?).?];
+        try std.testing.expectEqual(Vec3{ -1, 2, 0.5 }, opposite.position);
+        try std.testing.expectEqual(Vec3{ -0.5, 1, 0.25 }, paired_joint.position);
+        try std.testing.expect(doc.edgeBetween(origin, paired_joint.id) != null);
+        try std.testing.expect(doc.edgeBetween(paired_joint.id, opposite.id) != null);
+        const reflected_edge = doc.edges[doc.edgeBetween(origin, paired_joint.id).?];
+        try std.testing.expectEqual(if (has_reflection) @as(f32, 1) else @as(f32, 0.6), reflected_edge.width_scale);
+        try doc.move(joint.id, .{ 0.7, 1, 0 });
+        try std.testing.expectEqual(Vec3{ -0.7, 1, 0 }, doc.points[doc.index(paired_joint.id).?].position);
+    }
+}
+
+test "split of a self-reflecting span inserts one center joint and ambiguity rolls back" {
+    var doc: Document = .{};
+    const a = try doc.add(.{ -1, 1, 0 }, 0.2);
+    const b = try doc.add(.{ 1, 1, 0 }, 0.2);
+    try doc.connect(a, b);
+    const id = try doc.splitBranch(0);
+    try std.testing.expectEqual(@as(usize, 3), doc.point_count);
+    try std.testing.expectEqual(@as(usize, 2), doc.edge_count);
+    try std.testing.expectEqual(Vec3{ 0, 1, 0 }, doc.points[doc.index(id).?].position);
+    try std.testing.expectEqual(@as(?u32, null), doc.points[doc.index(id).?].mirror);
+    doc = .{};
+    _ = try doc.add(.{ 1, 0, 0 }, 0.2);
+    _ = try doc.add(.{ 2, 0, 0 }, 0.2);
+    _ = try doc.add(.{ -2, 0, 0 }, 0.2);
+    _ = try doc.add(.{ -2, 0, 0 }, 0.2);
+    try doc.connect(1, 2);
+    const before = doc;
+    try std.testing.expectError(error.AmbiguousMirrorPoint, doc.splitBranch(0));
+    try std.testing.expect(doc.eql(&before));
+    doc.symmetry = false;
+    _ = try doc.splitBranch(0);
+    try std.testing.expectEqual(@as(usize, 5), doc.point_count);
+    try std.testing.expectEqual(@as(usize, 2), doc.edge_count);
+}
+
+test "extending a mirrored limb preserves its profile until a point is resized" {
+    var doc: Document = .{};
+    try std.testing.expectEqual(Mode.ordinary, doc.generation.mode);
+    const root = try doc.add(.{ 0, 0, 0 }, 0.2);
+    const profile: Vec3 = .{ 0.58, 0.4, 0.24 };
+    try doc.dimensions(root, profile);
+    const elbow = try doc.extend(root, .{ 0.5, 0.5, 0 });
+    const wrist = try doc.extend(elbow, .{ 0.2, -0.3, 0.2 });
+    for (doc.pointSlice()) |p| try std.testing.expectEqual(profile, p.size());
+    const pointed: Vec3 = .{ 0.06, 0.05, 0.04 };
+    try doc.dimensions(wrist, pointed);
+    const tip = try doc.extend(wrist, .{ 0, 0, 0.3 });
+    const endpoint = doc.points[doc.index(tip).?];
+    try std.testing.expectEqual(pointed, endpoint.size());
+    try std.testing.expectEqual(pointed, doc.points[doc.index(endpoint.mirror.?).?].size());
+    try std.testing.expectEqual(profile, doc.points[doc.index(elbow).?].size());
+    const json = try doc.encode(std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    const reopened = try Document.decode(std.testing.allocator, json);
+    try std.testing.expect(doc.eql(&reopened));
+}

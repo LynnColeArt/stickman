@@ -1,0 +1,102 @@
+{
+  "version": 2,
+  "next_id": 6,
+  "symmetry": false,
+  "segments": 16,
+  "rings": 12,
+  "generation": {
+    "mode": "fused",
+    "cell_size": 0.05,
+    "blend": 0.15
+  },
+  "points": [
+    {
+      "id": 1,
+      "position": [
+        0,
+        0,
+        0
+      ],
+      "radius": 0.800000011920929,
+      "mirror": null,
+      "width": 1.7999999523162842,
+      "depth": 1,
+      "negative": false
+    },
+    {
+      "id": 2,
+      "position": [
+        -1.100000023841858,
+        0.6000000238418579,
+        0
+      ],
+      "radius": 0.30000001192092896,
+      "mirror": null,
+      "width": 0.5,
+      "depth": 0.4000000059604645,
+      "negative": false
+    },
+    {
+      "id": 3,
+      "position": [
+        1.100000023841858,
+        0.6000000238418579,
+        0
+      ],
+      "radius": 0.30000001192092896,
+      "mirror": null,
+      "width": 0.5,
+      "depth": 0.4000000059604645,
+      "negative": false
+    },
+    {
+      "id": 4,
+      "position": [
+        0,
+        0.15000000596046448,
+        -0.800000011920929
+      ],
+      "radius": 0.2800000011920929,
+      "mirror": null,
+      "width": null,
+      "depth": null,
+      "negative": true
+    },
+    {
+      "id": 5,
+      "position": [
+        0,
+        0.15000000596046448,
+        0.800000011920929
+      ],
+      "radius": 0.23800000548362732,
+      "mirror": null,
+      "width": null,
+      "depth": null,
+      "negative": true
+    }
+  ],
+  "edges": [
+    {
+      "a": 1,
+      "b": 2,
+      "width_scale": 0.800000011920929,
+      "depth_scale": 0.6499999761581421,
+      "negative": false
+    },
+    {
+      "a": 1,
+      "b": 3,
+      "width_scale": 0.800000011920929,
+      "depth_scale": 0.6499999761581421,
+      "negative": false
+    },
+    {
+      "a": 4,
+      "b": 5,
+      "width_scale": 1,
+      "depth_scale": 1,
+      "negative": true
+    }
+  ]
+}

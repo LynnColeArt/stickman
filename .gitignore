@@ -1,0 +1,6 @@
+/.zig-cache/
+/zig-out/
+/out/
+/dist/
+/core
+/core.*

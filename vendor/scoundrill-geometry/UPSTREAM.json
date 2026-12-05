@@ -1,0 +1,37 @@
+{
+  "repository": "https://github.com/LynnColeArt/scoundrill-geometry.git",
+  "commit": "4a0dfef95d1c4b8c8fa2f0b8f621b514703613e4",
+  "files": {
+    "LICENSE": "97b28f48a124012b50eb8477e00fadeefba128f9fa8056763e86250c1ea12129",
+    "src/animation.zig": "367a45ab9f34175c12f4a132b0025f48104d328e578703744f288928b733f66b",
+    "src/asset_cli.zig": "1ff5e1ec2f9b8836ee84de60b70fa9991ff7a60fbd6ae1a2f65973a8777467f6",
+    "src/attributes.zig": "5d69d0b24285384ac3f9dfb471c39c7696b3094114ebbfd32d0715c6906ee9e7",
+    "src/brush.zig": "dafbec0032e047f5cec770609020cd38843cf1a4800d0febd910009dcc33f12c",
+    "src/c_api.zig": "b3b4786cbae142da18243d79dc9239d01fdce87bb5141904513c1f1bc70afa3d",
+    "src/coordinate.zig": "0af252a9de0bacbc9c2541e361d1c47387cd0763127ce264057637eb6f092845",
+    "src/corrective.zig": "bab0bb4d39b5da363d922398b3077d02fffae7ac502e4e4d2b3ddd769fc85950",
+    "src/deform.zig": "5c6629e2359a9fb5c53c8e04e77dab161c8c55a9684fb36183d4a1f2917c82e6",
+    "src/diagnostics.zig": "abecaa966c7e3b84bb93c6c50d4121d2ae25b8a294017c1d85911b9e277a6381",
+    "src/eval.zig": "75a9727df90ebe09d7a4e4ba38f9cfc423cae29e7ea77f6f521f43a1f9a3f0eb",
+    "src/gltf.zig": "618e96804d83f7910256cedcf9f9c09f76c27927c06e494b5c4e6ca91217a06e",
+    "src/main.zig": "215e1821b99405d64625e23697f4903bb9fb087307fb92f6a7ce7fd4886ffb17",
+    "src/math.zig": "d863bf15e37a7568848be9855d51007756322bbd5baed76746e1cd0d65e5f1ae",
+    "src/mesh_edit.zig": "d7c91fc7941efaca456b36b2ab04c078dcb55fc18025c22724be9fdb7cf34f59",
+    "src/mesh_io.zig": "1a16c8f27742174e933cee07bb4f328cd6a4dc87d16965e035d40a08eb55979c",
+    "src/mesh_ops.zig": "525ea11e3c6d11d84ab5347f41274e60e847778f8645fc92285e21dc107c747c",
+    "src/mesh_split.zig": "da26a008d4f8e0b0bab16fb407ec823e7b036f147b8f073ce2ec0fc3c3d0d724",
+    "src/morph.zig": "fbacbe249860f93da332586f8b424b9d3a594b7f1f2182f0f56f066f67a145f3",
+    "src/polygon.zig": "38f102108ee7848689805fb970dc8d11ef175aec85291d27e346c26b5926420d",
+    "src/remap.zig": "47336093efd2f548c963dfbf4aebf5509fd8d702b495ed2001a06245b2454e09",
+    "src/render.zig": "44da528bcce6f1a9a4dd08917a2d16128ecf70af21bc842189a73133d10713eb",
+    "src/root.zig": "8a1d95fec4652e8d204b525991c572b45e3c2ba3948294a5bfe46299a16770e0",
+    "src/tests.zig": "21fee00bb29a48f59c3844f83a4b650e7ef93e5e7fed9894253e38a0c1f5be34",
+    "src/topology.zig": "63a947deff634f2414ea72e6f3aff94ccd89068588393a37992c7109c7e70ec9",
+    "src/uv.zig": "e50e84f235fb6494a0e8bb079d3bfd2fffb925d7e23eba972e3d003f0bfff0d8",
+    "src/weights.zig": "1e745f9d5c3bd808cae8161456e5a71f2a9fcd61c6efa9477fff89aea45647bc"
+  },
+  "distribution_comment_only_overrides": {
+    "src/root.zig": "3112621621df45454a7cf32ff47e42f75e8101bfd40b72e5645506743265f463",
+    "src/uv.zig": "739ed3afa94fc5c2dd9e9e2009b125fe9cf0bd1d9867a22b0bf9de6fe2fc3e53"
+  }
+}

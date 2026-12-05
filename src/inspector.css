@@ -1,0 +1,36 @@
+/* Shared metrics for the two Adwaita variants. */
+#editor { font-family: "Inter", "Cantarell", sans-serif; }
+#command-bar { background-color: @theme_bg_color; border-bottom: 1px solid alpha(@theme_fg_color, .15); }
+#command-bar menubar { background: transparent; box-shadow: none; }
+#command-bar menubar > menuitem { padding: 6px 9px; }
+#brand { font-weight: 800; font-size: 17px; }
+#inspector { border-left: 1px solid alpha(@theme_fg_color, .15); background-color: @theme_bg_color; }
+#inspector-title { font-size: 19px; font-weight: 700; }
+#inspector notebook { border: none; background-color: transparent; }
+#inspector notebook > header { background: transparent; border: none; box-shadow: inset 0 -1px alpha(@theme_fg_color, .14); }
+#inspector notebook > header tabs { margin: 0 10px; }
+#inspector tab { padding: 7px 14px; }
+#inspector tab:checked { font-weight: 700; }
+.inspector-selection { font-weight: 700; font-size: 16px; }
+.section-label { font-size: 12px; font-weight: 700; color: alpha(@theme_fg_color, .76); margin-top: 8px; }
+#inspector entry { font-family: "DejaVu Sans Mono", monospace; font-size: 12px; min-height: 24px; padding: 1px 5px; }
+#inspector scale { padding: 6px 4px; }
+#inspector scale trough { min-height: 4px; }
+#inspector scale slider { min-width: 13px; min-height: 13px; margin: -5px; }
+#status-bar { font-size: 12px; padding: 7px 14px; border-top: 1px solid alpha(@theme_fg_color, .14); }
+
+#editor.night #command-bar, #editor.night #status-bar { background-color: #202930; color: #e4edf1; border-color: #37434c; }
+#editor.night #inspector { background-color: #222c33; border-color: #37434c; }
+#editor.night #inspector header { background: #222c33; }
+#editor.night #inspector viewport, #editor.night #inspector stack { background-color: #1d252c; }
+#editor.night #inspector tab:checked { box-shadow: inset 0 -2px #7ed8bf; color: #a6edd9; }
+#editor.night .section-label { color: #acc0cd; }
+#editor.night #inspector entry { background: #141c22; color: #e0eef3; border: 1px solid #45545e; box-shadow: none; }
+#editor.night #inspector entry:focus { border-color: #83dbc1; }
+#editor.night #inspector scale trough { background: #3b4852; border: none; }
+#editor.night #inspector scale highlight { background: #68bba9; border: none; }
+#editor.night #inspector scale slider { background: #c4e7df; border: 1px solid #15252b; box-shadow: none; }
+#editor.night #inspector scale:disabled slider, #editor.night #inspector scale:disabled highlight { background: #65727a; }
+#editor.night #inspector entry:disabled { color: #8f9aa2; border-color: #35434c; }
+#editor.night #command-bar .suggested-action { background: #96ddc9; color: #172c2b; border: none; text-shadow: none; box-shadow: none; font-weight: 700; }
+#editor.night #command-bar .suggested-action:hover { background: #b2ecd9; }
