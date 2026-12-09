@@ -57,6 +57,55 @@ From the binary package, render a preview or export a model without opening the 
 
 In a source checkout, the executable is `./zig-out/bin/stick-man`. Run `zig build test` to check the document, surface generators, and GLB exporter.
 
+## MCP server
+
+Stick Man includes a local stdio MCP server for creating and editing `.stick.json` models, rendering PNG previews, and exporting GLB meshes. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) to run it. A source checkout needs the build described above. In the Linux archive, the server uses the included executable.
+
+Add this entry to an MCP client's server configuration. Use absolute paths to the server script and an existing workspace directory.
+
+```json
+{
+  "mcpServers": {
+    "stick-man": {
+      "command": "uv",
+      "args": [
+        "run", "/path/to/stickman/tools/stick-man-mcp.py",
+        "--workspace", "/path/to/model-workspace"
+      ]
+    }
+  }
+}
+```
+
+Use `--binary /path/to/stick-man` to select a different build that includes MCP support. The first launch uses uv to install the server's Python dependencies. Model and output paths in tool calls are relative to the workspace, and their parent directories must already exist.
+
+| Tool | What it does |
+| --- | --- |
+| `create_model` | Save a new project, optionally applying an initial batch of operations |
+| `inspect_model` | Read a project's points, branches, surface settings, and revision |
+| `edit_model` | Apply an ordered batch using the latest revision returned for that project |
+| `render_preview` | Save a PNG and return the image inline |
+| `export_glb` | Save a GLB with vertex colors |
+
+For example, call `create_model` with the following arguments to make a tapered limb.
+
+```json
+{
+  "path": "limb.stick.json",
+  "operations": [
+    {"op": "add_point", "position": [0, 0, 0], "size": [0.5, 0.4, 0.4]},
+    {"op": "add_point", "position": [0.3, 0.8, 0], "size": [0.18, 0.22, 0.18]},
+    {"op": "connect", "endpoints": [1, 2]}
+  ]
+}
+```
+
+Call `render_preview` with `{"path": "limb.stick.json", "output": "limb.png"}` or `export_glb` with `{"path": "limb.stick.json", "output": "limb.glb"}`. Pass `"overwrite": true` to replace an existing PNG or GLB.
+
+Positions are XYZ in meters with Y up. Point sizes are width, height, and depth. New models start with symmetry off and point IDs start at 1. In an existing project, added points are assigned IDs from the returned `model.next_id`. Branch operations identify branches by their two endpoint IDs. Tool discovery exposes the accepted operations and their fields. An invalid edit leaves the project untouched. If a revision is stale, inspect the project again before retrying. The desktop editor can open the same project files.
+
+Run `uv run tools/test-stick-man-mcp.py` after building to verify the MCP workflow over stdio.
+
 ## License
 
 Stick Man is released under the [MIT License](LICENSE). The distribution includes the notices for the [geometry library](vendor/scoundrill-geometry/LICENSE) and the [Zig runtime](licenses/zig.txt).

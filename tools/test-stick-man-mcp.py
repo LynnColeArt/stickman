@@ -1,0 +1,111 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["mcp==1.30.0"]
+# ///
+"""End-to-end stdio test against a locally built Stick Man executable."""
+import asyncio
+import base64
+import json
+from pathlib import Path
+import shutil
+import struct
+from tempfile import TemporaryDirectory
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.types import ImageContent
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+async def check(workspace: Path) -> None:
+    legacy = workspace / "legacy.stick.json"
+    shutil.copyfile(ROOT / "examples" / "figure.stick.json", legacy)
+    before = legacy.read_bytes()
+    server = StdioServerParameters(command="uv", args=[
+        "run", str(ROOT / "tools" / "stick-man-mcp.py"), "--workspace", str(workspace),
+    ], env={"DISPLAY": "", "WAYLAND_DISPLAY": ""})
+
+    async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
+        await client.initialize()
+        assert {tool.name for tool in (await client.list_tools()).tools} == {
+            "create_model", "inspect_model", "edit_model", "render_preview", "export_glb",
+        }
+
+        async def call(tool: str, expected_error: str | None = None, **arguments):
+            result = await client.call_tool(tool, arguments)
+            if expected_error:
+                assert result.isError and expected_error in str(result.content), result
+            else:
+                assert not result.isError, result
+            return result
+
+        inspected = await call("inspect_model", path=legacy.name)
+        legacy_result = inspected.structuredContent
+        assert legacy_result["model"]["version"] == 6 and legacy.read_bytes() == before
+        await call("edit_model", path=legacy.name, revision=legacy_result["revision"], operations=[
+            {"op": "update_point", "id": 6, "position": [-1.1, 0.5, 0]},
+        ])
+        migrated = json.loads(legacy.read_bytes())
+        assert migrated["version"] == 6
+        partner = next(point for point in migrated["points"] if point["id"] == 9)
+        assert abs(partner["position"][0] - 1.1) < 1e-6
+
+        path = "model.stick.json"
+        created = await call("create_model", path=path, operations=[
+            {"op": "add_point", "position": [0, 0, 0], "size": [0.5, 0.4, 0.6]},
+            {"op": "add_point", "position": [0, 0.8, 0]},
+            {"op": "add_point", "position": [0.5, 1.1, 0]},
+            {"op": "connect", "endpoints": [1, 2]},
+            {"op": "connect", "endpoints": [2, 3]},
+        ])
+        original_revision = created.structuredContent["revision"]
+        assert created.structuredContent["model"]["next_id"] == 4
+        await call("create_model", "already exists", path=path)
+        await call("create_model", "workspace-relative", path="../outside.stick.json")
+        file = workspace / path
+        before = file.read_bytes()
+        await call("edit_model", "Edit 2 (connect): InvalidEdge", path=path, revision=original_revision, operations=[
+            {"op": "update_point", "id": 2, "size": [0.5, 0.6, 0.4]},
+            {"op": "connect", "endpoints": [2, 99]},
+        ])
+        assert file.read_bytes() == before
+        updated = await call("edit_model", path=path, revision=original_revision, operations=[
+            {"op": "split_branch", "endpoints": [2, 1]},
+            {"op": "update_branch", "endpoints": [4, 2], "scale": [0.8, 0.7]},
+            {"op": "disconnect", "endpoints": [2, 3]},
+            {"op": "delete_point", "id": 3},
+            {"op": "set_object_color", "id": 1, "rgb": [0.2, 0.5, 0.9]},
+            {"op": "set_surface", "mode": "fused", "cell_size": 0.06},
+            {"op": "add_point", "position": [0, 0.45, 0]},
+            {"op": "update_point", "id": 5, "size": [0.14, 0.14, 0.9], "negative": True},
+        ])
+        model = updated.structuredContent["model"]
+        assert [point["id"] for point in model["points"]] == [1, 2, 4, 5]
+        assert model["points"][-1]["negative"] and model["generation"]["mode"] == "fused"
+        await call("edit_model", "project has changed", path=path, revision=original_revision, operations=[])
+        inspected = await call("inspect_model", path=path)
+        assert inspected.structuredContent == updated.structuredContent
+
+        preview = await call("render_preview", path=path, output="preview.png")
+        image = next(item for item in preview.content if isinstance(item, ImageContent))
+        png = (workspace / "preview.png").read_bytes()
+        assert image.mimeType == "image/png" and base64.b64decode(image.data) == png
+        assert png.startswith(b"\x89PNG\r\n\x1a\n")
+        assert struct.unpack_from(">II", png, 16) == (1200, 900)
+        await call("export_glb", path=path, output="model.glb")
+        glb = (workspace / "model.glb").read_bytes()
+        assert struct.unpack_from("<4sII", glb) == (b"glTF", 2, len(glb))
+        chunk_len = struct.unpack_from("<I", glb, 12)[0]
+        asset = json.loads(glb[20:20 + chunk_len])
+        assert "COLOR_0" in asset["meshes"][0]["primitives"][0]["attributes"]
+        await call("export_glb", "already exists", path=path, output="model.glb")
+        assert (workspace / "model.glb").read_bytes() == glb
+        await call("export_glb", path=path, output="model.glb", overwrite=True)
+        assert (workspace / "model.glb").read_bytes() == glb
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as directory:
+        asyncio.run(check(Path(directory)))
+    print("Stick Man MCP integration passed.")

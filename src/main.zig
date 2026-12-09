@@ -32,6 +32,9 @@ pub fn main(init: std.process.Init) !void {
         try view.png(a, path, doc, mesh);
         return;
     }
+    if (args.len == 5 and std.mem.eql(u8, args[1], "--apply-edits")) {
+        return @import("project_cli.zig").applyEdits(a, init.io, args[2], args[3], args[4]);
+    }
     if (args.len != 4) return error.InvalidArguments;
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], a, .limited(1024 * 1024));
     defer a.free(bytes);

@@ -26,6 +26,8 @@ mkdir -p "$stage/$binary_tree/vendor/scoundrill-geometry"
 strip -o "$stage/$binary_tree/stick-man" zig-out/bin/stick-man
 chmod 755 "$stage/$binary_tree/stick-man"
 cp -R README.md LICENSE assets examples licenses "$stage/$binary_tree/"
+mkdir "$stage/$binary_tree/tools"
+cp tools/stick-man-mcp.py "$stage/$binary_tree/tools/"
 cp vendor/scoundrill-geometry/LICENSE "$stage/$binary_tree/vendor/scoundrill-geometry/"
 
 cd "$stage"
