@@ -69,7 +69,7 @@ Extract the ZIP and open **Stick Man.app**. The app is ad hoc signed and has no 
 
 ### Homebrew
 
-The formula builds Stick Man from source with Zig 0.16.0 and installs its runtime dependencies. It downloads the source archive from this private GitHub repository. The standard Homebrew install will work once that archive is publicly reachable. [Lynn Cole Art tap](https://github.com/LynnColeArt/homebrew-tools)
+The formula builds Stick Man from the versioned macOS source archive with Zig 0.16.0 and installs its runtime dependencies. [Lynn Cole Art tap](https://github.com/LynnColeArt/homebrew-tools)
 
 ```sh
 brew install lynncoleart/tools/stick-man
