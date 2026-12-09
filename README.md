@@ -106,6 +106,15 @@ Positions are XYZ in meters with Y up. Point sizes are width, height, and depth.
 
 Run `uv run tools/test-stick-man-mcp.py` after building to verify the MCP workflow over stdio.
 
+### MCP gallery
+
+These models were built, colored, and rendered through the MCP server. Click a preview for the full-size PNG or open the linked model in Stick Man.
+
+| Lantern Jelly | Luna Moth | Orrery |
+| :---: | :---: | :---: |
+| [![Turquoise jellyfish with six ribbon-like tentacles and floating bubbles](assets/gallery/lantern-jelly.png)](assets/gallery/lantern-jelly.png) | [![Green luna moth with gold eyespots and long hindwing tails](assets/gallery/luna-moth.png)](assets/gallery/luna-moth.png) | [![Three colored orbital rings and moons around an orange sun](assets/gallery/orrery.png)](assets/gallery/orrery.png) |
+| [Editable model](examples/gallery/lantern-jelly.stick.json) | [Editable model](examples/gallery/luna-moth.stick.json) | [Editable model](examples/gallery/orrery.stick.json) |
+
 ## License
 
 Stick Man is released under the [MIT License](LICENSE). The distribution includes the notices for the [geometry library](vendor/scoundrill-geometry/LICENSE) and the [Zig runtime](licenses/zig.txt).
