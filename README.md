@@ -6,7 +6,38 @@ Stick Man is a 3D modeler for Linux and Apple silicon Macs. Build figures from p
 
 ## Run on Linux
 
-Download and extract the Linux x86-64 archive from [Releases](https://github.com/LynnColeArt/stickman/releases). The executable uses the system GTK 3 and Cairo libraries. Launch Stick Man from the extracted directory.
+### Ubuntu 24.04 LTS (amd64)
+
+Add the signed Kinetic Actor APT archive once per system. [Kinetic Actor APT archive](https://packages.kinetic.actor/)
+
+```sh
+sudo apt update
+sudo apt install ca-certificates curl
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://packages.kinetic.actor/kinetic-actor-archive-keyring.gpg \
+  -o /etc/apt/keyrings/kinetic-actor.gpg
+sudo chmod 0644 /etc/apt/keyrings/kinetic-actor.gpg
+printf '%s\n' 'deb [arch=amd64 signed-by=/etc/apt/keyrings/kinetic-actor.gpg] https://packages.kinetic.actor/ ./' \
+  | sudo tee /etc/apt/sources.list.d/kinetic-actor.list >/dev/null
+```
+
+```sh
+sudo apt update
+sudo apt install stick-man
+stick-man
+```
+
+The package is `0.2.0-1`. You can also open **Stick Man** from the desktop application menu. Example projects are in `/usr/share/stick-man/examples`.
+
+### Linux x86-64 archive
+
+Download `stick-man-0.2.0-linux-x86_64.tar.gz` and `SHA256SUMS`. Verify the archive before extracting it. The executable uses the system GTK 3 and Cairo libraries. [Linux release](https://github.com/LynnColeArt/stickman/releases/tag/v0.2.0)
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+```
+
+Launch Stick Man from the extracted directory.
 
 ```sh
 ./stick-man
@@ -23,13 +54,31 @@ zig build -Doptimize=ReleaseSafe
 
 ## Run on macOS
 
-The Apple silicon build requires macOS 26 Tahoe. Download the macOS archive from [Releases](https://github.com/LynnColeArt/stickman/releases), extract it, and install the runtime dependencies using Homebrew.
+Stick Man requires an Apple silicon Mac running macOS 26 Tahoe or later. The File, Edit, and View menus are in the macOS menu bar. Use Command in place of Ctrl for the File and Edit shortcuts below.
+
+### Apple silicon ZIP
+
+Download `stick-man-0.2.1-macos-arm64.zip` and `SHA256SUMS-macos`. In the download directory, verify the ZIP and install the runtime libraries with Homebrew. [macOS release](https://github.com/LynnColeArt/stickman/releases/tag/v0.2.1)
 
 ```sh
+shasum -a 256 -c SHA256SUMS-macos
 brew install gtk+3 librsvg shared-mime-info
 ```
 
-Open **Stick Man.app** from the extracted folder. The File, Edit, and View menus are in the macOS menu bar. Use Command in place of Ctrl for the File and Edit shortcuts below.
+Extract the ZIP and open **Stick Man.app**. The app is ad hoc signed and has no Apple notarization. [Apple’s first-launch guidance](https://support.apple.com/en-us/102445)
+
+### Homebrew
+
+The formula builds Stick Man from source with Zig 0.16.0 and installs its runtime dependencies. It downloads the source archive from this private GitHub repository. The standard Homebrew install will work once that archive is publicly reachable. [Lynn Cole Art tap](https://github.com/LynnColeArt/homebrew-tools)
+
+```sh
+brew install lynncoleart/tools/stick-man
+stick-man
+```
+
+If Homebrew reports that the Xcode Command Line Tools are missing, run `xcode-select --install`. The formula also installs an app bundle that you can open with `open "$(brew --prefix stick-man)/libexec/Stick Man.app"`. Examples are under `share/stick-man/examples` in the formula’s prefix.
+
+### Package from source
 
 To package a source checkout on Apple silicon, install Zig **0.16.0**, `pkgconf`, and the dependencies above, then run `tools/package-macos.sh VERSION`. The script builds the current Git commit.
 
@@ -67,11 +116,11 @@ From the binary package, render a preview or export a model without opening the 
 ./stick-man --export examples/regular-bend.stick.json bend.glb
 ```
 
-In a source checkout, the executable is `./zig-out/bin/stick-man`. Run `zig build test` to check the document, surface generators, and GLB exporter.
+For APT or Homebrew installations, use `stick-man` on your PATH and point it at an installed example or your own project file. In a source checkout, the executable is `./zig-out/bin/stick-man`. Run `zig build test` to check the document, surface generators, and GLB exporter.
 
 ## MCP server
 
-Stick Man includes a local stdio MCP server for creating and editing `.stick.json` models, rendering PNG previews, and exporting GLB meshes. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) to run it. A source checkout needs the build described above. In the Linux archive, the server uses the included executable.
+Stick Man includes a local stdio MCP server for creating and editing `.stick.json` models, rendering PNG previews, and exporting GLB meshes. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) to run it. The Linux and macOS archives use the included executable. A source checkout uses the build described above.
 
 Add this entry to an MCP client's server configuration. Use absolute paths to the server script and an existing workspace directory.
 
@@ -88,6 +137,8 @@ Add this entry to an MCP client's server configuration. Use absolute paths to th
   }
 }
 ```
+
+With APT, set the script path to `/usr/share/stick-man/tools/stick-man-mcp.py`. With Homebrew, use `share/stick-man/tools/stick-man-mcp.py` under the prefix printed by `brew --prefix stick-man` and add `--binary` followed by the absolute executable path printed by `command -v stick-man`.
 
 Use `--binary /path/to/stick-man` to select a different build that includes MCP support. The first launch uses uv to install the server's Python dependencies. Model and output paths in tool calls are relative to the workspace, and their parent directories must already exist.
 
