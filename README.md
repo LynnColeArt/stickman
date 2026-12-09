@@ -2,7 +2,14 @@
 
 Stick Man is a 3D modeler for Linux and Apple silicon Macs. Build figures from points and branches. Pose a limb by dragging its joints, give it a broad shoulder or a pointed tip, then export the colored surface as a GLB mesh.
 
-![Stick Man’s viewport with two colored objects, height and width handles on the selected point, and the Point inspector](assets/editor.png)
+## MCP gallery
+
+These models were built, colored, and rendered through the MCP server. Click a preview for the full-size PNG or open the linked model in Stick Man.
+
+| Lantern Jelly | Luna Moth | Orrery |
+| :---: | :---: | :---: |
+| [![Turquoise jellyfish with six ribbon-like tentacles and floating bubbles](assets/gallery/lantern-jelly.png)](assets/gallery/lantern-jelly.png) | [![Green luna moth with gold eyespots and long hindwing tails](assets/gallery/luna-moth.png)](assets/gallery/luna-moth.png) | [![Three colored orbital rings and moons around an orange sun](assets/gallery/orrery.png)](assets/gallery/orrery.png) |
+| [Editable model](examples/gallery/lantern-jelly.stick.json) | [Editable model](examples/gallery/luna-moth.stick.json) | [Editable model](examples/gallery/orrery.stick.json) |
 
 ## Run on Linux
 
@@ -83,6 +90,8 @@ If Homebrew reports that the Xcode Command Line Tools are missing, run `xcode-se
 To package a source checkout on Apple silicon, install Zig **0.16.0**, `pkgconf`, and the dependencies above, then run `tools/package-macos.sh VERSION`. The script builds the current Git commit.
 
 ## Make a figure
+
+![Stick Man’s viewport with two colored objects, height and width handles on the selected point, and the Point inspector](assets/editor.png)
 
 1. Click **Add isolated point** to place the first joint. Press **E** to extend a limb or **B** to grow a branch. To try an existing model, choose **File → Open** and select [the example figure](examples/figure.stick.json).
 2. Drag a joint to pose it. Use the **Point** inspector to set its width, height and depth in meters. In the viewport, the purple diamonds adjust height, the green squares adjust width, and the blue squares adjust depth. For a pointed tip, make the last joint smaller than its neighbor.
@@ -168,15 +177,6 @@ Call `render_preview` with `{"path": "limb.stick.json", "output": "limb.png"}` o
 Positions are XYZ in meters with Y up. Point sizes are width, height, and depth. New models start with symmetry off and point IDs start at 1. In an existing project, added points are assigned IDs from the returned `model.next_id`. Branch operations identify branches by their two endpoint IDs. Tool discovery exposes the accepted operations and their fields. An invalid edit leaves the project untouched. If a revision is stale, inspect the project again before retrying. The desktop editor can open the same project files.
 
 Run `uv run tools/test-stick-man-mcp.py` after building to verify the MCP workflow over stdio.
-
-### MCP gallery
-
-These models were built, colored, and rendered through the MCP server. Click a preview for the full-size PNG or open the linked model in Stick Man.
-
-| Lantern Jelly | Luna Moth | Orrery |
-| :---: | :---: | :---: |
-| [![Turquoise jellyfish with six ribbon-like tentacles and floating bubbles](assets/gallery/lantern-jelly.png)](assets/gallery/lantern-jelly.png) | [![Green luna moth with gold eyespots and long hindwing tails](assets/gallery/luna-moth.png)](assets/gallery/luna-moth.png) | [![Three colored orbital rings and moons around an orange sun](assets/gallery/orrery.png)](assets/gallery/orrery.png) |
-| [Editable model](examples/gallery/lantern-jelly.stick.json) | [Editable model](examples/gallery/luna-moth.stick.json) | [Editable model](examples/gallery/orrery.stick.json) |
 
 ## License
 
