@@ -11,6 +11,11 @@ These models were built, colored, and rendered through the MCP server. Click a p
 | [![Turquoise jellyfish with six ribbon-like tentacles and floating bubbles](assets/gallery/lantern-jelly.png)](assets/gallery/lantern-jelly.png) | [![Green luna moth with gold eyespots and long hindwing tails](assets/gallery/luna-moth.png)](assets/gallery/luna-moth.png) | [![Three colored orbital rings and moons around an orange sun](assets/gallery/orrery.png)](assets/gallery/orrery.png) |
 | [Editable model](examples/gallery/lantern-jelly.stick.json) | [Editable model](examples/gallery/luna-moth.stick.json) | [Editable model](examples/gallery/orrery.stick.json) |
 
+| Kettle for Two | Midnight Bonsai | Pocket Rocket |
+| :---: | :---: | :---: |
+| [![Jade teapot with gold inlay beside a steaming cup](assets/gallery/kettle-for-two.png)](assets/gallery/kettle-for-two.png) | [![A twisting bonsai with green foliage and peach blossoms under an amber moon](assets/gallery/midnight-bonsai.png)](assets/gallery/midnight-bonsai.png) | [![Retro cream and red rocket with a golden flame among stars](assets/gallery/pocket-rocket.png)](assets/gallery/pocket-rocket.png) |
+| [Editable model](examples/gallery/kettle-for-two.stick.json) | [Editable model](examples/gallery/midnight-bonsai.stick.json) | [Editable model](examples/gallery/pocket-rocket.stick.json) |
+
 ## Run on Linux
 
 ### Ubuntu 24.04 LTS (amd64)
