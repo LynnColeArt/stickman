@@ -5,6 +5,7 @@ const viewport = @import("viewport.zig");
 const D = core.document.Document;
 const Slider = @import("slider.zig").Slider;
 const Property = @import("slider.zig").Property;
+const is_macos = @import("builtin").os.tag == .macos;
 const Tab = enum(c_int) { point, branch, surface };
 var app: *App = undefined;
 const App = struct {
@@ -25,6 +26,9 @@ const App = struct {
     point_actions: ?*c.GtkWidget = null,
     undo_item: ?*c.GtkWidget = null,
     redo_item: ?*c.GtkWidget = null,
+    application: ?*c.GtkApplication = null,
+    undo_action: ?*c.GSimpleAction = null,
+    redo_action: ?*c.GSimpleAction = null,
     next_branch: ?*c.GtkWidget = null,
     slider_cancelled: bool = false,
     branch_label: ?*c.GtkWidget = null,
@@ -211,8 +215,15 @@ fn showTab(tab: Tab) void {
     c.gtk_notebook_set_current_page(app.inspector, @intFromEnum(tab));
 }
 fn updateHistoryMenu() void {
-    c.gtk_widget_set_sensitive(app.undo_item, @intFromBool(app.history.undo_count > 0));
-    c.gtk_widget_set_sensitive(app.redo_item, @intFromBool(app.history.redo_count > 0));
+    const undo_enabled = @intFromBool(app.history.undo_count > 0);
+    const redo_enabled = @intFromBool(app.history.redo_count > 0);
+    if (is_macos) {
+        c.g_simple_action_set_enabled(app.undo_action, undo_enabled);
+        c.g_simple_action_set_enabled(app.redo_action, redo_enabled);
+    } else {
+        c.gtk_widget_set_sensitive(app.undo_item, undo_enabled);
+        c.gtk_widget_set_sensitive(app.redo_item, redo_enabled);
+    }
 }
 fn refresh() void {
     app.updating = true;
@@ -835,7 +846,10 @@ fn resetCamera(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     refresh();
 }
 fn guidesChanged(widget: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
-    app.guides = c.gtk_check_menu_item_get_active(widget) != 0;
+    setGuides(c.gtk_check_menu_item_get_active(widget) != 0);
+}
+fn setGuides(active: bool) void {
+    app.guides = active;
     refresh();
 }
 fn choose(save: bool, glb: bool) ?[]u8 {
@@ -985,14 +999,14 @@ fn destroy(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
 }
 fn key(_: ?*c.GtkWidget, event: ?*c.GdkEventKey, _: ?*anyopaque) callconv(.c) c.gboolean {
     const e = event.?;
-    const ctrl = e.state & c.GDK_CONTROL_MASK != 0;
+    const menu_modifier = c.GDK_CONTROL_MASK | (if (is_macos) c.GDK_META_MASK else 0);
     if (e.keyval == c.GDK_KEY_Escape) {
         if (app.drag == .none) return 0;
         if (app.drag == .slider) app.slider_cancelled = true;
         cancelDrag();
         return 1;
     }
-    if (ctrl) return 0; // GTK dispatches the File and Edit menu accelerators.
+    if (e.state & menu_modifier != 0) return 0; // GTK dispatches the menu shortcuts.
     if (c.gtk_window_get_focus(@ptrCast(app.window)) != app.area) return 0;
     switch (e.keyval) {
         c.GDK_KEY_e => extend(false),
@@ -1057,23 +1071,74 @@ fn applyNightMode(active: bool) void {
     c.g_object_set(c.gtk_settings_get_default(), "gtk-theme-name", @as([*:0]const u8, "Adwaita"), @as([*:0]const u8, "gtk-application-prefer-dark-theme"), @as(c_int, @intFromBool(active)), @as(?*anyopaque, null));
 }
 fn nightChanged(widget: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
-    const active = c.gtk_check_menu_item_get_active(widget) != 0;
+    setNightMode(c.gtk_check_menu_item_get_active(widget) != 0);
+}
+fn setNightMode(active: bool) void {
     applyNightMode(active);
     const path = nightPreferencePath() catch |err| return report(err);
     defer app.a.free(path);
     std.Io.Dir.cwd().createDirPath(app.io, std.fs.path.dirname(path).?) catch |err| return report(err);
     atomicWrite(app.a, app.io, path, if (active) "on\n" else "off\n") catch |err| report(err);
 }
-fn createCommands(root: ?*c.GtkWidget, night: bool) void {
-    const bar = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8);
-    c.gtk_widget_set_name(bar, "command-bar");
-    c.gtk_container_set_border_width(bar, 8);
-    pack(root, bar, false);
-    const brand = label("Stick Man");
-    c.gtk_widget_set_name(brand, "brand");
-    c.gtk_widget_set_margin_start(brand, 8);
-    c.gtk_widget_set_margin_end(brand, 10);
-    pack(bar, brand, false);
+fn macAction(menu: ?*c.GMenu, title: [*:0]const u8, comptime name: [:0]const u8, comptime callback: anytype, accels: [*:null]const ?[*:0]const u8) ?*c.GSimpleAction {
+    const action = c.g_simple_action_new(name, null);
+    defer c.g_object_unref(action);
+    const Handler = struct {
+        fn activate(_: ?*c.GSimpleAction, _: ?*c.GVariant, _: ?*anyopaque) callconv(.c) void {
+            callback(null, null);
+        }
+    };
+    signal(action, "activate", &Handler.activate);
+    c.g_action_map_add_action(app.application, action);
+    if (menu != null) c.g_menu_append(menu, title, "app." ++ name);
+    c.gtk_application_set_accels_for_action(app.application, "app." ++ name, accels);
+    return action;
+}
+fn macCheck(menu: ?*c.GMenu, title: [*:0]const u8, comptime name: [:0]const u8, active: bool, comptime callback: fn (bool) void) void {
+    const action = c.g_simple_action_new_stateful(name, null, c.g_variant_new_boolean(@intFromBool(active)));
+    defer c.g_object_unref(action);
+    const Handler = struct {
+        fn changeState(item: ?*c.GSimpleAction, state: ?*c.GVariant, _: ?*anyopaque) callconv(.c) void {
+            c.g_simple_action_set_state(item, state);
+            callback(c.g_variant_get_boolean(state) != 0);
+        }
+    };
+    signal(action, "change-state", &Handler.changeState);
+    c.g_action_map_add_action(app.application, action);
+    c.g_menu_append(menu, title, "app." ++ name);
+}
+fn macQuit(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    c.gtk_window_close(app.window);
+}
+fn createMacMenus(night: bool) void {
+    const menus = c.g_menu_new();
+    defer c.g_object_unref(menus);
+    const file = c.g_menu_new();
+    defer c.g_object_unref(file);
+    _ = macAction(file, "New", "new", &newClicked, &.{ "<Primary>n", null });
+    _ = macAction(file, "Open…", "open", &openClicked, &.{ "<Primary>o", null });
+    _ = macAction(file, "Save", "save", &saveClicked, &.{ "<Primary>s", null });
+    _ = macAction(file, "Save As…", "save-as", &saveAsClicked, &.{ "<Primary><Shift>s", null });
+    const exports = c.g_menu_new();
+    defer c.g_object_unref(exports);
+    _ = macAction(exports, "Export GLB…", "export", &exportClicked, &.{null});
+    c.g_menu_append_section(file, null, exports);
+    c.g_menu_append_submenu(menus, "File", file);
+    const edit = c.g_menu_new();
+    defer c.g_object_unref(edit);
+    app.undo_action = macAction(edit, "Undo", "undo", &undoClicked, &.{ "<Primary>z", null });
+    app.redo_action = macAction(edit, "Redo", "redo", &redoClicked, &.{ "<Primary><Shift>z", "<Primary>y", null });
+    c.g_menu_append_submenu(menus, "Edit", edit);
+    const view = c.g_menu_new();
+    defer c.g_object_unref(view);
+    macCheck(view, "Night mode", "night-mode", night, setNightMode);
+    macCheck(view, "Show control structure", "guides", app.guides, setGuides);
+    _ = macAction(view, "Frame figure", "frame", &resetCamera, &.{null});
+    c.g_menu_append_submenu(menus, "View", view);
+    _ = macAction(null, "", "quit", &macQuit, &.{ "<Primary>q", null });
+    c.gtk_application_set_menubar(app.application, menus);
+}
+fn createWindowMenus(bar: ?*c.GtkWidget, night: bool) void {
     const menus = c.gtk_menu_bar_new();
     pack(bar, menus, false);
     const group = c.gtk_accel_group_new();
@@ -1096,6 +1161,18 @@ fn createCommands(root: ?*c.GtkWidget, night: bool) void {
     app.night_mode = checkMenu(view, "Night mode", night, &nightChanged);
     _ = checkMenu(view, "Show control structure", true, &guidesChanged);
     _ = menuAction(view, "_Frame figure", &resetCamera);
+}
+fn createCommands(root: ?*c.GtkWidget, night: bool) void {
+    const bar = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8);
+    c.gtk_widget_set_name(bar, "command-bar");
+    c.gtk_container_set_border_width(bar, 8);
+    pack(root, bar, false);
+    const brand = label("Stick Man");
+    c.gtk_widget_set_name(brand, "brand");
+    c.gtk_widget_set_margin_start(brand, 8);
+    c.gtk_widget_set_margin_end(brand, 10);
+    pack(bar, brand, false);
+    if (is_macos) createMacMenus(night) else createWindowMenus(bar, night);
     pack(bar, c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0), true);
     app.copy_x = button(bar, "Mirror Copy X", &mirrorCopyClicked);
     c.gtk_widget_set_tooltip_text(app.copy_x, "Add a reflected copy of the whole model across X = 0 (left/right)");
@@ -1218,9 +1295,8 @@ fn surfaceInspector() void {
     _ = button(app.structure_actions, "Make positive", &addStructure);
     _ = button(app.structure_actions, "Make negative", &cutStructure);
 }
-fn create() void {
-    c.gtk_init(null, null);
-    app.window = c.gtk_window_new(c.GTK_WINDOW_TOPLEVEL);
+fn create(window: ?*c.GtkWidget) void {
+    app.window = window;
     const night = nightPreference();
     applyNightMode(night);
     const css = c.gtk_css_provider_new();
@@ -1230,7 +1306,7 @@ fn create() void {
     c.gtk_widget_set_name(app.window, "editor");
     c.gtk_window_set_default_size(app.window, 1180, 800);
     signal(app.window, "delete-event", &close);
-    signal(app.window, "destroy", &destroy);
+    if (!is_macos) signal(app.window, "destroy", &destroy);
     signal(app.window, "key-press-event", &key);
     const root = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
     c.gtk_container_add(app.window, root);
@@ -1269,6 +1345,12 @@ fn create() void {
     refresh();
     c.gtk_widget_show_all(app.window);
     c.gtk_widget_grab_focus(app.area);
+    _ = c.g_timeout_add(25, &collectJob, null);
+    if (app.smoke_dir != null) _ = c.g_timeout_add(400, &smokeTick, null);
+}
+fn macActivate(application: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
+    if (app.window == null) create(c.gtk_application_window_new(application));
+    c.gtk_window_present(app.window);
 }
 pub fn run(a: std.mem.Allocator, io: std.Io) !void {
     try start(a, io, null);
@@ -1284,11 +1366,18 @@ fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8) !void {
         if (app.saved) |p| a.free(p);
     }
     app.saved = try app.doc.encode(a);
-    create();
     defer shutdownJobs();
-    _ = c.g_timeout_add(25, &collectJob, null);
-    if (smoke_dir != null) _ = c.g_timeout_add(400, &smokeTick, null);
-    c.gtk_main();
+    if (is_macos) {
+        app.application = c.gtk_application_new("com.lynncoleart.stickman", c.G_APPLICATION_NON_UNIQUE);
+        defer c.g_object_unref(app.application);
+        c.g_object_set(app.application, @as([*:0]const u8, "register-session"), @as(c_int, 1), @as(?*anyopaque, null));
+        signal(app.application, "activate", &macActivate);
+        if (c.g_application_run(app.application, 0, null) != 0) return error.GtkApplicationFailed;
+    } else {
+        c.gtk_init(null, null);
+        create(c.gtk_window_new(c.GTK_WINDOW_TOPLEVEL));
+        c.gtk_main();
+    }
     if (app.smoke_failed) return error.UiSmokeFailed;
 }
 pub fn smoke(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
@@ -1308,11 +1397,25 @@ fn smokeActions() !void {
     if (c.gtk_widget_get_sensitive(app.copy_x) != 0 or c.gtk_widget_get_sensitive(app.copy_y) != 0) return error.EmptyMirrorCopyEnabled;
     if (c.gtk_widget_get_sensitive(app.split_button) != 0 or c.gtk_widget_get_sensitive(slider(.width).scale) != 0) return error.EmptyInspectorEnabled;
     if (app.doc.generation.mode != .ordinary or c.gtk_combo_box_get_active(app.surface_mode) != 0) return error.BlankSurfaceMode;
-    const night = c.gtk_check_menu_item_get_active(app.night_mode) != 0;
-    c.gtk_check_menu_item_set_active(app.night_mode, @intFromBool(!night));
+    const night = nightPreference();
+    if (is_macos) {
+        c.g_action_group_activate_action(app.application, "night-mode", null);
+    } else {
+        c.gtk_check_menu_item_set_active(app.night_mode, @intFromBool(!night));
+    }
     if (nightPreference() == night) return error.NightPreferenceNotSaved;
-    c.gtk_check_menu_item_set_active(app.night_mode, 1);
+    if (is_macos) {
+        if (night) c.g_action_group_activate_action(app.application, "night-mode", null);
+    } else {
+        c.gtk_check_menu_item_set_active(app.night_mode, 1);
+    }
     if (!nightPreference() or app.history.undo_count != 0 or !equalSaved()) return error.ThemeEditedDocument;
+    if (is_macos) {
+        c.g_action_group_activate_action(app.application, "guides", null);
+        if (app.guides) return error.HideGuidesMenuFailed;
+        c.g_action_group_activate_action(app.application, "guides", null);
+        if (!app.guides) return error.ShowGuidesMenuFailed;
+    }
     if (app.doc.point_count != 0 or app.doc.edge_count != 0 or app.mesh.positions.len != 0 or app.selected != null or !equalSaved()) return error.BlankStartupSmokeFailed;
     try objectDragSmoke();
     try mirroredSplitSmoke();
@@ -1603,9 +1706,9 @@ fn inspectorSmoke() !void {
     c.gtk_button_clicked(app.split_button);
     if (app.doc.point_count != before.point_count + 2 or app.selected != before.next_id or c.gtk_notebook_get_current_page(app.inspector) != @intFromEnum(Tab.point)) return error.SplitSelectionFailed;
     const split = app.doc;
-    _ = c.gtk_widget_activate(app.undo_item);
+    if (is_macos) c.g_action_group_activate_action(app.application, "undo", null) else _ = c.gtk_widget_activate(app.undo_item);
     if (!app.doc.eql(&before)) return error.SplitUndoFailed;
-    _ = c.gtk_widget_activate(app.redo_item);
+    if (is_macos) c.g_action_group_activate_action(app.application, "redo", null) else _ = c.gtk_widget_activate(app.redo_item);
     if (!app.doc.eql(&split)) return error.SplitRedoFailed;
     undoClicked(null, null);
     app.selected = 5;

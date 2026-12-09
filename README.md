@@ -1,6 +1,6 @@
 # Stick Man
 
-Stick Man is a native Linux 3D modeler for building figures from points and branches. Pose a limb by dragging its joints, give it a broad shoulder or a pointed tip, then export the colored surface as a GLB mesh.
+Stick Man is a 3D modeler for Linux and Apple silicon Macs. Build figures from points and branches. Pose a limb by dragging its joints, give it a broad shoulder or a pointed tip, then export the colored surface as a GLB mesh.
 
 ![Stick Man’s viewport with two colored objects, height and width handles on the selected point, and the Point inspector](assets/editor.png)
 
@@ -20,6 +20,18 @@ Install Zig **0.16.0**, `pkg-config`, and the GTK 3 development headers. On Debi
 zig build -Doptimize=ReleaseSafe
 ./zig-out/bin/stick-man
 ```
+
+## Run on macOS
+
+The Apple silicon build requires macOS 26 Tahoe. Download the macOS archive from [Releases](https://github.com/LynnColeArt/stickman/releases), extract it, and install the runtime dependencies using Homebrew.
+
+```sh
+brew install gtk+3 librsvg shared-mime-info
+```
+
+Open **Stick Man.app** from the extracted folder. The File, Edit, and View menus are in the macOS menu bar. Use Command in place of Ctrl for the File and Edit shortcuts below.
+
+To package a source checkout on Apple silicon, install Zig **0.16.0**, `pkgconf`, and the dependencies above, then run `tools/package-macos.sh VERSION`. The script builds the current Git commit.
 
 ## Make a figure
 

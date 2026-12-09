@@ -1,4 +1,4 @@
-//! Linux GTK 3/Cairo ABI declarations, checked against installed public headers.
+//! GTK 3/Cairo ABI declarations, checked against installed public headers.
 //! GTK/Cairo remain dynamically linked system libraries, not ported code.
 pub const GtkWidget = opaque {};
 pub const GtkToggleButton = opaque {};
@@ -20,6 +20,7 @@ pub const CAIRO_STATUS_SUCCESS = 0;
 pub const GDK_BUTTON_PRESS_MASK = 1 << 8;
 pub const GDK_BUTTON_RELEASE_MASK = 1 << 9;
 pub const GDK_CONTROL_MASK = 1 << 2;
+pub const GDK_META_MASK = 1 << 28;
 pub const GDK_POINTER_MOTION_MASK = 1 << 2;
 pub const GDK_SCROLL_MASK = 1 << 21;
 pub const GDK_SMOOTH_SCROLL_MASK = 1 << 23;
@@ -121,6 +122,30 @@ pub extern "c" fn gtk_notebook_append_page(?*anyopaque, ?*GtkWidget, ?*GtkWidget
 pub extern "c" fn gtk_notebook_set_current_page(?*anyopaque, c_int) void;
 pub extern "c" fn gtk_notebook_get_current_page(?*anyopaque) c_int;
 pub extern "c" fn gtk_menu_bar_new() ?*GtkWidget;
+pub const GtkApplication = opaque {};
+pub const GMenu = opaque {};
+pub const GSimpleAction = opaque {};
+pub const GVariant = opaque {};
+pub const G_APPLICATION_NON_UNIQUE = 1 << 5;
+pub extern "c" fn gtk_application_new([*:0]const u8, c_uint) ?*GtkApplication;
+pub extern "c" fn gtk_application_window_new(?*GtkApplication) ?*GtkWidget;
+pub extern "c" fn gtk_application_set_menubar(?*GtkApplication, ?*GMenu) void;
+pub extern "c" fn gtk_application_set_accels_for_action(?*GtkApplication, [*:0]const u8, [*:null]const ?[*:0]const u8) void;
+pub extern "c" fn gtk_window_present(?*GtkWidget) void;
+pub extern "c" fn gtk_window_close(?*GtkWidget) void;
+pub extern "c" fn g_application_run(?*GtkApplication, c_int, ?[*:null]?[*:0]u8) c_int;
+pub extern "c" fn g_menu_new() ?*GMenu;
+pub extern "c" fn g_menu_append(?*GMenu, [*:0]const u8, [*:0]const u8) void;
+pub extern "c" fn g_menu_append_section(?*GMenu, ?[*:0]const u8, ?*GMenu) void;
+pub extern "c" fn g_menu_append_submenu(?*GMenu, [*:0]const u8, ?*GMenu) void;
+pub extern "c" fn g_action_map_add_action(?*GtkApplication, ?*GSimpleAction) void;
+pub extern "c" fn g_action_group_activate_action(?*GtkApplication, [*:0]const u8, ?*GVariant) void;
+pub extern "c" fn g_simple_action_new([*:0]const u8, ?*anyopaque) ?*GSimpleAction;
+pub extern "c" fn g_simple_action_new_stateful([*:0]const u8, ?*anyopaque, ?*GVariant) ?*GSimpleAction;
+pub extern "c" fn g_simple_action_set_enabled(?*GSimpleAction, gboolean) void;
+pub extern "c" fn g_simple_action_set_state(?*GSimpleAction, ?*GVariant) void;
+pub extern "c" fn g_variant_new_boolean(gboolean) ?*GVariant;
+pub extern "c" fn g_variant_get_boolean(?*GVariant) gboolean;
 pub extern "c" fn gtk_menu_new() ?*GtkWidget;
 pub extern "c" fn gtk_menu_item_new_with_mnemonic([*:0]const u8) ?*GtkWidget;
 pub extern "c" fn gtk_menu_item_set_submenu(?*GtkWidget, ?*GtkWidget) void;
