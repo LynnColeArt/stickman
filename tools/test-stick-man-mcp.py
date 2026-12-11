@@ -27,9 +27,11 @@ async def check(workspace: Path) -> None:
     ], env={"DISPLAY": "", "WAYLAND_DISPLAY": ""})
 
     async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:
-        await client.initialize()
+        initialized = await client.initialize()
+        assert initialized.capabilities.resources.subscribe
         assert {tool.name for tool in (await client.list_tools()).tools} == {
             "create_model", "inspect_model", "edit_model", "render_preview", "export_glb",
+            "list_live_models", "wait_for_model_change",
         }
 
         async def call(tool: str, expected_error: str | None = None, **arguments):

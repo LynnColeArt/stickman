@@ -1,24 +1,28 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["mcp==1.30.0", "pydantic>=2.11,<3"]
+# dependencies = ["anyio>=4.5,<5", "mcp==1.30.0", "pydantic>=2.11,<3"]
 # ///
 """Local stdio MCP server for Stick Man."""
 import argparse
 import asyncio
 import base64
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Annotated, Any, Literal
 
+from anyio import BrokenResourceError, ClosedResourceError
 from mcp.server.fastmcp import FastMCP
+from mcp.server.stdio import stdio_server
 from mcp.types import ImageContent, TextContent
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field
 
 PROJECT_SUFFIX = ".stick.json"
 PROJECT_LIMIT = 1024 * 1024
@@ -99,6 +103,10 @@ Operation = Annotated[
 ]
 Operations = Annotated[list[Operation], Field(max_length=512)]
 Revision = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+SESSION_ID = r"[0-9A-Za-z]{6}"
+LIVE_PATH = re.compile(rf"live:({SESSION_ID})")
+LIVE_URI = re.compile(rf"stickman://live/({SESSION_ID})")
+LIVE_DIRECTORY_PREFIX = f"stick-man-live-{os.getuid()}-"
 
 
 class SavedFile(BaseModel):
@@ -110,6 +118,52 @@ class ModelResult(SavedFile):
     model: dict[str, Any]
 
 
+class LiveModel(SavedFile):
+    file_path: str | None = None
+    revision: Revision
+    resource_uri: str
+
+
+class LiveModels(BaseModel):
+    models: list[LiveModel]
+
+
+class LiveChange(BaseModel):
+    changed: bool
+    model: ModelResult | None = None
+
+
+class LiveUnavailable(ValueError):
+    pass
+
+
+def live_socket(session_id: str) -> Path:
+    if not re.fullmatch(SESSION_ID, session_id):
+        raise ValueError("Invalid live model ID.")
+    directory = Path("/tmp") / f"{LIVE_DIRECTORY_PREFIX}{session_id}"
+    path = directory / "editor.sock"
+    try:
+        directory_stat, socket_stat = directory.lstat(), path.lstat()
+    except OSError as error:
+        raise LiveUnavailable("The editor is no longer sharing this model.") from error
+    if (
+        not stat.S_ISDIR(directory_stat.st_mode)
+        or stat.S_IMODE(directory_stat.st_mode) != 0o700
+        or not stat.S_ISSOCK(socket_stat.st_mode)
+        or directory_stat.st_uid != os.getuid()
+        or socket_stat.st_uid != os.getuid()
+    ):
+        raise LiveUnavailable("The editor's live socket is unavailable.")
+    return path
+
+
+def native_operations(operations: list[Edit]) -> list[dict]:
+    return [
+        {operation.op: operation.model_dump(mode="json", exclude={"op"}, exclude_none=True)}
+        for operation in operations
+    ]
+
+
 def default_binary() -> Path:
     root = Path(__file__).resolve().parent.parent
     packaged = root / "stick-man"
@@ -117,14 +171,158 @@ def default_binary() -> Path:
 
 
 def create_server(root: Path, binary: Path) -> FastMCP:
+    subscriptions: dict[str, asyncio.Task] = {}
+
+    @asynccontextmanager
+    async def lifespan(_server):
+        try:
+            yield
+        finally:
+            for task in subscriptions.values():
+                task.cancel()
+            await asyncio.gather(*subscriptions.values(), return_exceptions=True)
+
     server = FastMCP(
         "Stick Man",
+        lifespan=lifespan,
         instructions=(
             "Create and edit native .stick.json projects. All paths are relative to the server workspace. "
+            "For unsaved edits in the desktop editor, use list_live_models and pass its live: ID as path. "
             "Use inspect_model to read point IDs and the current revision before editing. "
             "Use render_preview to see the model and export_glb to save a mesh."
         ),
     )
+
+    async def live_request(session_id: str, action: str = "inspect", **params) -> dict:
+        socket = live_socket(session_id)
+
+        async def exchange() -> dict:
+            reader, writer = await asyncio.open_unix_connection(socket)
+            try:
+                message = json.dumps({"action": action, "workspace": str(root), **params})
+                writer.write(message.encode() + b"\n")
+                await writer.drain()
+                # The editor closes the connection after the response.
+                data = bytearray()
+                while chunk := await reader.read(65536):
+                    data.extend(chunk)
+                    if len(data) > 2 * PROJECT_LIMIT:
+                        raise ValueError("The live model response exceeds its size limit.")
+                return json.loads(data)
+            finally:
+                writer.close()
+                with suppress(OSError):
+                    await writer.wait_closed()
+
+        try:
+            result = await asyncio.wait_for(exchange(), timeout=3)
+        except asyncio.TimeoutError as error:
+            raise ValueError("The editor did not answer. Try again when it is responsive.") from error
+        except (OSError, json.JSONDecodeError) as error:
+            raise LiveUnavailable("The editor is no longer sharing this model.") from error
+        status = result["status"]
+        if status == "unavailable":
+            raise LiveUnavailable("The shared model is outside this MCP workspace.")
+        if status == "conflict":
+            raise ValueError(f"The live model changed to revision {result['revision']}. Inspect it again before editing.")
+        if status in {"invalid", "busy"}:
+            raise ValueError(result["message"])
+        return result
+
+    def live_model_result(path: str, result: dict) -> ModelResult:
+        return ModelResult(path=path, revision=result["revision"], model=json.loads(result["model"]))
+
+    @server.tool()
+    async def list_live_models() -> LiveModels:
+        """Find editor documents shared through File → Share Live with MCP.
+
+        Use the returned live: ID as path for inspect_model, edit_model, render_preview,
+        and export_glb. Untitled shared documents have no file_path.
+        """
+        async def describe(session_id: str) -> LiveModel | None:
+            try:
+                result = await live_request(session_id)
+            except ValueError:
+                return None
+            return LiveModel(
+                path=f"live:{session_id}", file_path=result.get("file_path"),
+                revision=result["revision"], resource_uri=f"stickman://live/{session_id}",
+            )
+
+        candidates = [
+            entry.name.removeprefix(LIVE_DIRECTORY_PREFIX)
+            for entry in Path("/tmp").glob(f"{LIVE_DIRECTORY_PREFIX}??????")
+        ]
+        models = await asyncio.gather(*(describe(session_id) for session_id in sorted(candidates)))
+        return LiveModels(models=[model for model in models if model is not None])
+
+    @server.tool()
+    async def wait_for_model_change(
+        path: str, revision: Revision, timeout_seconds: Annotated[float, Field(ge=0, le=30)] = 20,
+    ) -> LiveChange:
+        """Wait for a shared editor model to change. Return its latest snapshot or a timeout."""
+        match = LIVE_PATH.fullmatch(path)
+        if not match:
+            raise ValueError("Use a live: ID returned by list_live_models.")
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + timeout_seconds
+        while True:
+            result = await live_request(match[1], revision=revision)
+            if result["status"] != "unchanged":
+                return LiveChange(changed=True, model=live_model_result(path, result))
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return LiveChange(changed=False)
+            await asyncio.sleep(min(0.1, remaining))
+
+    @server.resource("stickman://live/{session_id}", mime_type="application/json")
+    async def live_resource(session_id: str) -> str:
+        """Read the current revision and in-memory model from a shared Stick Man editor."""
+        result = await live_request(session_id)
+        return live_model_result(f"live:{session_id}", result).model_dump_json()
+
+    # FastMCP 1.30 exposes resource templates but registers subscriptions through its low-level server.
+    protocol = server._mcp_server
+
+    @protocol.subscribe_resource()
+    async def subscribe_live(uri: AnyUrl) -> None:
+        match = LIVE_URI.fullmatch(str(uri))
+        if not match:
+            raise ValueError("Subscribe to a resource returned by list_live_models.")
+        session_id = match[1]
+        revision = (await live_request(session_id))["revision"]
+        session = protocol.request_context.session
+        key = str(uri)
+        current = subscriptions.get(key)
+        if current is not None and not current.done():
+            return
+
+        async def watch() -> None:
+            last_revision = revision
+            try:
+                while True:
+                    await asyncio.sleep(0.1)
+                    try:
+                        result = await live_request(session_id, revision=last_revision)
+                    except LiveUnavailable:
+                        await session.send_resource_updated(uri)
+                        return
+                    except ValueError:
+                        continue
+                    if result["status"] != "unchanged":
+                        last_revision = result["revision"]
+                        await session.send_resource_updated(uri)
+            except (BrokenResourceError, ClosedResourceError):
+                return
+
+        subscriptions[key] = asyncio.create_task(watch())
+
+    @protocol.unsubscribe_resource()
+    async def unsubscribe_live(uri: AnyUrl) -> None:
+        task = subscriptions.pop(str(uri), None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     def workspace_path(name: str, suffix: str) -> Path:
         relative = Path(name)
@@ -176,10 +374,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         if original is not None:
             source.write_bytes(original)
         request = stage / "operations.json"
-        request.write_text(json.dumps([
-            {operation.op: operation.model_dump(mode="json", exclude={"op"}, exclude_none=True)}
-            for operation in operations
-        ]), encoding="utf-8")
+        request.write_text(json.dumps(native_operations(operations)), encoding="utf-8")
         output = stage / "model.stick.json"
         run_native("--apply-edits", source if original is not None else "-", request, output)
         return output
@@ -203,21 +398,13 @@ def create_server(root: Path, binary: Path) -> FastMCP:
             publish_new(output, destination)
         return model_result(path, data, data)
 
-    @server.tool()
-    def inspect_model(path: str) -> ModelResult:
-        """Read a .stick.json project's points, branches, surface settings, and revision."""
+    def inspect_file(path: str) -> ModelResult:
         original = read_project(workspace_path(path, PROJECT_SUFFIX))
         with TemporaryDirectory() as directory:
             data = apply_edits(Path(directory), original, []).read_bytes()
         return model_result(path, data, original)
 
-    @server.tool()
-    def edit_model(path: str, revision: Revision, operations: Operations) -> ModelResult:
-        """Apply an ordered batch to a .stick.json project using its latest returned revision.
-
-        All edits must succeed before the file is saved. New IDs start at model.next_id.
-        Setting a point or branch negative enables Fused mode.
-        """
+    def edit_file(path: str, revision: str, operations: list[Edit]) -> ModelResult:
         project = workspace_path(path, PROJECT_SUFFIX)
         original = read_project(project)
         if hashlib.sha256(original).hexdigest() != revision:
@@ -232,8 +419,31 @@ def create_server(root: Path, binary: Path) -> FastMCP:
                 output.replace(project)
         return model_result(path, data, data)
 
-    def make_artifact(path: str, output: str, suffix: str, command: str, overwrite: bool) -> bytes:
-        original = read_project(workspace_path(path, PROJECT_SUFFIX))
+    @server.tool()
+    async def inspect_model(path: str) -> ModelResult:
+        """Read a .stick.json file or shared live: model, including its current revision."""
+        if match := LIVE_PATH.fullmatch(path):
+            return live_model_result(path, await live_request(match[1]))
+        return await asyncio.to_thread(inspect_file, path)
+
+    @server.tool()
+    async def edit_model(path: str, revision: Revision, operations: Operations) -> ModelResult:
+        """Apply one batch to a .stick.json file or shared live: model at its latest revision.
+
+        A live batch is one undo step and leaves saving to the editor. New point IDs start at
+        model.next_id. Setting a point or branch negative enables Fused mode.
+        """
+        if match := LIVE_PATH.fullmatch(path):
+            result = await live_request(match[1], "edit", revision=revision, operations=native_operations(operations))
+            return live_model_result(path, result)
+        return await asyncio.to_thread(edit_file, path, revision, operations)
+
+    async def read_model(path: str) -> bytes:
+        if match := LIVE_PATH.fullmatch(path):
+            return (await live_request(match[1]))["model"].encode()
+        return read_project(workspace_path(path, PROJECT_SUFFIX))
+
+    def make_artifact(original: bytes, output: str, suffix: str, command: str, overwrite: bool) -> bytes:
         destination = workspace_path(output, suffix)
         with TemporaryDirectory(dir=destination.parent) as directory:
             source = Path(directory) / "source.stick.json"
@@ -249,9 +459,11 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
     @server.tool(structured_output=False)
     async def render_preview(path: str, output: str, overwrite: bool = False) -> list[TextContent | ImageContent]:
-        """Render a .stick.json project with the native headless renderer. Save a .png and return the preview inline."""
+        """Render a .stick.json file or shared live: model as a PNG and return it inline."""
+        original = await read_model(path)
+
         def render() -> list[TextContent | ImageContent]:
-            png = make_artifact(path, output, ".png", "--render", overwrite)
+            png = make_artifact(original, output, ".png", "--render", overwrite)
             data = base64.b64encode(png).decode("ascii")
             return [
                 TextContent(type="text", text=f"Saved preview to {output}"),
@@ -261,11 +473,21 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
     @server.tool()
     async def export_glb(path: str, output: str, overwrite: bool = False) -> SavedFile:
-        """Export the generated surface and vertex colors from a .stick.json project to a .glb file."""
-        await asyncio.to_thread(make_artifact, path, output, ".glb", "--export", overwrite)
+        """Export the surface and vertex colors from a .stick.json file or shared live: model to GLB."""
+        original = await read_model(path)
+        await asyncio.to_thread(make_artifact, original, output, ".glb", "--export", overwrite)
         return SavedFile(path=output)
 
     return server
+
+
+async def run_stdio(server: FastMCP) -> None:
+    protocol = server._mcp_server
+    options = protocol.create_initialization_options()
+    # The 1.30 SDK defaults this to false even with subscription handlers registered.
+    options.capabilities.resources.subscribe = True
+    async with stdio_server() as (reader, writer):
+        await protocol.run(reader, writer, options)
 
 
 def main() -> None:
@@ -279,7 +501,7 @@ def main() -> None:
         parser.error(f"Workspace does not exist: {workspace}")
     if not binary.is_file() or not os.access(binary, os.X_OK):
         parser.error(f"Stick Man executable not found: {binary}. Build it or pass --binary.")
-    create_server(workspace, binary).run(transport="stdio")
+    asyncio.run(run_stdio(create_server(workspace, binary)))
 
 
 if __name__ == "__main__":

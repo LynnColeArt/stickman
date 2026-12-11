@@ -163,6 +163,18 @@ Use `--binary /path/to/stick-man` to select a different build that includes MCP 
 | `edit_model` | Apply an ordered batch using the latest revision returned for that project |
 | `render_preview` | Save a PNG and return the image inline |
 | `export_glb` | Save a GLB with vertex colors |
+| `list_live_models` | Find documents that the editor is sharing |
+| `wait_for_model_change` | Wait for a newer revision of a shared document |
+
+### Edit alongside the agent
+
+In Stick Man, turn on **File → Share Live with MCP** for the current document. Sharing is local to your user account. Ask the agent to call `list_live_models` and use the returned `live:` ID as the `path` for inspect, edit, preview, and export. A shared document can be untitled. Saved projects must be inside the server's workspace.
+
+Changes from the agent appear in the viewport as one undo step per batch and stay in the editor until you save. The agent can read your changes as soon as you finish the gesture. It can subscribe to the returned resource URI in clients that support MCP subscriptions, or use `wait_for_model_change` with its last revision.
+
+If you edit the document after the agent reads it, Stick Man refuses the stale batch. The agent can inspect again and decide what to reapply. Opening a different document, creating a new one, or closing the editor ends the sharing session.
+
+### Create a model with MCP
 
 For example, call `create_model` with the following arguments to make a tapered limb.
 

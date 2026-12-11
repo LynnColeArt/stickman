@@ -1,0 +1,169 @@
+//! Local, same-user IPC for a document the editor has explicitly shared.
+//! Each connection carries one newline-delimited JSON request and response.
+//! GTK services nonblocking sockets on its own thread, where document edits
+//! are serialized with user gestures and undo.
+const std = @import("std");
+const c = @import("c.zig").api;
+const edits = @import("edits.zig");
+const Document = @import("core").document.Document;
+
+const request_limit = 256 * 1024;
+const max_clients = 8;
+const timeout_us = 5 * std.time.us_per_s;
+
+pub const Request = struct {
+    workspace: []const u8,
+    action: enum { inspect, edit },
+    revision: ?[]const u8 = null,
+    operations: []const edits.Edit = &.{},
+};
+
+pub const Response = struct {
+    status: enum { ok, unchanged, conflict, busy, unavailable, invalid },
+    file_path: ?[]const u8 = null,
+    revision: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    message: ?[]const u8 = null,
+};
+
+const Client = struct {
+    socket: *c.GSocket,
+    accepted: i64,
+    input: std.ArrayList(u8) = .empty,
+    output: ?[]u8 = null,
+    sent: usize = 0,
+
+    fn deinit(client: *Client, a: std.mem.Allocator) void {
+        c.g_object_unref(client.socket);
+        client.input.deinit(a);
+        if (client.output) |bytes| a.free(bytes);
+    }
+};
+
+pub const Server = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    listener: *c.GSocket,
+    directory: [:0]u8,
+    socket_path: [:0]u8,
+    clients: std.ArrayList(Client) = .empty,
+    snapshot: ?Document = null,
+    project_path: ?[:0]u8 = null,
+    generation: u64 = 0,
+
+    pub fn init(a: std.mem.Allocator, io: std.Io) !Server {
+        const directory = try std.fmt.allocPrintSentinel(a, "/tmp/stick-man-live-{d}-XXXXXX", .{std.c.getuid()}, 0);
+        errdefer a.free(directory);
+        if (c.g_mkdtemp(directory.ptr) == null) return error.LiveDirectoryFailed;
+        errdefer std.Io.Dir.deleteDirAbsolute(io, directory) catch {};
+
+        const socket_path = try std.fmt.allocPrintSentinel(a, "{s}/editor.sock", .{directory}, 0);
+        errdefer a.free(socket_path);
+        const listener = c.g_socket_new(c.G_SOCKET_FAMILY_UNIX, c.G_SOCKET_TYPE_STREAM, 0, null) orelse return error.LiveSocketFailed;
+        errdefer c.g_object_unref(listener);
+        const address = c.g_unix_socket_address_new(socket_path.ptr) orelse return error.LiveSocketFailed;
+        defer c.g_object_unref(address);
+        if (c.g_socket_bind(listener, address, 0, null) == 0) return error.LiveSocketFailed;
+        errdefer std.Io.Dir.deleteFileAbsolute(io, socket_path) catch {};
+        if (c.g_socket_listen(listener, null) == 0) return error.LiveSocketFailed;
+        c.g_socket_set_blocking(listener, 0);
+        return .{ .a = a, .io = io, .listener = listener, .directory = directory, .socket_path = socket_path };
+    }
+
+    pub fn deinit(server: *Server) void {
+        for (server.clients.items) |*client| client.deinit(server.a);
+        server.clients.deinit(server.a);
+        c.g_object_unref(server.listener);
+        std.Io.Dir.deleteFileAbsolute(server.io, server.socket_path) catch {};
+        std.Io.Dir.deleteDirAbsolute(server.io, server.directory) catch {};
+        server.a.free(server.socket_path);
+        server.a.free(server.directory);
+        if (server.project_path) |path| server.a.free(path);
+    }
+
+    pub fn setPath(server: *Server, path: ?[]const u8) !void {
+        const canonical = if (path) |value|
+            try std.Io.Dir.cwd().realPathFileAlloc(server.io, value, server.a)
+        else
+            null;
+        const old_path = server.project_path orelse "";
+        if (std.mem.eql(u8, old_path, canonical orelse "")) {
+            if (canonical) |value| server.a.free(value);
+            return;
+        }
+        if (server.project_path) |old| server.a.free(old);
+        server.project_path = canonical;
+        server.generation += 1;
+    }
+
+    pub fn observe(server: *Server, document: *const Document) void {
+        if (server.snapshot) |*before| if (before.eql(document)) return;
+        server.snapshot = document.*;
+        server.generation += 1;
+    }
+
+    pub fn revision(server: *const Server) [64]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(server.directory);
+        hash.update(std.mem.asBytes(&server.generation));
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return std.fmt.bytesToHex(digest, .lower);
+    }
+
+    pub fn poll(server: *Server, handle: *const fn (*Server, std.mem.Allocator, Request) anyerror!Response) void {
+        const now = c.g_get_monotonic_time();
+        while (server.clients.items.len < max_clients) {
+            if (c.g_socket_condition_check(server.listener, c.G_IO_IN) == 0) break;
+            const socket = c.g_socket_accept(server.listener, null, null) orelse break;
+            c.g_socket_set_blocking(socket, 0);
+            server.clients.append(server.a, .{ .socket = socket, .accepted = now }) catch {
+                c.g_object_unref(socket);
+                break;
+            };
+        }
+        var i: usize = 0;
+        while (i < server.clients.items.len) {
+            const client = &server.clients.items[i];
+            if (now - client.accepted < timeout_us and server.service(client, handle)) {
+                i += 1;
+            } else {
+                var closed = server.clients.swapRemove(i);
+                closed.deinit(server.a);
+            }
+        }
+    }
+
+    fn service(server: *Server, client: *Client, handle: *const fn (*Server, std.mem.Allocator, Request) anyerror!Response) bool {
+        if (client.output == null) {
+            if (c.g_socket_condition_check(client.socket, c.G_IO_IN | c.G_IO_HUP | c.G_IO_ERR) == 0) return true;
+            var chunk: [8192]u8 = undefined;
+            const count = c.g_socket_receive(client.socket, &chunk, chunk.len, null, null);
+            if (count <= 0) return false;
+            const bytes = chunk[0..@intCast(count)];
+            if (client.input.items.len + bytes.len > request_limit) return false;
+            client.input.appendSlice(server.a, bytes) catch return false;
+            if (std.mem.indexOfScalar(u8, bytes, '\n') == null) return true;
+
+            const end = std.mem.indexOfScalar(u8, client.input.items, '\n').?;
+            var arena = std.heap.ArenaAllocator.init(server.a);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const encoded = server.respond(a, client.input.items[0..end], handle) catch return false;
+            client.output = server.a.dupe(u8, encoded) catch return false;
+        }
+        const pending = client.output.?[client.sent..];
+        const count = c.g_socket_send(client.socket, pending.ptr, pending.len, null, null);
+        if (count > 0) client.sent += @intCast(count);
+        return client.sent < client.output.?.len;
+    }
+
+    fn respond(server: *Server, a: std.mem.Allocator, bytes: []const u8, handle: *const fn (*Server, std.mem.Allocator, Request) anyerror!Response) ![]const u8 {
+        const response: Response = if (std.json.parseFromSliceLeaky(Request, a, bytes, .{})) |request|
+            handle(server, a, request) catch |err| .{ .status = .invalid, .message = @errorName(err) }
+        else |_|
+            .{ .status = .invalid, .message = "Invalid live model request." };
+        // Closing the stream delimits the response.
+        return std.json.Stringify.valueAlloc(a, response, .{ .emit_null_optional_fields = false });
+    }
+};

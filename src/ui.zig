@@ -2,6 +2,8 @@ const std = @import("std");
 const core = @import("core");
 const c = @import("c.zig").api;
 const viewport = @import("viewport.zig");
+const live = @import("live.zig");
+const edits = @import("edits.zig");
 const D = core.document.Document;
 const Slider = @import("slider.zig").Slider;
 const Property = @import("slider.zig").Property;
@@ -60,6 +62,11 @@ const App = struct {
     resize_sign: f32 = 1,
     path: ?[]u8 = null,
     saved: ?[]u8 = null,
+    live_server: ?live.Server = null,
+    live_source: c_uint = 0,
+    live_menu: ?*c.GtkWidget = null,
+    live_action: ?*c.GSimpleAction = null,
+    file_dialog: bool = false,
     smoke_dir: ?[]const u8 = null,
     smoke_failed: bool = false,
     revision: u64 = 0,
@@ -315,6 +322,105 @@ fn commit(before: D) void {
     const text = std.fmt.allocPrintSentinel(app.a, "{d} points  ·  {d} edges  ·  {d} triangles", .{ app.doc.point_count, app.doc.edge_count, app.mesh.indices.len / 3 }, 0) catch return;
     defer app.a.free(text);
     if (app.job != null or app.queued != null) status("Generating surface…") else status(text);
+}
+fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request) !live.Response {
+    var file_path: ?[]const u8 = null;
+    if (server.project_path) |path| {
+        const root = request.workspace;
+        if (std.mem.eql(u8, root, "/")) {
+            file_path = path[1..];
+        } else if (root.len > 0 and path.len > root.len and path[root.len] == '/' and std.mem.startsWith(u8, path, root)) {
+            file_path = path[root.len + 1 ..];
+        } else return .{ .status = .unavailable };
+    }
+    const revision = server.revision();
+    const matches = std.mem.eql(u8, request.revision orelse "", &revision);
+    var result: live.Response = .{ .status = .ok, .file_path = file_path };
+    switch (request.action) {
+        .inspect => if (matches) return .{ .status = .unchanged },
+        .edit => {
+            if (!matches) {
+                result.status = .conflict;
+            } else if (app.before != null or app.file_dialog) {
+                return .{ .status = .busy, .message = "The editor is in a gesture or dialog. Try again when it finishes." };
+            } else {
+                if (request.operations.len > 512) return error.TooManyEdits;
+                var candidate = app.doc;
+                if (edits.apply(&candidate, request.operations)) |failure| {
+                    return .{ .status = .invalid, .message = try std.fmt.allocPrint(a, "Edit {d} ({s}): {s}", .{ failure.index, failure.name, @errorName(failure.cause) }) };
+                }
+                if (!candidate.eql(&app.doc)) {
+                    const before = app.doc;
+                    const previous_branch = app.branch;
+                    const previous_selection = app.selected;
+                    app.doc = candidate;
+                    app.branch = null;
+                    if (app.selected) |id| if (app.doc.index(id) == null) {
+                        app.selected = null;
+                    };
+                    commit(before);
+                    if (!candidate.eql(&app.doc)) {
+                        app.branch = previous_branch;
+                        app.selected = previous_selection;
+                        refresh();
+                        return error.LiveEditFailed;
+                    }
+                    server.observe(&app.doc);
+                }
+            }
+        },
+    }
+    const current = server.revision();
+    result.revision = try a.dupe(u8, &current);
+    result.model = try server.snapshot.?.encode(a);
+    return result;
+}
+fn pollLive(_: ?*anyopaque) callconv(.c) c.gboolean {
+    const server = &app.live_server.?;
+    // While a drag is in progress the editor can still cancel back to this document.
+    server.observe(if (app.before) |*before| before else &app.doc);
+    server.poll(&liveRequest);
+    return 1;
+}
+fn stopLive() void {
+    if (app.live_server) |*server| {
+        _ = c.g_source_remove(app.live_source);
+        server.deinit();
+        app.live_server = null;
+        app.live_source = 0;
+    }
+}
+fn syncLiveMenu() void {
+    const active: c.gboolean = @intFromBool(app.live_server != null);
+    if (app.live_action) |action| c.g_simple_action_set_state(action, c.g_variant_new_boolean(active));
+    if (app.live_menu) |item| c.gtk_check_menu_item_set_active(item, active);
+}
+fn closeLive() void {
+    stopLive();
+    syncLiveMenu();
+}
+fn startLive() !void {
+    var server = try live.Server.init(app.a, app.io);
+    errdefer server.deinit();
+    try server.setPath(app.path);
+    app.live_server = server;
+    app.live_source = c.g_timeout_add(25, &pollLive, null);
+}
+fn shareLive(active: bool) void {
+    if (active == (app.live_server != null)) return;
+    if (active) {
+        startLive() catch |err| {
+            syncLiveMenu();
+            return report(err);
+        };
+        status("Live MCP sharing enabled for this document");
+    } else {
+        closeLive();
+        status("Live MCP sharing stopped");
+    }
+}
+fn shareLiveClicked(widget: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    shareLive(c.gtk_check_menu_item_get_active(widget) != 0);
 }
 fn draw(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboolean {
     viewport.draw(app.a, cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), app.doc, app.mesh, app.camera, app.selected, app.branch, app.guides) catch |err| report(err);
@@ -864,6 +970,8 @@ fn choose(save: bool, glb: bool) ?[]u8 {
         c.gtk_file_chooser_set_do_overwrite_confirmation(chooser, 1);
         c.gtk_file_chooser_set_current_name(chooser, if (glb) "figure.glb" else "figure.stick.json");
     }
+    app.file_dialog = true;
+    defer app.file_dialog = false;
     if (c.gtk_native_dialog_run(@ptrCast(dialog)) != c.GTK_RESPONSE_ACCEPT) return null;
     const filename = c.gtk_file_chooser_get_filename(chooser) orelse return null;
     defer c.g_free(filename);
@@ -881,6 +989,7 @@ fn saveAt(path: []const u8) !void {
     if (app.saved) |old| app.a.free(old);
     app.path = owned_path;
     app.saved = bytes;
+    if (app.live_server) |*server| server.setPath(owned_path) catch closeLive();
     refresh();
     status("Project saved");
 }
@@ -903,6 +1012,8 @@ fn confirmDiscard() bool {
     const dialog = c.gtk_message_dialog_new(@ptrCast(app.window), c.GTK_DIALOG_MODAL, c.GTK_MESSAGE_QUESTION, c.GTK_BUTTONS_NONE, "%s", @as([*:0]const u8, "Discard unsaved changes?"));
     _ = c.gtk_dialog_add_button(@ptrCast(dialog), "Keep editing", c.GTK_RESPONSE_CANCEL);
     _ = c.gtk_dialog_add_button(@ptrCast(dialog), "Discard", c.GTK_RESPONSE_ACCEPT);
+    app.file_dialog = true;
+    defer app.file_dialog = false;
     const response = c.gtk_dialog_run(@ptrCast(dialog));
     c.gtk_widget_destroy(dialog);
     return response == c.GTK_RESPONSE_ACCEPT;
@@ -916,6 +1027,7 @@ fn loadAt(path: []const u8) !void {
     const filename = try app.a.dupe(u8, path);
     errdefer app.a.free(filename);
     const mesh = try core.generation.generate(app.a, .{ .document = .{} });
+    closeLive();
     invalidateJobs();
     app.mesh.deinit(app.a);
     app.mesh = mesh;
@@ -959,6 +1071,7 @@ fn newClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
         report(err);
         return;
     };
+    closeLive();
     invalidateJobs();
     app.mesh.deinit(app.a);
     app.mesh = mesh;
@@ -1047,7 +1160,7 @@ fn shortcut(item: ?*c.GtkWidget, group: ?*anyopaque, char: u8, shift: bool) void
     c.gtk_widget_add_accelerator(item, "activate", group, char, mods, c.GTK_ACCEL_VISIBLE);
 }
 fn checkMenu(menu: ?*c.GtkWidget, title: [*:0]const u8, active: bool, callback: anytype) ?*c.GtkWidget {
-    const item = c.gtk_check_menu_item_new_with_label(title);
+    const item = c.gtk_check_menu_item_new_with_mnemonic(title);
     c.gtk_check_menu_item_set_active(item, @intFromBool(active));
     signal(item, "toggled", callback);
     c.gtk_menu_shell_append(menu, item);
@@ -1094,7 +1207,7 @@ fn macAction(menu: ?*c.GMenu, title: [*:0]const u8, comptime name: [:0]const u8,
     c.gtk_application_set_accels_for_action(app.application, "app." ++ name, accels);
     return action;
 }
-fn macCheck(menu: ?*c.GMenu, title: [*:0]const u8, comptime name: [:0]const u8, active: bool, comptime callback: fn (bool) void) void {
+fn macCheck(menu: ?*c.GMenu, title: [*:0]const u8, comptime name: [:0]const u8, active: bool, comptime callback: fn (bool) void) ?*c.GSimpleAction {
     const action = c.g_simple_action_new_stateful(name, null, c.g_variant_new_boolean(@intFromBool(active)));
     defer c.g_object_unref(action);
     const Handler = struct {
@@ -1106,6 +1219,7 @@ fn macCheck(menu: ?*c.GMenu, title: [*:0]const u8, comptime name: [:0]const u8, 
     signal(action, "change-state", &Handler.changeState);
     c.g_action_map_add_action(app.application, action);
     c.g_menu_append(menu, title, "app." ++ name);
+    return action;
 }
 fn macQuit(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     c.gtk_window_close(app.window);
@@ -1122,6 +1236,7 @@ fn createMacMenus(night: bool) void {
     const exports = c.g_menu_new();
     defer c.g_object_unref(exports);
     _ = macAction(exports, "Export GLB…", "export", &exportClicked, &.{null});
+    app.live_action = macCheck(exports, "Share Live with MCP", "share-live", false, shareLive);
     c.g_menu_append_section(file, null, exports);
     c.g_menu_append_submenu(menus, "File", file);
     const edit = c.g_menu_new();
@@ -1131,8 +1246,8 @@ fn createMacMenus(night: bool) void {
     c.g_menu_append_submenu(menus, "Edit", edit);
     const view = c.g_menu_new();
     defer c.g_object_unref(view);
-    macCheck(view, "Night mode", "night-mode", night, setNightMode);
-    macCheck(view, "Show control structure", "guides", app.guides, setGuides);
+    _ = macCheck(view, "Night mode", "night-mode", night, setNightMode);
+    _ = macCheck(view, "Show control structure", "guides", app.guides, setGuides);
     _ = macAction(view, "Frame figure", "frame", &resetCamera, &.{null});
     c.g_menu_append_submenu(menus, "View", view);
     _ = macAction(null, "", "quit", &macQuit, &.{ "<Primary>q", null });
@@ -1151,6 +1266,7 @@ fn createWindowMenus(bar: ?*c.GtkWidget, night: bool) void {
     shortcut(menuAction(file, "Save _as…", &saveAsClicked), group, 's', true);
     c.gtk_menu_shell_append(file, c.gtk_separator_menu_item_new());
     _ = menuAction(file, "_Export GLB…", &exportClicked);
+    app.live_menu = checkMenu(file, "Share _Live with MCP", false, &shareLiveClicked);
     const edit = submenu(menus, "_Edit");
     app.undo_item = menuAction(edit, "_Undo", &undoClicked);
     shortcut(app.undo_item, group, 'z', false);
@@ -1367,6 +1483,7 @@ fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8) !void {
     }
     app.saved = try app.doc.encode(a);
     defer shutdownJobs();
+    defer stopLive();
     if (is_macos) {
         app.application = c.gtk_application_new("com.lynncoleart.stickman", c.G_APPLICATION_NON_UNIQUE);
         defer c.g_object_unref(app.application);
@@ -1397,6 +1514,7 @@ fn smokeActions() !void {
     if (c.gtk_widget_get_sensitive(app.copy_x) != 0 or c.gtk_widget_get_sensitive(app.copy_y) != 0) return error.EmptyMirrorCopyEnabled;
     if (c.gtk_widget_get_sensitive(app.split_button) != 0 or c.gtk_widget_get_sensitive(slider(.width).scale) != 0) return error.EmptyInspectorEnabled;
     if (app.doc.generation.mode != .ordinary or c.gtk_combo_box_get_active(app.surface_mode) != 0) return error.BlankSurfaceMode;
+    try smokeLiveEdits();
     const night = nightPreference();
     if (is_macos) {
         c.g_action_group_activate_action(app.application, "night-mode", null);
@@ -1558,6 +1676,53 @@ fn smokeActions() !void {
     newClicked(null, null);
     if (app.doc.point_count != 0 or !equalSaved()) return error.FinalBlankSmokeFailed;
     try profileSmoke();
+}
+fn smokeLiveEdits() !void {
+    try startLive();
+    defer stopLive();
+    const server = &app.live_server.?;
+    server.observe(&app.doc);
+    var arena = std.heap.ArenaAllocator.init(app.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const initial = server.revision();
+    const operations = [_]edits.Edit{
+        .{ .add_point = .{ .position = .{ -0.5, 0, 0 }, .size = .{ 0.3, 0.3, 0.3 } } },
+        .{ .add_point = .{ .position = .{ 0.5, 0, 0 }, .size = .{ 0.4, 0.4, 0.4 } } },
+        .{ .connect = .{ .endpoints = .{ 1, 2 } } },
+    };
+    var request: live.Request = .{ .workspace = "/", .action = .edit, .revision = &initial, .operations = &operations };
+    const result = try liveRequest(server, a, request);
+    if (result.status != .ok or app.doc.edge_count != 1 or app.history.undo_count != 1 or equalSaved()) return error.LiveBatchNotApplied;
+    if ((try liveRequest(server, a, request)).status != .conflict) return error.LiveRevisionNotChecked;
+    undoClicked(null, null);
+    server.observe(&app.doc);
+    const undone = server.revision();
+    if (!equalSaved() or std.mem.eql(u8, &undone, &initial)) return error.LiveUndoFailed;
+
+    addClicked(null, null);
+    server.observe(&app.doc);
+    request.revision = &undone;
+    if ((try liveRequest(server, a, request)).status != .conflict or app.doc.point_count != 1) return error.LiveDesktopEditLost;
+    const authored = server.revision();
+    request.revision = &authored;
+    app.before = app.doc;
+    if ((try liveRequest(server, a, request)).status != .busy) return error.LiveEditInterruptedGesture;
+    app.before = null;
+    undoClicked(null, null);
+    if (!equalSaved()) return error.LiveDesktopUndoFailed;
+
+    const path = try std.fs.path.join(a, &.{ app.smoke_dir.?, "live.stick.json" });
+    try saveAt(path);
+    const workspace = std.fs.path.dirname(server.project_path.?).?;
+    const inspected = try liveRequest(server, a, .{ .workspace = workspace, .action = .inspect });
+    if (!std.mem.eql(u8, inspected.file_path orelse "", "live.stick.json")) return error.LiveProjectPathMissing;
+    const outside = try liveRequest(server, a, .{ .workspace = "/other-stick-man-workspace", .action = .inspect });
+    if (outside.status != .unavailable) return error.LiveWorkspaceBoundaryFailed;
+    try loadAt(path);
+    if (app.live_server != null) return error.LiveSharingSurvivedOpen;
+    newClicked(null, null);
+    if (app.path != null or !equalSaved()) return error.LiveTestResetFailed;
 }
 fn objectDragSmoke() !void {
     const saved_camera = app.camera;
