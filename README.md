@@ -2,6 +2,8 @@
 
 Stick Man is a 3D modeler for Linux and Apple silicon Macs. Build figures from points and branches. Pose a limb by dragging its joints, give it a broad shoulder or a pointed tip, then export the colored surface as a GLB mesh.
 
+Stick Man 0.3.0 lets you and a local MCP agent edit the same open model without saving between edits. Turn on **File → Share Live with MCP** to get started. [Live editing setup](#edit-alongside-the-agent)
+
 ## MCP gallery
 
 These models were built, colored, and rendered through the MCP server. Click a preview for the full-size PNG or open the linked model in Stick Man.
@@ -39,11 +41,11 @@ sudo apt install stick-man
 stick-man
 ```
 
-The package is `0.2.0-1`. You can also open **Stick Man** from the desktop application menu. Example projects are in `/usr/share/stick-man/examples`.
+The package is `0.3.0-1`. You can also open **Stick Man** from the desktop application menu. Example projects are in `/usr/share/stick-man/examples`.
 
 ### Linux x86-64 archive
 
-Download `stick-man-0.2.0-linux-x86_64.tar.gz` and `SHA256SUMS`. Verify the archive before extracting it. The executable uses the system GTK 3 and Cairo libraries. [Linux release](https://github.com/LynnColeArt/stickman/releases/tag/v0.2.0)
+Download `stick-man-0.3.0-linux-x86_64.tar.gz` and `SHA256SUMS`. Verify the archive before extracting it. The executable uses the system GTK 3 and Cairo libraries. [Stick Man v0.3.0 release](https://github.com/LynnColeArt/stickman/releases/tag/v0.3.0)
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
@@ -70,7 +72,7 @@ Stick Man requires an Apple silicon Mac running macOS 26 Tahoe or later. The Fil
 
 ### Apple silicon ZIP
 
-Download `stick-man-0.2.1-macos-arm64.zip` and `SHA256SUMS-macos`. In the download directory, verify the ZIP and install the runtime libraries with Homebrew. [macOS release](https://github.com/LynnColeArt/stickman/releases/tag/v0.2.1)
+Download `stick-man-0.3.0-macos-arm64.zip` and `SHA256SUMS-macos`. In the download directory, verify the ZIP and install the runtime libraries with Homebrew. [Stick Man v0.3.0 release](https://github.com/LynnColeArt/stickman/releases/tag/v0.3.0)
 
 ```sh
 shasum -a 256 -c SHA256SUMS-macos
@@ -81,7 +83,7 @@ Extract the ZIP and open **Stick Man.app**. The app is ad hoc signed and has no 
 
 ### Homebrew
 
-The formula builds Stick Man from the versioned macOS source archive with Zig 0.16.0 and installs its runtime dependencies. [Lynn Cole Art tap](https://github.com/LynnColeArt/homebrew-tools)
+The formula builds Stick Man 0.3.0 from the release source archive with Zig 0.16.0 and installs its runtime dependencies. For an existing installation, run `brew update && brew upgrade lynncoleart/tools/stick-man`. [Lynn Cole Art tap](https://github.com/LynnColeArt/homebrew-tools)
 
 ```sh
 brew install lynncoleart/tools/stick-man
