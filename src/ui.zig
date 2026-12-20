@@ -105,6 +105,7 @@ fn launchQueued() !void {
     job.thread = try std.Thread.spawn(.{}, runJob, .{job});
     app.job = job;
     app.queued = null;
+    anim_ui.refreshPanel();
 }
 fn invalidateJobs() void {
     app.revision += 1;
@@ -132,6 +133,7 @@ fn collectJob(_: ?*anyopaque) callconv(.c) c.gboolean {
         // Release only after the optional mesh's deferred cleanup above has run.
         std.heap.page_allocator.destroy(job);
         app.job = null;
+        anim_ui.refreshPanel();
     }
     launchQueued() catch |err| {
         app.queued = null;
@@ -287,10 +289,12 @@ pub fn refresh() void {
     const title = std.fmt.allocPrintSentinel(app.a, "{s}Stick Man — {s}", .{ if (equalSaved()) "" else "• ", if (app.path) |p| std.fs.path.basename(p) else "Untitled" }, 0) catch return;
     defer app.a.free(title);
     c.gtk_window_set_title(@ptrCast(app.window), title);
+    anim_ui.refreshPanel();
     c.gtk_widget_queue_draw(app.area);
 }
 fn rebuild() !void {
     try app.doc.validate();
+    stopPlayback();
     app.player.invalidateControl();
     invalidateJobs();
     if (app.doc.point_count > 0) {
@@ -464,6 +468,7 @@ fn startPlayback() void {
         return;
     }
     app.player.playing = true;
+    app.player_last_us = c.g_get_monotonic_time();
     if (app.player_source == 0) {
         const interval: c_uint = @intCast(@max(1, 1000 / @as(u32, @max(1, app.doc.anim.data.clock.fps))));
         app.player_source = c.g_timeout_add(interval, &playbackTick, null);
@@ -472,6 +477,7 @@ fn startPlayback() void {
 }
 pub fn stopPlayback() void {
     app.player.playing = false;
+    app.player_last_us = 0;
     if (app.player_source != 0) {
         _ = c.g_source_remove(app.player_source);
         app.player_source = 0;
@@ -482,6 +488,11 @@ pub fn resetPlaybackClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void 
     stopPlayback();
     app.player.seconds = 0;
     app.player.clearPose();
+    if (app.panel) |*panel| {
+        panel.playhead = app.doc.anim.data.clock.displayFrame(0) catch 1;
+        anim_ui.updateFrameLabel();
+        c.gtk_widget_queue_draw(panel.strip);
+    }
     c.gtk_widget_queue_draw(app.area);
     status("Playback stopped");
 }
@@ -498,10 +509,15 @@ fn playbackTick(_: ?*anyopaque) callconv(.c) c.gboolean {
     app.player_last_us = now_us;
     const clock = app.doc.anim.data.clock;
     if (clock.loop == null) {
-        const end_seconds = @as(f64, @floatFromInt(clock.end)) / @as(f64, @floatFromInt(@max(1, clock.fps)));
+        const end_seconds = @as(f64, @floatFromInt(clock.end - 1)) / @as(f64, @floatFromInt(@max(1, clock.fps)));
         if (app.player.seconds >= end_seconds) {
             app.player.seconds = end_seconds;
             _ = app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds) catch null;
+            if (app.panel) |*panel| {
+                panel.playhead = clock.end;
+                anim_ui.updateFrameLabel();
+                c.gtk_widget_queue_draw(panel.strip);
+            }
             stopPlayback();
             return 0;
         }
@@ -512,7 +528,11 @@ fn playbackTick(_: ?*anyopaque) callconv(.c) c.gboolean {
         return 0;
     };
     if (app.panel) |*panel| {
-        panel.playhead = clock.displayFrame(app.player.seconds) catch 1;
+        const frame = clock.displayFrame(app.player.seconds) catch 1;
+        if (panel.playhead != frame) {
+            panel.playhead = frame;
+            anim_ui.updateFrameLabel();
+        }
         if (panel.strip) |strip| c.gtk_widget_queue_draw(strip);
     }
     c.gtk_widget_queue_draw(app.area);
@@ -1132,6 +1152,10 @@ fn loadAt(path: []const u8) !void {
     errdefer app.a.free(filename);
     const mesh = try core.generation.generate(app.a, .{ .document = .{} });
     closeLive();
+    stopPlayback();
+    app.player.invalidateControl();
+    app.player.seconds = 0;
+    anim_ui.resetDocument();
     invalidateJobs();
     app.mesh.deinit(app.a);
     app.mesh = mesh;
@@ -1177,6 +1201,10 @@ fn newClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
         return;
     };
     closeLive();
+    stopPlayback();
+    app.player.invalidateControl();
+    app.player.seconds = 0;
+    anim_ui.resetDocument();
     invalidateJobs();
     app.mesh.deinit(app.a);
     app.mesh = mesh;
@@ -1803,15 +1831,17 @@ fn smokeActions() !void {
 /// callback, so g_timeout events would not fire on their own.
 fn playbackSmoke() !void {
     if (app.panel == null) return error.AnimPanelMissing;
-    const edge = app.doc.edges[0];
-    const ops = [_]edits.Edit{
-        .{ .set_bend_key = .{ .edge = .{ edge.a, edge.b }, .frame = 1, .radians = .{ 0, 0, 0 } } },
-        .{ .set_bend_key = .{ .edge = .{ edge.a, edge.b }, .frame = 12, .radians = .{ 0, 0.3, 0 } } },
-        .{ .set_frame_rate = .{ .fps = 30 } },
-    };
-    if (!edits.animationOnly(&ops)) return error.AnimSmokeOpsMisclassified;
-    if (edits.apply(&app.doc, &ops) != null) return error.AnimSmokeApplyFailed;
-    app.animation_revision += 1;
+    const figure = D.figure();
+    const bytes = try figure.encode(app.a);
+    defer app.a.free(bytes);
+    const project = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "animation-authoring.stick.json" });
+    defer app.a.free(project);
+    try atomicWrite(app.a, app.io, project, bytes);
+    try loadAt(project);
+    try waitSurface();
+    c.gtk_notebook_set_current_page(app.inspector, 3);
+    try anim_ui.smokeAuthoring();
+    resetPlaybackClicked(null, null);
     togglePlayClicked(null, null);
     if (app.player_source == 0) return error.AnimSmokeNoTick;
     var ticks: usize = 0;
@@ -1820,18 +1850,11 @@ fn playbackSmoke() !void {
     if (!app.player.playing) return error.AnimSmokeStoppedEarly;
     resetPlaybackClicked(null, null);
     if (app.player.playing or app.player_source != 0) return error.AnimSmokeSourceLeak;
-    const shape_ops = [_]edits.Edit{
-        .{ .capture_shape = .{ .name = "smoke-shape" } },
-        .{ .set_weight_key = .{ .shape = 0, .frame = 6, .weight = 1 } },
-    };
-    if (!edits.animationOnly(&shape_ops)) return error.AnimShapeSmokeMisclassified;
-    if (edits.apply(&app.doc, &shape_ops) != null) return error.AnimShapeSmokeApplyFailed;
-    app.animation_revision += 1;
-    togglePlayClicked(null, null);
-    _ = playbackTick(null);
-    if (app.player.posed == null) return error.AnimShapeSmokeNoPose;
-    if (app.doc.anim.shape_count != 1) return error.AnimShapeSmokeCount;
-    resetPlaybackClicked(null, null);
+    try saveAt(project);
+    try loadAt(project);
+    try waitSurface();
+    if (app.doc.anim.shape_count != 1 or app.doc.anim.data.track_count != 2) return error.AnimAuthoringRoundtripFailed;
+    c.gtk_notebook_set_current_page(app.inspector, 3);
     status("Playback smoke passed");
 }
 fn smokeLiveEdits() !void {

@@ -1,10 +1,13 @@
 # Animation: timelines over generated figures
 
-Status: design for review. No code in this slice. The agreed v1 deliverable is
-on-screen loop playback with skinning plus animated GLB export; this document
-records the model, the borrowed component, the file-format change and the test
-plan before any of it is built. Review feedback — morph correspondence, cache
-granularity, bone coordinate frames — is incorporated in sections 5, 8 and 9.
+Status: implemented prototype, under hardening. The seven original slices are
+present in the repository, but they are not a finished artist-facing product.
+See [Animation studio roadmap](animation-studio.md) for verified gaps,
+completion gates and the next implementation phases. In particular, the
+interchange profile's original animated GLB output is not conformant: its
+samplers are misplaced. Do not represent that export as externally validated.
+Review feedback on morph correspondence, cache granularity and bone coordinate
+frames is incorporated in sections 5, 8 and 9.
 
 ## 1. Summary
 
@@ -195,8 +198,9 @@ mesh generation or blendshape re-baking.
   bake caches all follow this clock.
 - `animation_revision` — bumped by animation-state edits: track and keyframe
   changes, fps, loop range, root override, shape lists. It never launches a
-  generation job, never recomputes rig or weights, and never re-bakes a
-  shape.
+  geometry generation job. Root overrides are an exception to rig/weight
+  reuse: the rig cache includes the selected root. Shape list/digest changes
+  can invalidate corresponding bakes.
 - `commit()` classifies edits by variant (the Edit union's animation variants
   are a known set), so a keyframe move is a document mutation, a history
   record and a viewport redraw — nothing else. Only control edits go through
@@ -314,8 +318,15 @@ As built for the playback slices:
   new) through the shared `commit` path, so history and the two clocks stay
   honest. Dragging the ruler scrubs the playhead; playing keeps the playhead
   in sync and repaints the strip each tick.
-- The Loop checkbox from the original plan is superseded by the strip's
-  range handles — the range is the loop.
+- The Loop checkbox explicitly creates or clears a loop. Range handles edit
+  its inclusive bounds. The frame field can seek beyond the deepest key to
+  author new keys; with a loop enabled it seeks inside the loop.
+- Key selected branch creates a track using the selected viewport branch
+  and the XYZ degree fields, unless the branch is outside the derived
+  skeleton. Key row creates or replaces a key using the selected row's
+  bend or weight fields. Row selection samples the current value into
+  the fields. The key editor is an early numeric FK workflow, not a
+  viewport bone manipulator.
 - Transport row: Play / Pause, Stop (pauses, clears the pose and resets the
   playhead), Add key (keys the selected row's current sampled value at the
   playhead; a lone bend row is auto-selected), Delete key (exact frame at

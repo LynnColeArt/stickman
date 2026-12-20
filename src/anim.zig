@@ -72,6 +72,7 @@ pub const Track = struct {
 
     /// Insert or replace. Keys stay sorted with strictly increasing frames.
     pub fn setKey(self: *Track, key: Key) !void {
+        if (key.frame == 0 or key.frame > max_clip) return error.InvalidKey;
         try self.checkValue(key.value);
         if (self.findKey(key.frame)) |at| {
             self.keys[at] = key;
@@ -175,7 +176,7 @@ pub const Clock = struct {
     pub fn displayFrame(self: Clock, seconds: f64) !u32 {
         const time = try self.trackTime(seconds);
         const frame: u32 = @intFromFloat(@floor(time));
-        return @min(self.end, @max(1, frame));
+        return @min(if (self.loop) |l| l.last else self.end, @max(1, frame));
     }
 };
 
@@ -266,7 +267,8 @@ pub const ValidateError = error{
 /// All structural guarantees the file format promises (section 12).
 pub fn validate(data: *const Data, shape_count: usize) !void {
     if (data.clock.fps == 0 or data.clock.fps > max_fps) return error.InvalidClock;
-    if (data.clock.end < 1) return error.InvalidClock;
+    if (data.clock.end < 1 or data.clock.end > max_clip) return error.InvalidClock;
+    if (data.track_count > max_tracks or shape_count > max_shapes) return error.InvalidTrack;
     if (data.clock.loop) |l| {
         if (l.first < 1 or l.last < l.first or l.last > max_clip) return error.InvalidClock;
     }
@@ -285,9 +287,11 @@ pub fn validate(data: *const Data, shape_count: usize) !void {
                 seen_shapes[i] = t.shape;
             },
         }
+        if (t.key_count > max_keys) return error.InvalidTrack;
         var prior: u32 = 0;
         for (t.keys[0..t.key_count], 0..) |key, k| {
-            if (k != 0 and key.frame <= prior) return error.InvalidTrack;
+            if (key.frame == 0 or key.frame > max_clip or (k != 0 and key.frame <= prior)) return error.InvalidTrack;
+            if ((t.kind == .bend and key.value != .bend) or (t.kind == .weight and key.value != .weight)) return error.InvalidTrack;
             prior = key.frame;
             switch (key.value) {
                 .bend => |radians| for (radians) |r| if (!std.math.isFinite(r) or @abs(r) > 16) return error.InvalidTrack,
@@ -365,4 +369,13 @@ test "seam behavior: loop.last is the instant before the wrap to loop.first" {
     try std.testing.expectEqual(@as(f32, 2), (try track.sampleBend(try looping.trackTime(3.0 / 30.0)))[1]);
     try std.testing.expectEqual(@as(f32, 1), (try track.sampleBend(try looping.trackTime(4.0 / 30.0)))[1]);
     try std.testing.expectEqual(@as(u32, 5), try looping.displayFrame((4.0 / 30.0) + 1e-9));
+}
+
+test "loop display and key bounds preserve valid frame numbers" {
+    const clock: Clock = .{ .fps = 30, .end = 1, .loop = .{ .first = 5, .last = 12 } };
+    try std.testing.expectEqual(@as(u32, 5), try clock.displayFrame(0));
+    try std.testing.expectEqual(@as(u32, 11), try clock.displayFrame(0.2));
+    var track = Track.bendTrack(.{ 1, 2 });
+    try std.testing.expectError(error.InvalidKey, track.setKey(.{ .frame = 0, .value = .{ .bend = .{ 0, 0, 0 } } }));
+    try std.testing.expectError(error.InvalidKey, track.setKey(.{ .frame = max_clip + 1, .value = .{ .bend = .{ 0, 0, 0 } } }));
 }

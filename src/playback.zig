@@ -145,8 +145,8 @@ pub fn poseInto(
             if (layer.weight <= 0) continue;
             if (layer.deltas.len != mesh.positions.len) return error.CorrespondenceLost;
             for (composed.*, layer.deltas) |*point, delta| {
-            for (0..3) |axis| point.*[axis] += layer.weight * delta[axis];
-        }
+                for (0..3) |axis| point.*[axis] += layer.weight * delta[axis];
+            }
         }
         break :blk composed.*;
     };
@@ -209,6 +209,7 @@ pub const Player = struct {
     geometry_revision: u64 = 0,
     animation_revision: u64 = 0,
     rig: ?rig_mod.Rig = null,
+    rig_root: ?u32 = null,
     weights: []geometry.Influence = &.{},
     posed: ?Pose = null,
     pose_time: f64 = std.math.nan(f64),
@@ -282,11 +283,13 @@ pub const Player = struct {
     }
 
     fn ensureRig(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, geometry_revision: u64) !void {
-        if (self.rig != null and self.geometry_revision == geometry_revision and self.weights.len == mesh.positions.len) return;
+        if (self.rig != null and self.geometry_revision == geometry_revision and self.rig_root == doc.anim.data.root) return;
         self.dropRig();
         self.dropPosed();
         self.rig = try rig_mod.derive(self.a, doc);
+        errdefer self.dropRig();
         self.weights = try weightsAuto(self.a, mesh, &self.rig.?, doc);
+        self.rig_root = doc.anim.data.root;
         self.geometry_revision = geometry_revision;
         self.animation_revision = 0;
         self.pose_time = std.math.nan(f64);
@@ -305,7 +308,6 @@ pub const Player = struct {
             return null;
         }
         try self.ensureRig(doc, mesh, geometry_revision);
-        self.animation_revision = animation_revision;
         const clock = doc.anim.data.clock;
         const time = try clock.trackTime(seconds);
         if (self.posed == null or self.pose_time != time or self.animation_revision != animation_revision or self.geometry_revision != geometry_revision) {
@@ -313,6 +315,7 @@ pub const Player = struct {
             defer self.a.free(layers);
             try poseInto(self.a, doc, mesh, &self.rig.?, self.weights, time, layers, &self.posed, &self.scratch, &self.accum, &self.composed);
             self.pose_time = time;
+            self.animation_revision = animation_revision;
         }
         return if (self.posed != null) &self.posed.? else null;
     }
@@ -520,4 +523,28 @@ test "baking rejects a mismatched surface" {
     var other_mesh = try generation.generate(a, .{ .document = d.Document.figure() });
     defer other_mesh.deinit(a);
     try std.testing.expectError(error.CorrespondenceLost, bakeShape(a, &doc, &other_mesh, 0));
+}
+
+test "same-frame key edits invalidate only pose, root edits rederive rig" {
+    const a = std.testing.allocator;
+    var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 6 };
+    const base = try doc.add(.{ 0, 0, 0 }, 0.2);
+    const tip = try doc.add(.{ 1, 0, 0 }, 0.2);
+    try doc.connect(base, tip);
+    var mesh = try generation.generate(a, .{ .document = doc });
+    defer mesh.deinit(a);
+    var player = Player.init(a);
+    defer player.deinit();
+    _ = try doc.anim.data.setBendKey(.{ base, tip }, 1, .{ 0, 0, 0 });
+    const first = (try player.poseAt(&doc, &mesh, 7, 1, 0)).?;
+    const original = try a.dupe(Vec3, first.positions);
+    defer a.free(original);
+    const weights = player.weights.ptr;
+    _ = try doc.anim.data.setBendKey(.{ base, tip }, 1, .{ 0, 0, 1 });
+    const second = (try player.poseAt(&doc, &mesh, 7, 2, 0)).?;
+    try std.testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(original), std.mem.sliceAsBytes(second.positions)));
+    try std.testing.expect(weights == player.weights.ptr);
+    doc.anim.data.root = tip;
+    _ = try player.poseAt(&doc, &mesh, 7, 3, 0);
+    try std.testing.expectEqual(tip, player.rig.?.root_point);
 }
