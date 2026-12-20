@@ -3,7 +3,8 @@
 Status: design for review. No code in this slice. The agreed v1 deliverable is
 on-screen loop playback with skinning plus animated GLB export; this document
 records the model, the borrowed component, the file-format change and the test
-plan before any of it is built.
+plan before any of it is built. Review feedback — morph correspondence, cache
+granularity, bone coordinate frames — is incorporated in sections 5, 8 and 9.
 
 ## 1. Summary
 
@@ -52,7 +53,7 @@ What it provides:
 
 What it deliberately does not provide: clip storage, key model, playback clock.
 Those are the owner's job in every app that embeds it. Stick Man provides its
-own (sections 5, 8, 10).
+own (sections 5, 8, 9, 11).
 
 Adaptation required: the file imports a module named `gtk` whose top-level
 symbols are plain `extern "c"` declarations — Stick Man's `src/gtk.zig` is
@@ -70,7 +71,7 @@ needed for those tests.
   `g_get_monotonic_time` (already declared in `gtk.zig`).
 - `frame(seconds)` = `floor(seconds * fps) + 1`, clamped to the loop range;
   looping wraps `seconds * fps` modulo the inclusive range length before the
-  `+1`. Exact wrap algebra is unit-tested (section 14).
+  `+1`. Exact wrap algebra is unit-tested (section 15).
 - Editing the document pauses playback and preserves the playhead; it never
   destroys animation state.
 
@@ -83,13 +84,19 @@ needed for those tests.
 - Multiple components: the largest component's tree is the exportable skin
   skeleton; smaller components stay rigid in v1. The single-root constraint of
   the glTF skin profile is the reason; revisiting costs nothing later.
-- Bone local transform is a translation-only rest (`geometry.math.Mat4` from
-  parent joint to child joint); `deform.worldTransforms` and
-  `deform.evaluatePalette(parents, rest_local, pose_delta)` do the rest.
+- Bone frames are full rigid rests, not translation-only. A bone's frame
+  origin sits at its child joint; X points along the branch (parent → child);
+  Z completes a right-handed frame against world +Y, with a
+  document-stable fallback for near-vertical branches recorded next to the
+  code; Y closes the right-handed triple. `rest_local` composes that child
+  frame into the parent's frame — orientation plus translation. The bend
+  eulers of section 7 are expressed in exactly this frame, and
+  `deform.worldTransforms` / `deform.evaluatePalette(parents, rest_local,
+  pose_delta)` consume it directly.
 - Joint names are `b<point-id>` so `.stick.json`, glTF and test failures all
   refer to the same thing.
-- Rig is recomputed only when the document revision changes; the derivation is
-  pure and unit-tested for determinism.
+- The rig is pure and recomputed only when the geometry revision changes
+  (section 9); derivation is unit-tested for determinism.
 
 ## 6. Automatic skin weights (`src/rig_weights.zig`)
 
@@ -97,8 +104,9 @@ needed for those tests.
   `falloff(distance(vertex, bone segment))`, falloff radius from the branch's
   point sizes. Keep the four largest influences, renormalize
   (`geometry.weights.Cleanup` semantics, no painting in v1).
-- Pure function of (generated mesh, document). Cached per revision next to the
-  mesh the way `ui.zig` already caches generation results.
+- Pure function of (generated mesh, document). Cached per geometry revision
+  (section 9) next to the mesh the way `ui.zig` already caches generation
+  results.
 - No weight mirroring in v1: symmetric documents already generate symmetric
   geometry, so symmetric weights fall out of symmetric distances.
 - Rest pose must be identity: an unposed skeleton (all rest transforms) maps
@@ -121,26 +129,72 @@ needed for those tests.
 
 ## 8. Shapes (blendshapes at the control level)
 
-- A shape is `{ name, target }` where `target` is a full document snapshot of
-  `points` and `edges` captured by the user at authoring time. Documents are
-  capped at 128 points / 256 edges, so snapshots are trivial.
+- A shape is `{ name, target, digest }` where `target` is a full document
+  snapshot of `points` and `edges` captured by the user at authoring time and
+  `digest` is a wyhash over the canonical JSON of the snapshot, recorded at
+  capture. Documents are capped at 128 points / 256 edges, so snapshots are
+  trivial.
 - Capture validation: topology must match the base document — same point
   count, same ids, same edges (`{a, b}` set equality). Only positions, sizes,
   negatives, colors and blends may differ. Capture rejects topology changes
   with a visible error instead of storing a shape that cannot be baked.
-- Baking: generate the mesh with the shape's snapshot as the document, subtract
-  the base generated positions. Baked deltas are cached per document revision —
-  any structural edit invalidates and re-bakes through the existing async
-  generation queue (with its cancel path). Baking is never on the playback
-  thread.
+- Capture also requires ordinary generation mode. Fused blending and
+  subtractive (negative) structures produce different mesh topologies from
+  near-identical control graphs — field meshes have position-dependent vertex
+  counts, and subtraction moves boundaries — so fused or negative shape
+  targets reject at capture with a visible message. (Subtraction already
+  requires fused mode in `validate`, so ordinary documents have no negative
+  structures at all.) `geometry.morph.transfer` — barycentric delta transport
+  across differing topologies — is the designed mechanism for a fused
+  follow-up, not a v1 dependency.
+- Morph correspondence contract: ordinary mode emits each point's sphere run
+  and each branch's tube run contiguously, in document order, recording the
+  boundaries in `Mesh.sources` (`Source { first_vertex, point }`). Run lengths
+  depend on control-graph valence and generation settings (`segments`,
+  `rings`), never on positions. Baking therefore guarantees correspondence by
+  exact check: base and target generations must agree on total vertex count
+  and on the entire `sources` boundary array, byte for byte. Any mismatch is
+  a hard bake error (`error.CorrespondenceLost`), never silent garbage
+  deltas.
+- Baking: generate the mesh with the shape's snapshot as the document,
+  subtract the base generated positions. Baked deltas are cached per
+  (geometry revision, shape digest) — any control edit invalidates and
+  re-bakes through the existing async generation queue (with its cancel
+  path). Baking is never on the playback thread and never triggered by
+  animation-only edits (section 9).
 - Composition during playback: `geometry.morph.Layer` per shape
   (`deltas`, `weight`) through `morph.compose`, **before** skinning
   (morph-then-skin, matching glTF).
 - Export: shapes are glTF morph targets — `geometry.gltf.Asset.shapes` plus
   `shape_weights` already carries this; the animated part is the weight
-  sampler channel (section 10).
+  sampler channel (section 11).
 
-## 9. Playback pipeline (`src/playback.zig`)
+## 9. Revision model
+
+Two revision clocks: one queues, one caches. Moving a keyframe never triggers
+mesh generation or blendshape re-baking.
+
+- `geometry_revision` — bumped by control edits only: the existing `Edit`
+  variants that change points, branches, colors or generation settings. The
+  generation queue, the mesh cache, the rig, the skin weights and the shape
+  bake caches all follow this clock.
+- `animation_revision` — bumped by animation-state edits: track and keyframe
+  changes, fps, loop range, root override, shape lists. It never launches a
+  generation job, never recomputes rig or weights, and never re-bakes a
+  shape.
+- `commit()` classifies edits by variant (the Edit union's animation variants
+  are a known set), so a keyframe move is a document mutation, a history
+  record and a viewport redraw — nothing else. Only control edits go through
+  `rebuild()`'s queue-and-invalidate path.
+- Playback pose caches key on `(geometry_revision, animation_revision,
+  frame)`; the skinned and morph scratch buffers are stable allocations
+  re-run in place. Shape digest re-checking is free against the baked cache
+  because the digest is store-time data, not a live hash of the document.
+- Animation-only commits leave the panel interactive with no job underneath
+  it; control edits keep the existing "Generating surface…" behavior and
+  pause playback without destroying the playhead (section 4).
+
+## 10. Playback pipeline (`src/playback.zig`)
 
 Per frame, in order:
 
@@ -153,10 +207,10 @@ Per frame, in order:
    swaps positions per generation job; this is the same shape of swap).
 
 No allocation per frame beyond the two persistent buffers; caches are keyed by
-(document revision, frame), because a same-revision same-frame pose is a pure
-function.
+(geometry revision, animation revision, frame), because a same-revision
+same-frame pose is a pure function.
 
-## 10. Animated GLB export (upstream geometry, then vendor bump)
+## 11. Animated GLB export (upstream geometry, then vendor bump)
 
 The canonical `scoundrill-geometry` repo gains a deliberate profile extension:
 
@@ -178,10 +232,10 @@ and drifts the vendored library; the upstream change is smaller than the fork.
 Export composition per figure: base mesh + `object-color` attribute (as today)
 + skin + morph targets + animation samplers derived from the same tracks as
 playback (bends as quaternion samplers on joint nodes, shape weights as float
-samplers). The exporter shares the sampling code in section 9; no second
+samplers). The exporter shares the sampling code in section 10; no second
 interpretation of a track exists.
 
-## 11. File format: `Disk` version 7
+## 12. File format: `Disk` version 7
 
 - `version: 7`. The optional key `animation` carries everything; a file with
   no `animation` key (all v6 files) decodes to a static document with default
@@ -194,7 +248,7 @@ interpretation of a track exists.
   "loop": null,
   "root": null,
   "shapes": [
-    { "name": "gill-flare", "target": { "points": [], "edges": [] } },
+    { "name": "gill-flare", "digest": "…", "target": { "points": [], "edges": [] } },
   ],
   "tracks": [
     { "kind": "bend",  "edge": [12, 13], "interp": "linear",
@@ -216,8 +270,10 @@ interpretation of a track exists.
 - Decoder/validate rejects: duplicate shape names, duplicate frames in one
   track, non-monotonic or unsorted keys, weights outside 0..1, bend tracks on
   absent edges, tracks on edges of components outside the skin skeleton (v1:
-  bend on a rigid component is a decode error) — every rejection is unit-test
-  material.
+  bend on a rigid component is a decode error), and shape `digest` values
+  that no longer match a recomputation over the target snapshot — hand-edited
+  targets fail loudly instead of baking silent garbage. Every rejection is
+  unit-test material.
 - Migration ladder: versions 1–5 unchanged, version 6 parses as today plus an
   empty animation, version 7 is the new maximum. The existing test that
   asserts `{"version":7}` is `UnsupportedVersion` moves to `{"version":8}`.
@@ -225,7 +281,7 @@ interpretation of a track exists.
   snapshot history unchanged; keyframe commits are single records (the
   timeline commits on release, per its contract).
 
-## 12. UI (`src/animation_ui.zig`)
+## 13. UI (`src/animation_ui.zig`)
 
 - New notebook page. Top: the `frame_timeline` drawing area — one row per
   bend track and one per weight track, ruler scrub, key drag, loop-range
@@ -238,28 +294,40 @@ interpretation of a track exists.
   mesh to skin) and enabled when the preview catches up, mirroring how the
   rest of the editor treats unsatisfied revisions.
 
-## 13. MCP / live co-editing
+## 14. MCP / live co-editing
 
 v1 keeps live editing at the document level exactly as it is; animation state
 is document state, so it is shared, but the wire contract gains no animation
 verbs this slice. Playback is a local-UI concept. A follow-up can add
 clip-level MCP verbs (author a swim cycle, read track lists) once the format
-has settled across a release.
+has settled across a release. The long-term direction: an agent constructs a
+creature, derives its rig, choreographs its clips and exports an animated game
+asset — over the document seam, without touching a single vertex.
 
-## 14. Tests (`zig build test`)
+## 15. Tests (`zig build test`)
 
 - `frame_timeline` pure: `Grid.page`, `frameAt` clamping, `Drag.frame` during
   drag vs release, `rowAt` boundaries, range handles via `Drag.range`.
 - `clock`: frame rounding at boundary times, loop wrap algebra, one-shot clamp.
 - `rig`: derivation determinism, cycle handling (orrery), two-component
-  document picks the largest component, explicit `root` override wins.
+  document picks the largest component, explicit `root` override wins; bone
+  frame reconstruction (X maps to the branch direction), the vertical-branch
+  Z fallback, and a 90° bend producing the expected world rotation of that
+  bone's surface.
 - `rig_weights`: top-4 clamp, normalization sum, rest-pose identity (exact
   equality, no epsilon).
 - `tracks`: step/linear/cubic sampling, empty and one-key tracks constant,
   loop-seam continuity (sample at `first` equals composition of `last` wrap),
-  validation rejections from section 11.
-- `shapes`: capture rejects topology change, bake determinism, revision
-  invalidation rebuilds deltas once, compose ordering (morph before skin).
+  validation rejections from section 12.
+- `shapes`: capture rejects topology change, fused and negative captures
+  reject, `Mesh.sources` boundary equality holds across position edits
+  (move, rotate, taper a branch), a forced source mismatch surfaces as
+  `error.CorrespondenceLost`, bake determinism, compose ordering (morph
+  before skin), digest recompute rejects mismatched targets.
+- `revisions`: a keyframe move bumps only `animation_revision` with no
+  queued generation job and no weights or bake invalidation; fps and loop
+  edits queue nothing; a control edit bumps `geometry_revision`, queues
+  generation and invalidates exactly the dependent caches.
 - `playback`: rest frame equals the generated mesh exactly; single-bone bend
   equals a rigid rotation of that bone's assigned surface; mid-document-edit
   pause preserves playhead and state.
@@ -273,15 +341,17 @@ has settled across a release.
   fixed frame, and capture the window; existing smoke runner already exercises
   native editor and window capture.
 
-## 15. Slices, in order
+## 16. Slices, in order
 
 1. Vendor the timeline component + provenance + gtk.zig additions + headless
    component tests. (No visible feature; the seam is honest.)
-2. Clock + rig + rig weights + tracks (pure model), full test coverage from
-   section 14. (Still no visible feature.)
+2. Two-revision model in `commit()` + clock + rig + rig weights + tracks
+   (pure model), full test coverage from section 15. (Still no visible
+   feature.)
 3. Playback wired into the viewport with the rest-pose and bend oracles green.
 4. Animation panel: scrub, play, loop; bend key editing.
-5. Shapes: capture UI, baking, weight tracks, morph export path.
+5. Shapes: capture UI with mode restrictions, baking with `sources`-equality
+   checks, weight tracks, morph export path.
 6. Geometry upstream: animation profile extension, vendor bump, animated GLB
    export CLI: `stick-man --export PROJECT GLB` gains animation when the
    document has tracks.
@@ -289,13 +359,15 @@ has settled across a release.
 
 Each slice ends committed and green; the next one starts from a clean tree.
 
-## 16. Non-goals (v1)
+## 17. Non-goals (v1)
 
 Point-offset tracks, IK handles, spring/dynamic simulation, MCP clip authoring
 verbs, animation import/retargeting, audio sync, sub-frame timing, weight
-painting tools. Each gets its own review if it earns its way in.
+painting tools, and fused/subtractive shape targets (deferred with
+`morph.transfer` as the designed mechanism; section 8). Each gets its own
+review if it earns its way in.
 
-## 17. Licensing
+## 18. Licensing
 
 All involved components (`stickman`, `cerebus`/Actamorph, `scoundrill-geometry`)
 are proprietary to the same owner with sole recorded authorship; the AGPL text
