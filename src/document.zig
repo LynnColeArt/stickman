@@ -1,5 +1,6 @@
 const std = @import("std");
 const color = @import("color.zig");
+pub const anim = @import("anim.zig");
 pub const Vec3 = [3]f32;
 pub const MirrorAxis = enum { x, y };
 pub const max_points = 128;
@@ -32,7 +33,116 @@ const V4Point = struct { id: u32, position: Vec3, radius: f32, mirror: ?u32 = nu
 const V3Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: LegacyGeneration, points: []const V4Point, edges: []const V5Edge };
 const V4Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const V4Point, edges: []const V5Edge };
 const V5Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const V5Edge };
-pub const Disk = struct { version: u32 = 6, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const Edge };
+pub const max_shapes: usize = anim.max_shapes;
+pub const max_shape_name: usize = 48;
+
+/// A captured control-structure target for a shape. Value-copyable; only the
+/// used prefixes are meaningful and compared.
+pub const ShapeTarget = struct {
+    point_count: usize = 0,
+    edge_count: usize = 0,
+    points: [max_points]Point = undefined,
+    edges: [max_edges]Edge = undefined,
+
+    pub fn eql(self: *const ShapeTarget, other: *const ShapeTarget) bool {
+        if (self.point_count != other.point_count or self.edge_count != other.edge_count) return false;
+        for (self.points[0..self.point_count], other.points[0..other.point_count]) |a, b| if (!std.meta.eql(a, b)) return false;
+        for (self.edges[0..self.edge_count], other.edges[0..other.edge_count]) |a, b| if (!std.meta.eql(a, b)) return false;
+        return true;
+    }
+};
+
+pub const Shape = struct {
+    name_len: usize = 0,
+    name: [max_shape_name]u8 = @splat(0),
+    digest: u64 = 0,
+    target: ShapeTarget = @as(ShapeTarget, std.mem.zeroes(ShapeTarget)),
+};
+
+/// Animation lives inside the document so history snapshots and saves carry
+/// it. Fixed capacities throughout; equality only inspects used prefixes.
+pub const AnimState = struct {
+    data: anim.Data = .{},
+    shape_count: usize = 0,
+    shapes: [max_shapes]Shape = undefined,
+
+    pub fn eql(self: *const AnimState, other: *const AnimState) bool {
+        if (!std.meta.eql(self.data, other.data) or self.shape_count != other.shape_count) return false;
+        for (self.shapes[0..self.shape_count], other.shapes[0..other.shape_count]) |a, b| {
+            if (a.name_len != b.name_len or a.digest != b.digest) return false;
+            if (!std.mem.eql(u8, a.name[0..a.name_len], b.name[0..b.name_len])) return false;
+            if (!a.target.eql(&b.target)) return false;
+        }
+        return true;
+    }
+
+    pub fn shapeIndex(self: *const AnimState, name: []const u8) ?usize {
+        for (self.shapes[0..self.shape_count], 0..) |shape, i| {
+            if (std.mem.eql(u8, shape.name[0..shape.name_len], name)) return i;
+        }
+        return null;
+    }
+};
+
+/// Wyhash over an explicit, option-tagged field ordering of the target —
+/// stable across compilers, unlike hashing raw memory.
+pub fn shapeDigest(target: *const ShapeTarget) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    for (target.points[0..target.point_count]) |p| {
+        hasher.update(memBytes(&p.id));
+        for (p.position) |v| hasher.update(memBytes(&v));
+        hasher.update(&.{ @intFromBool(p.mirror != null) });
+        if (p.mirror) |value| hasher.update(memBytes(&value));
+        hasher.update(&.{ @intFromBool(p.width != null) });
+        if (p.width) |value| hasher.update(memBytes(&value));
+        hasher.update(&.{ @intFromBool(p.depth != null) });
+        if (p.depth) |value| hasher.update(memBytes(&value));
+        hasher.update(memBytes(&p.radius));
+        hasher.update(&.{@intFromBool(p.negative)});
+        for (p.color) |v| hasher.update(memBytes(&v));
+        hasher.update(&.{ @intFromBool(p.blend != null) });
+        if (p.blend) |value| hasher.update(memBytes(&value));
+    }
+    for (target.edges[0..target.edge_count]) |e| {
+        hasher.update(memBytes(&e.a));
+        hasher.update(memBytes(&e.b));
+        hasher.update(memBytes(&e.width_scale));
+        hasher.update(memBytes(&e.depth_scale));
+        hasher.update(&.{@intFromBool(e.negative)});
+        hasher.update(&.{ @intFromBool(e.blend != null) });
+        if (e.blend) |value| hasher.update(memBytes(&value));
+    }
+    return hasher.final();
+}
+
+fn memBytes(value: anytype) []const u8 {
+    return std.mem.asBytes(value);
+}
+
+const LoopDisk = struct { first: u32 = 1, last: u32 = 1 };
+const TrackKindDisk = enum { bend, weight };
+const InterpDisk = enum { step, linear, cubic };
+const TargetDisk = struct { points: []const Point = &.{}, edges: []const Edge = &.{} };
+const ShapeDisk = struct { name: []const u8 = "", digest: []const u8 = "", target: TargetDisk = .{} };
+const KeyDisk = struct { frame: u32 = 0, radians: ?[3]f32 = null, weight: ?f32 = null };
+const TrackDisk = struct { kind: TrackKindDisk = .bend, edge: [2]u32 = .{ 0, 0 }, shape: []const u8 = "", interp: InterpDisk = .linear, keys: []const KeyDisk = &.{} };
+const AnimDisk = struct { fps: u32 = 30, loop: ?LoopDisk = null, root: ?u32 = null, shapes: []const ShapeDisk = &.{}, tracks: []const TrackDisk = &.{} };
+
+const AnimDiskOwned = struct {
+    disk: AnimDisk,
+    shapes: []ShapeDisk,
+    keys: []KeyDisk,
+    digests: []u8,
+};
+
+fn freeAnimDiskOwned(a: std.mem.Allocator, owned: *AnimDiskOwned) void {
+    a.free(owned.shapes);
+    a.free(owned.keys);
+    a.free(owned.digests);
+    a.free(owned.disk.tracks);
+}
+
+pub const Disk = struct { version: u32 = 7, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const Edge, animation: ?AnimDisk = null };
 pub const Document = struct {
     points: [max_points]Point = undefined,
     edges: [max_edges]Edge = undefined,
@@ -43,6 +153,7 @@ pub const Document = struct {
     segments: u32 = 32,
     rings: u32 = 24,
     generation: Generation = .{},
+    anim: AnimState = .{},
 
     pub fn pointSlice(self: *const Document) []const Point {
         return self.points[0..self.point_count];
@@ -64,7 +175,7 @@ pub const Document = struct {
         self.point_count += 1;
         return id;
     }
-    fn edgeBetween(self: *const Document, a: u32, b: u32) ?usize {
+    pub fn edgeBetween(self: *const Document, a: u32, b: u32) ?usize {
         for (self.edgeSlice(), 0..) |e, i| if ((e.a == a and e.b == b) or (e.a == b and e.b == a)) return i;
         return null;
     }
@@ -503,6 +614,66 @@ pub const Document = struct {
         for (self.points[0..self.point_count]) |*p| if (p.mirror == id or p.mirror == other) {
             p.mirror = null;
         };
+        if (self.anim.data.root) |root| if (root == id) {
+            self.anim.data.root = null;
+        };
+        self.pruneAnimation();
+    }
+
+    /// Drop animation state that references surfaces the document no longer
+    /// has: bend tracks on deleted branches, an override on a deleted root.
+    pub fn pruneAnimation(self: *Document) void {
+        var n: usize = 0;
+        for (self.anim.data.tracks[0..self.anim.data.track_count]) |track| {
+            const keep = switch (track.kind) {
+                .bend => self.edgeBetween(track.edge[0], track.edge[1]) != null,
+                .weight => track.shape < self.anim.shape_count,
+            };
+            if (keep) {
+                self.anim.data.tracks[n] = track;
+                n += 1;
+            }
+        }
+        self.anim.data.track_count = n;
+        self.anim.data.fixup();
+    }
+
+    /// Recompute derived animation bookkeeping after any direct mutation.
+    pub fn fixupAnimation(self: *Document) void {
+        self.pruneAnimation();
+    }
+
+    fn validateAnimation(self: *const Document) !void {
+        try anim.validate(&self.anim.data, self.anim.shape_count);
+        if (self.anim.data.root) |root| if (self.index(root) == null) return error.InvalidRoot;
+        for (self.anim.data.tracks[0..self.anim.data.track_count]) |*track| switch (track.kind) {
+            .bend => if (self.edgeBetween(track.edge[0], track.edge[1]) == null) return error.InvalidTrack,
+            .weight => {},
+        };
+        for (self.anim.shapes[0..self.anim.shape_count]) |*shape| {
+            if (shape.name_len == 0 or shape.name_len > max_shape_name) return error.InvalidAnimation;
+            if (shapeDigest(&shape.target) != shape.digest) return error.InvalidAnimation;
+            if (shape.target.point_count != self.point_count or shape.target.edge_count != self.edge_count) return error.ShapeTargetTopology;
+            for (shape.target.points[0..shape.target.point_count]) |p| {
+                if (self.index(p.id) == null) return error.ShapeTargetTopology;
+                for (p.position) |v| if (!std.math.isFinite(v) or @abs(v) > 100) return error.ShapeTargetTopology;
+                if (!std.math.isFinite(p.radius) or p.radius < 0.02 or p.radius > 3) return error.ShapeTargetTopology;
+                if (p.negative and self.generation.mode != .fused) return error.SubtractionRequiresFused;
+                for (p.color) |v| if (!std.math.isFinite(v) or v < 0 or v > 1) return error.ShapeTargetTopology;
+            }
+            for (shape.target.points[0..shape.target.point_count], 0..) |p, i| {
+                for (shape.target.points[0..i]) |q| if (p.id == q.id) return error.ShapeTargetTopology;
+                const live = self.points[self.index(p.id).?];
+                if (live.width == null) if (p.width != null) return error.ShapeTargetTopology;
+                if (live.depth == null) if (p.depth != null) return error.ShapeTargetTopology;
+                if (live.blend == null) if (p.blend != null) return error.ShapeTargetTopology;
+            }
+            for (shape.target.edges[0..shape.target.edge_count], 0..) |e, i| {
+                if (self.edgeBetween(e.a, e.b) == null) return error.ShapeTargetTopology;
+                for (shape.target.edges[0..i]) |q| if ((e.a == q.a and e.b == q.b) or (e.a == q.b and e.b == q.a)) return error.ShapeTargetTopology;
+                if (e.negative and self.generation.mode != .fused) return error.SubtractionRequiresFused;
+            }
+        }
     }
     pub fn validate(self: *const Document) !void {
         if (!std.math.isFinite(self.generation.cell_size) or self.generation.cell_size < 0.005 or self.generation.cell_size > 0.5 or !std.math.isFinite(self.generation.blend) or self.generation.blend < 0 or self.generation.blend > 0.5) return error.InvalidGenerationSettings;
@@ -533,16 +704,115 @@ pub const Document = struct {
             if (length < 0.000001) return error.CollapsedEdge;
             for (self.edges[0..i]) |q| if ((e.a == q.a and e.b == q.b) or (e.a == q.b and e.b == q.a)) return error.DuplicateEdge;
         }
+        try self.validateAnimation();
     }
-    pub fn eql(self: *const Document, other: *const Document) bool {
+    /// Control-structure equality: everything but animation state. Feeds the
+    /// two-revision commit classification.
+    pub fn controlEql(self: *const Document, other: *const Document) bool {
         if (self.point_count != other.point_count or self.edge_count != other.edge_count or self.next_id != other.next_id or self.symmetry != other.symmetry or self.segments != other.segments or self.rings != other.rings or !std.meta.eql(self.generation, other.generation)) return false;
         for (self.pointSlice(), other.pointSlice()) |a, b| if (!std.meta.eql(a, b)) return false;
         for (self.edgeSlice(), other.edgeSlice()) |a, b| if (!std.meta.eql(a, b)) return false;
         return true;
     }
+    pub fn eql(self: *const Document, other: *const Document) bool {
+        return self.controlEql(other) and self.anim.eql(&other.anim);
+    }
     pub fn encode(self: *const Document, a: std.mem.Allocator) ![]u8 {
         try self.validate();
-        return std.json.Stringify.valueAlloc(a, Disk{ .next_id = self.next_id, .symmetry = self.symmetry, .segments = self.segments, .rings = self.rings, .generation = self.generation, .points = self.pointSlice(), .edges = self.edgeSlice() }, .{ .whitespace = .indent_2 });
+        var maybe = try self.animDiskOwned(a);
+        defer if (maybe) |*owned| freeAnimDiskOwned(a, owned);
+        return std.json.Stringify.valueAlloc(a, Disk{ .next_id = self.next_id, .symmetry = self.symmetry, .segments = self.segments, .rings = self.rings, .generation = self.generation, .points = self.pointSlice(), .edges = self.edgeSlice(), .animation = if (maybe) |owned| owned.disk else null }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+    }
+
+    /// Serialized animation, allocations owned together; null when the state
+    /// is exactly the default, so static models keep their clean file diffs.
+    fn animDiskOwned(self: *const Document, a: std.mem.Allocator) !?AnimDiskOwned {
+        const state = &self.anim;
+        if (state.data.track_count == 0 and state.shape_count == 0 and state.data.root == null and state.data.clock.fps == 30 and state.data.clock.loop == null) return null;
+        var owned: AnimDiskOwned = .{ .disk = .{}, .shapes = &.{}, .keys = &.{}, .digests = &.{} };
+        errdefer freeAnimDiskOwned(a, &owned);
+        owned.digests = try a.alloc(u8, 16 * state.shape_count);
+        const shapes = try a.alloc(ShapeDisk, state.shape_count);
+        owned.shapes = shapes;
+        for (shapes, 0..) |*sd, i| {
+            const shape = &state.shapes[i];
+            sd.* = .{ .name = shape.name[0..shape.name_len], .target = .{ .points = shape.target.points[0..shape.target.point_count], .edges = shape.target.edges[0..shape.target.edge_count] } };
+            sd.digest = std.fmt.bufPrint(owned.digests[16 * i .. 16 * i + 16], "{x:0>16}", .{shape.digest}) catch unreachable;
+        }
+        owned.disk.shapes = shapes;
+        var total_keys: usize = 0;
+        for (state.data.tracks[0..state.data.track_count]) |*t| total_keys += t.key_count;
+        const keys = try a.alloc(KeyDisk, total_keys);
+        owned.keys = keys;
+        const tracks = try a.alloc(TrackDisk, state.data.track_count);
+        var used: usize = 0;
+        for (tracks, 0..) |*td, i| {
+            const track = &state.data.tracks[i];
+            td.* = .{ .kind = switch (track.kind) { .bend => .bend, .weight => .weight }, .edge = track.edge, .interp = switch (track.interp) { .step => .step, .linear => .linear, .cubic => .cubic } };
+            const start = used;
+            used += track.key_count;
+            td.keys = keys[start..used];
+            for (track.keys[0..track.key_count], 0..) |key, k| {
+                keys[start + k] = .{ .frame = key.frame };
+                switch (key.value) {
+                    .bend => |r| keys[start + k].radians = r,
+                    .weight => |w| keys[start + k].weight = w,
+                }
+            }
+            if (track.kind == .weight) td.shape = state.shapes[track.shape].name[0..state.shapes[track.shape].name_len];
+        }
+        owned.disk.tracks = tracks;
+        owned.disk.fps = state.data.clock.fps;
+        owned.disk.root = state.data.root;
+        if (state.data.clock.loop) |l| owned.disk.loop = .{ .first = l.first, .last = l.last };
+        return owned;
+    }
+
+    /// Fill runtime animation state from the parsed disk form.
+    fn applyAnim(self: *Document, disk: AnimDisk) !void {
+        const data = &self.anim.data;
+        data.clock.fps = disk.fps;
+        data.clock.loop = if (disk.loop) |l| anim.Loop{ .first = l.first, .last = l.last } else null;
+        data.root = disk.root;
+        if (disk.shapes.len > max_shapes) return error.InvalidAnimation;
+        for (disk.shapes, 0..) |sd, i| {
+            if (sd.name.len == 0 or sd.name.len > max_shape_name) return error.InvalidAnimation;
+            for (self.anim.shapes[0..i]) |other| {
+                if (std.mem.eql(u8, other.name[0..other.name_len], sd.name)) return error.InvalidAnimation;
+            }
+            if (sd.digest.len != 16) return error.InvalidAnimation;
+            const digest = std.fmt.parseInt(u64, sd.digest, 16) catch return error.InvalidAnimation;
+            if (sd.target.points.len > max_points or sd.target.edges.len > max_edges) return error.InvalidAnimation;
+            var target: ShapeTarget = @as(ShapeTarget, std.mem.zeroes(ShapeTarget));
+            target.point_count = sd.target.points.len;
+            target.edge_count = sd.target.edges.len;
+            for (sd.target.points, 0..) |p, j| target.points[j] = p;
+            for (sd.target.edges, 0..) |e, j| target.edges[j] = e;
+            if (shapeDigest(&target) != digest) return error.InvalidAnimation;
+            self.anim.shapes[i] = .{ .name_len = sd.name.len, .name = @splat(0), .digest = digest, .target = target };
+            @memcpy(self.anim.shapes[i].name[0..sd.name.len], sd.name);
+        }
+        self.anim.shape_count = disk.shapes.len;
+        if (disk.tracks.len > anim.max_tracks) return error.InvalidAnimation;
+        for (disk.tracks, 0..) |td, i| {
+            var track = switch (td.kind) {
+                .bend => anim.Track.bendTrack(td.edge),
+                .weight => blk: {
+                    const shape_at = self.anim.shapeIndex(td.shape) orelse return error.InvalidAnimation;
+                    break :blk anim.Track.weightTrack(shape_at);
+                },
+            };
+            track.interp = switch (td.interp) { .step => .step, .linear => .linear, .cubic => .cubic };
+            for (td.keys) |key| {
+                const value: anim.Value = if (key.radians) |r| .{ .bend = r } else if (key.weight) |w| .{ .weight = w } else return error.InvalidAnimation;
+                if (key.radians != null and key.weight != null) return error.InvalidAnimation;
+                try track.setKey(.{ .frame = key.frame, .value = value });
+            }
+            self.anim.data.tracks[i] = track;
+        }
+        self.anim.data.track_count = disk.tracks.len;
+        data.fixup();
+        try anim.validate(data, self.anim.shape_count);
     }
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Document {
         if (bytes.len > 1024 * 1024) return error.ProjectTooLarge;
@@ -600,7 +870,7 @@ pub const Document = struct {
                 @memcpy(doc.points[0..doc.point_count], disk.points);
                 for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b, .width_scale = e.width_scale, .depth_scale = e.depth_scale, .negative = e.negative };
             },
-            6 => {
+            6, 7 => {
                 const parsed = try std.json.parseFromSlice(Disk, a, bytes, .{});
                 defer parsed.deinit();
                 const disk = parsed.value;
@@ -608,6 +878,10 @@ pub const Document = struct {
                 doc = .{ .next_id = disk.next_id, .symmetry = disk.symmetry, .segments = disk.segments, .rings = disk.rings, .generation = disk.generation, .point_count = disk.points.len, .edge_count = disk.edges.len };
                 @memcpy(doc.points[0..doc.point_count], disk.points);
                 @memcpy(doc.edges[0..doc.edge_count], disk.edges);
+                if (disk.animation) |animation| try doc.applyAnim(animation);
+                // Recompute derived clock state without pruning: a file with
+                // a dangling track is rejected by validate(), not repaired.
+                doc.anim.data.fixup();
             },
             else => return error.UnsupportedVersion,
         }
@@ -616,34 +890,75 @@ pub const Document = struct {
     }
 };
 pub const History = struct {
-    undo_items: [64]Document = undefined,
-    redo_items: [64]Document = undefined,
+    // Documents carry inline animation storage, so snapshots live on the
+    // heap; values are copied in and out and the ring owns its copies.
+    a: std.mem.Allocator,
+    undo_items: [64]?*Document = @splat(null),
+    redo_items: [64]?*Document = @splat(null),
     undo_count: usize = 0,
     redo_count: usize = 0,
-    fn push(items: *[64]Document, count: *usize, d: Document) void {
+
+    pub fn init(a: std.mem.Allocator) History {
+        return .{ .a = a };
+    }
+
+    pub fn deinit(self: *History) void {
+        for (self.undo_items[0..]) |item| if (item) |snapshot| self.a.destroy(snapshot);
+        for (self.redo_items[0..]) |item| if (item) |snapshot| self.a.destroy(snapshot);
+        self.undo_count = 0;
+        self.redo_count = 0;
+        @memset(&self.undo_items, null);
+        @memset(&self.redo_items, null);
+    }
+
+    fn push(self: *History, items: *[64]?*Document, count: *usize, doc: *const Document) void {
         if (count.* == 64) {
-            std.mem.copyForwards(Document, items[0..63], items[1..64]);
+            // Bounded, best-effort: drop the oldest snapshot.
+            if (items[0]) |oldest| self.a.destroy(oldest);
+            items[0] = null;
+            std.mem.copyForwards(?*Document, items[0 .. 64 - 1], items[1..64]);
             count.* = 63;
         }
-        items[count.*] = d;
+        items[count.*] = self.heapCopy(doc);
         count.* += 1;
     }
-    pub fn record(self: *History, before: Document) void {
-        push(&self.undo_items, &self.undo_count, before);
-        self.redo_count = 0;
+
+    fn heapCopy(self: *History, source: *const Document) ?*Document {
+        const copy = self.a.create(Document) catch return null;
+        copy.* = source.*;
+        return copy;
     }
+
+    pub fn record(self: *History, before: *const Document) void {
+        for (self.redo_items[0..self.redo_count]) |item| if (item) |snapshot| self.a.destroy(snapshot);
+        @memset(self.redo_items[0..self.redo_count], null);
+        self.redo_count = 0;
+        self.push(&self.undo_items, &self.undo_count, before);
+    }
+
     pub fn undo(self: *History, doc: *Document) bool {
-        if (self.undo_count == 0) return false;
-        push(&self.redo_items, &self.redo_count, doc.*);
-        self.undo_count -= 1;
-        doc.* = self.undo_items[self.undo_count];
+        var index = self.undo_count;
+        while (index > 0 and self.undo_items[index - 1] == null) index -= 1; // skip failed copies
+        if (index == 0) return false;
+        const source = self.undo_items[index - 1];
+        self.undo_items[index - 1] = null;
+        self.undo_count = index - 1;
+        self.push(&self.redo_items, &self.redo_count, doc);
+        doc.* = source.?.*;
+        self.a.destroy(source.?);
         return true;
     }
+
     pub fn redo(self: *History, doc: *Document) bool {
-        if (self.redo_count == 0) return false;
-        push(&self.undo_items, &self.undo_count, doc.*);
-        self.redo_count -= 1;
-        doc.* = self.redo_items[self.redo_count];
+        var index = self.redo_count;
+        while (index > 0 and self.redo_items[index - 1] == null) index -= 1;
+        if (index == 0) return false;
+        const source = self.redo_items[index - 1];
+        self.redo_items[index - 1] = null;
+        self.redo_count = index - 1;
+        self.push(&self.undo_items, &self.undo_count, doc);
+        doc.* = source.?.*;
+        self.a.destroy(source.?);
         return true;
     }
 };
@@ -654,8 +969,9 @@ test "symmetry, branching, delete and history survive project roundtrip" {
     defer a.free(original);
     var h = try a.create(History);
     defer a.destroy(h);
-    h.* = .{};
-    h.record(d);
+    h.* = History.init(a);
+    defer h.deinit();
+    h.record(&d);
     const id = try d.extend(7, .{ -0.3, 0.2, 0 });
     try d.move(id, .{ -1.6, 0.5, 0.2 });
     try d.radius(id, 0.24);
@@ -712,7 +1028,7 @@ test "version migration, anisotropic profiles and subtractive structures roundtr
     const before = doc;
     try std.testing.expectError(error.InvalidDimensions, doc.dimensions(1, .{ 0, 1, 1 }));
     try std.testing.expect(doc.eql(&before));
-    try std.testing.expectError(error.UnsupportedVersion, Document.decode(a, "{\"version\":7}"));
+    try std.testing.expectError(error.UnsupportedVersion, Document.decode(a, "{\"version\":8,\"points\":[],\"edges\":[]}"));
 }
 
 test "object colors isolate disconnected structures and survive history and format migration" {
@@ -791,8 +1107,9 @@ test "branch blends preserve point settings, mirror, reset, history and roundtri
     try std.testing.expectEqual(@as(?f32, null), doc.edges[4].blend);
     try std.testing.expectEqual(before.points[4].blend, doc.points[4].blend);
     try std.testing.expectEqual(before.generation.blend, doc.generation.blend);
-    var history: History = .{};
-    history.record(before);
+    var history = History.init(a);
+    defer history.deinit();
+    history.record(&before);
     const edited = doc;
     try std.testing.expect(history.undo(&doc));
     try std.testing.expect(doc.eql(&before));
@@ -1100,4 +1417,77 @@ test "extending a mirrored limb preserves its profile until a point is resized" 
     defer std.testing.allocator.free(json);
     const reopened = try Document.decode(std.testing.allocator, json);
     try std.testing.expect(doc.eql(&reopened));
+}
+
+test "animation rides the project file and history" {
+    const a = std.testing.allocator;
+    var doc = Document.figure();
+    const edge = doc.edges[0];
+    _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 12, .{ 0, 0.25, -0.1 });
+    doc.anim.data.clock.fps = 24;
+    doc.anim.data.clock.loop = .{ .first = 1, .last = 60 };
+    doc.anim.data.root = doc.points[0].id;
+    const bytes = try doc.encode(a);
+    defer a.free(bytes);
+    const reopened = try Document.decode(a, bytes);
+    try std.testing.expect(doc.eql(&reopened));
+    try std.testing.expectEqual(@as(u32, 24), reopened.anim.data.clock.fps);
+    try std.testing.expectEqual(@as(u32, 60), reopened.anim.data.clock.loop.?.last);
+    try std.testing.expectEqual(@as(u32, 12), reopened.anim.data.tracks[0].keys[0].frame);
+    try std.testing.expectEqual(@as(f32, 0.25), reopened.anim.data.tracks[0].keys[0].value.bend[1]);
+    const before = doc;
+    var history = History.init(a);
+    defer history.deinit();
+    _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 30, .{ 0, 0.5, 0 });
+    history.record(&before);
+    try std.testing.expect(history.undo(&doc));
+    try std.testing.expect(doc.eql(&before));
+    try std.testing.expect(history.redo(&doc));
+    try std.testing.expectEqual(@as(usize, 2), doc.anim.data.tracks[0].key_count);
+}
+
+test "a default document saves as version 7 without the animation key" {
+    const a = std.testing.allocator;
+    var doc = Document.figure();
+    const bytes = try doc.encode(a);
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"animation\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"version\": 7") != null);
+    const reopened = try Document.decode(a, bytes);
+    try std.testing.expectEqual(@as(usize, 0), reopened.anim.data.track_count);
+    try std.testing.expectEqual(@as(u32, 30), reopened.anim.data.clock.fps);
+}
+
+test "shapes roundtrip with digest verification" {
+    const a = std.testing.allocator;
+    var doc = Document.figure();
+    var target: ShapeTarget = @as(ShapeTarget, std.mem.zeroes(ShapeTarget));
+    target.point_count = doc.point_count;
+    target.edge_count = doc.edge_count;
+    @memcpy(target.points[0..doc.point_count], doc.pointSlice());
+    @memcpy(target.edges[0..doc.edge_count], doc.edgeSlice());
+    target.points[1].radius *= 1.5;
+    doc.anim.shapes[0] = .{ .name_len = 6, .name = @splat(0), .digest = shapeDigest(&target), .target = target };
+    @memcpy(doc.anim.shapes[0].name[0..6], "flared");
+    doc.anim.shape_count = 1;
+    doc.anim.data.tracks[0] = anim.Track.weightTrack(0);
+    try doc.anim.data.tracks[0].setKey(.{ .frame = 15, .value = .{ .weight = 0.5 } });
+    doc.anim.data.track_count = 1;
+    doc.anim.data.fixup();
+    const bytes = try doc.encode(a);
+    defer a.free(bytes);
+    const reopened = try Document.decode(a, bytes);
+    try std.testing.expect(doc.eql(&reopened));
+    try std.testing.expect(reopened.anim.data.clock.end >= 15);
+    var tampered = reopened;
+    tampered.anim.shapes[0].digest = 0;
+    try std.testing.expectError(error.InvalidAnimation, tampered.validate());
+}
+
+test "decode rejects tracks on absent branches and unknown shapes" {
+    const a = std.testing.allocator;
+    const without_edge = "{\"version\":7,\"next_id\":2,\"symmetry\":false,\"segments\":12,\"rings\":8,\"generation\":{},\"points\":[{\"id\":1,\"position\":[0,0,0],\"radius\":0.3}],\"edges\":[],\"animation\":{\"tracks\":[{\"kind\":\"bend\",\"edge\":[1,2],\"keys\":[{\"frame\":1,\"radians\":[0,0,0]}]}]}}";
+    try std.testing.expectError(error.InvalidTrack, Document.decode(a, without_edge));
+    const unknown_shape = "{\"version\":7,\"next_id\":2,\"symmetry\":false,\"segments\":12,\"rings\":8,\"generation\":{},\"points\":[{\"id\":1,\"position\":[0,0,0],\"radius\":0.3}],\"edges\":[],\"animation\":{\"tracks\":[{\"kind\":\"weight\",\"shape\":\"ghost\",\"keys\":[{\"frame\":1,\"weight\":0.5}]}]}}";
+    try std.testing.expectError(error.InvalidAnimation, Document.decode(a, unknown_shape));
 }

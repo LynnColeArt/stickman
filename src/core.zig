@@ -2,6 +2,7 @@ pub const document = @import("document.zig");
 pub const color = @import("color.zig");
 pub const surface = @import("surface.zig");
 pub const generation = @import("generation.zig");
+pub const animation = @import("anim.zig");
 pub const geometry = @import("geometry");
 const std = @import("std");
 
@@ -34,6 +35,9 @@ test {
     std.testing.refAllDecls(surface);
     std.testing.refAllDecls(generation);
     _ = @import("frame_timeline.zig");
+    _ = @import("anim.zig");
+    _ = @import("rig.zig");
+    _ = @import("rig_weights.zig");
 }
 
 test "object color attribute is preserved by ordinary and fused GLB roundtrips" {

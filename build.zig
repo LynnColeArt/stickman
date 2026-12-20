@@ -12,5 +12,8 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run.addArgs(args);
     b.step("run", "Launch Stick Man").dependOn(&run.step);
     const tests = b.addTest(.{ .root_module = core });
-    b.step("test", "Check document, history, geometry and GLB contracts").dependOn(&b.addRunArtifact(tests).step);
+    const edit_tests = b.addTest(.{ .root_module = app.root_module });
+    const test_step = b.step("test", "Check document, history, animation, geometry and GLB contracts");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(&b.addRunArtifact(edit_tests).step);
 }

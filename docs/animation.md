@@ -73,9 +73,12 @@ needed for those tests.
 - `loop: ?FrameRange` where `FrameRange = { first: u32, last: u32 }`, inclusive.
 - Ticks ride `g_timeout_add` at the fps interval; timestamps come from
   `g_get_monotonic_time` (already declared in `gtk.zig`).
-- `frame(seconds)` = `floor(seconds * fps) + 1`, clamped to the loop range;
-  looping wraps `seconds * fps` modulo the inclusive range length before the
-  `+1`. Exact wrap algebra is unit-tested (section 15).
+- Wrap algebra as built: playback starts at seconds = 0 on frame 1. Looping
+  maps `seconds * fps` floor-mod the inclusive range length onto
+  `[loop.first, loop.last]` — the seam instant wraps to `loop.first`, so
+  `loop.last` is reachable as the instant before it. One-shot clamps to
+  `[1, end]`, where `end` is derived from the deepest key and never
+  serialized. Exact wrap algebra is unit-tested (section 15).
 - Editing the document pauses playback and preserves the playhead; it never
   destroys animation state.
 
@@ -129,7 +132,12 @@ needed for those tests.
 - No point-offset tracks in v1 (non-goal); bends and shape weights cover the
   three scenarios.
 - Keys are sorted by frame. A track with no keys contributes its rest value
-  (bend: identity, weight: 0). A one-key track is constant.
+  (bend: identity, weight: 0). A one-key track is constant. Looping is a hard
+  snap at the seam: sampling at `loop.last` yields that key's value, and the
+  next instant wraps to `loop.first` — authors key matching endpoint poses;
+  the panel's loop handles make the seam visible.
+- Value-copyable capacities (they ride whole-document history snapshots):
+  at most 16 tracks, 128 keys per track, 8 shapes, 48-byte shape names.
 
 ## 8. Shapes (blendshapes at the control level)
 
@@ -267,6 +275,11 @@ interpretation of a track exists.
 
 - `loop` is `{ first, last }` when looping; null means one-shot. `root` is an
   optional point-id override for rig derivation; null auto-derives (section 5).
+- The `animation` key is written only when the state differs from its
+  defaults, so static models keep clean file diffs; decode of an absent key
+  restores those defaults exactly. Decode recomputes derived clock state but
+  never prunes — dangling tracks are validation errors. Runtime edits prune
+  instead (section 11 of this file's format rules; see `pruneAnimation`).
 - Bend tracks address the branch by `[a, b]` endpoint ids, the same addressing
   the `Edit.update_branch` variant already uses. Deleting a branch that a
   track references drops the track (documented, not an error); the ids stay

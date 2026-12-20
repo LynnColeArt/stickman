@@ -14,7 +14,8 @@ const App = struct {
     a: std.mem.Allocator,
     io: std.Io,
     doc: D = .{},
-    history: core.document.History = .{},
+    history: core.document.History = undefined,
+    history_initialized: bool = false,
     mesh: core.surface.Mesh = undefined,
     window: ?*c.GtkWidget = null,
     area: ?*c.GtkWidget = null,
@@ -70,6 +71,7 @@ const App = struct {
     smoke_dir: ?[]const u8 = null,
     smoke_failed: bool = false,
     revision: u64 = 0,
+    animation_revision: u64 = 0,
     job: ?*Job = null,
     queued: ?core.generation.Request = null,
 };
@@ -309,14 +311,21 @@ fn commit(before: D) void {
         report(err);
         return;
     };
-    rebuild() catch |err| {
-        app.doc = before;
+    const control_changed = !app.doc.controlEql(&before);
+    if (control_changed) {
+        rebuild() catch |err| {
+            app.doc = before;
+            refresh();
+            report(err);
+            return;
+        };
+    } else {
+        // Animation-only commit: no generation queue, no weight invalidation.
+        app.animation_revision += 1;
         refresh();
-        report(err);
-        return;
-    };
+    }
     if (app.drag != .slider) {
-        app.history.record(before);
+        app.history.record(&before);
         updateHistoryMenu();
     }
     const text = std.fmt.allocPrintSentinel(app.a, "{d} points  ·  {d} edges  ·  {d} triangles", .{ app.doc.point_count, app.doc.edge_count, app.mesh.indices.len / 3 }, 0) catch return;
@@ -662,7 +671,7 @@ fn finishDrag() void {
         break;
     };
     if (app.drag == .slider) {
-        if (app.before) |before| if (!before.eql(&app.doc)) app.history.record(before);
+        if (app.before) |before| if (!before.eql(&app.doc)) app.history.record(&before);
         app.before = null;
         app.drag = .none;
         refresh();
@@ -917,11 +926,23 @@ fn deleteClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
 }
 fn undoClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     cancelActive();
-    if (app.history.undo(&app.doc)) rebuild() catch |err| report(err);
+    const before = app.doc;
+    if (app.history.undo(&app.doc)) {
+        if (app.doc.controlEql(&before)) {
+            app.animation_revision += 1;
+            refresh();
+        } else rebuild() catch |err| report(err);
+    }
 }
 fn redoClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     cancelActive();
-    if (app.history.redo(&app.doc)) rebuild() catch |err| report(err);
+    const before = app.doc;
+    if (app.history.redo(&app.doc)) {
+        if (app.doc.controlEql(&before)) {
+            app.animation_revision += 1;
+            refresh();
+        } else rebuild() catch |err| report(err);
+    }
 }
 fn cancelActive() void {
     if (app.drag != .none) cancelDrag();
@@ -1033,7 +1054,8 @@ fn loadAt(path: []const u8) !void {
     app.mesh = mesh;
     if (doc.point_count == 0) app.mesh.revision = app.revision;
     app.doc = doc;
-    app.history = .{};
+    app.history.deinit();
+    app.history = core.document.History.init(app.a);
     if (app.saved) |old| app.a.free(old);
     if (app.path) |old| app.a.free(old);
     app.saved = saved;
@@ -1077,7 +1099,8 @@ fn newClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     app.mesh = mesh;
     app.mesh.revision = app.revision;
     app.doc = doc;
-    app.history = .{};
+    app.history.deinit();
+    app.history = core.document.History.init(app.a);
     app.selected = null;
     showTab(.point);
     app.camera = .{};
@@ -1474,7 +1497,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io) !void {
 fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8) !void {
     app = try a.create(App);
     defer a.destroy(app);
-    app.* = .{ .a = a, .io = io, .history = .{}, .smoke_dir = smoke_dir };
+    app.* = .{ .a = a, .io = io, .smoke_dir = smoke_dir };
+    app.history = core.document.History.init(a);
+    defer app.history.deinit();
     app.mesh = try core.generation.generate(a, .{ .document = app.doc });
     defer app.mesh.deinit(a);
     defer {
@@ -1611,7 +1636,8 @@ fn smokeActions() !void {
     _ = press(app.area, &event, null);
     _ = motion(app.area, &move, null);
     _ = release(app.area, &event, null);
-    if (app.doc.eql(&app.history.undo_items[app.history.undo_count - 1])) return error.DragCommitSmokeFailed;
+    if (app.history.undo_count == 0 or app.history.undo_items[app.history.undo_count - 1] == null) return error.DragCommitSmokeFailed;
+    if (app.doc.eql(&app.history.undo_items[app.history.undo_count - 1].?.*)) return error.DragCommitSmokeFailed;
     undoClicked(null, null);
     app.selected = 17;
     deleteClicked(null, null);
