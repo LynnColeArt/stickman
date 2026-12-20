@@ -7,6 +7,7 @@ pub const playback = @import("playback.zig");
 pub const frame_timeline = @import("frame_timeline.zig");
 pub const rig = @import("rig.zig");
 pub const rig_weights = @import("rig_weights.zig");
+pub const demos = @import("demos.zig");
 pub const geometry = @import("geometry");
 const std = @import("std");
 

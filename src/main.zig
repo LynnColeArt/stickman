@@ -3,12 +3,17 @@ const core = @import("core");
 const ui = @import("ui.zig");
 const view = @import("viewport.zig");
 
+
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 1) return ui.run(a, init.io);
     if (std.mem.eql(u8, args[1], "--help")) {
-        std.debug.print("Stick Man\n  stick-man                 Open the native editor\n  stick-man --demo DIR      Write a demo project, GLB and preview\n  stick-man --carved-demo DIR  Write an elliptical form with a subtractive branch\n  stick-man --colored-demo DIR  Write two colored objects and a cutter\n  stick-man --export PROJECT GLB\n  stick-man --render PROJECT PNG\n  stick-man --mesh PROJECT JSON\n  stick-man --ui-smoke DIR  Exercise native editor and capture its window\n", .{});
+        std.debug.print("Stick Man\n  stick-man                 Open the native editor\n  stick-man --demo DIR      Write a demo project, GLB and preview\n  stick-man --carved-demo DIR  Write an elliptical form with a subtractive branch\n  stick-man --colored-demo DIR  Write two colored objects and a cutter\n  stick-man --anim-demo DIR Write walk, swim and sway demos with previews\n  stick-man --export PROJECT GLB\n  stick-man --render PROJECT PNG\n  stick-man --mesh PROJECT JSON\n  stick-man --ui-smoke DIR  Exercise native editor and capture its window\n", .{});
+        return;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--anim-demo")) {
+        try writeAnimDemos(a, init.io, args[2]);
         return;
     }
     if (args.len == 3 and std.mem.eql(u8, args[1], "--ui-smoke")) return ui.smoke(a, init.io, args[2]);
@@ -55,6 +60,53 @@ pub fn main(init: std.process.Init) !void {
         return ui.atomicWrite(a, init.io, args[3], encoded);
     }
     return error.InvalidArguments;
+}
+/// Write the walk/swim/sway demos: one editable project, an animated GLB
+/// and a posed PNG preview per model.
+fn writeAnimDemos(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    const entries = [_]struct { name: []const u8, build: *const fn (std.mem.Allocator) anyerror!core.document.Document }{
+        .{ .name = "stickman-walking", .build = @constCast(&core.demos.walking) },
+        .{ .name = "fish-swimming", .build = @constCast(&core.demos.swimming) },
+        .{ .name = "tree-swaying", .build = @constCast(&core.demos.swaying) },
+    };
+    for (entries) |entry| {
+        var doc = try entry.build(a);
+        const project = try std.fs.path.join(a, &.{ dir, entry.name });
+        const project_file = try std.fmt.allocPrint(a, "{s}.stick.json", .{project});
+        defer a.free(project);
+        defer a.free(project_file);
+        const bytes = try doc.encode(a);
+        defer a.free(bytes);
+        try ui.atomicWrite(a, io, project_file, bytes);
+        const glb = try std.fmt.allocPrint(a, "{s}.glb", .{project});
+        defer a.free(glb);
+        try exportFile(a, io, doc, glb);
+        // Pose the model at the mid-cycle instant for the preview frame.
+        var mesh = try core.generation.generate(a, .{ .document = doc });
+        defer mesh.deinit(a);
+        var rig = try core.rig.derive(a, &doc);
+        defer rig.deinit();
+        const weights = try core.rig_weights.auto(a, mesh.positions, &rig, &doc);
+        defer a.free(weights);
+        const rate: f64 = @floatFromInt(@max(1, doc.anim.data.clock.fps));
+        const mid_seconds = @as(f64, @floatFromInt(doc.anim.data.clock.end)) / rate / 2.0;
+        var pose = try core.playback.pose(a, &doc, &mesh, &rig, weights, mid_seconds);
+        defer pose.deinit();
+        const posed = core.surface.Mesh{
+            .positions = pose.positions,
+            .normals = pose.normals,
+            .indices = mesh.indices,
+            .colors = mesh.colors,
+            .sources = mesh.sources,
+            .mode = mesh.mode,
+        };
+        const png = try std.fmt.allocPrint(a, "{s}.png", .{project});
+        defer a.free(png);
+        const png_path = try a.dupeZ(u8, png);
+        defer a.free(png_path);
+        try view.png(a, png_path, doc, posed);
+    }
 }
 fn exportFile(a: std.mem.Allocator, io: std.Io, doc: core.document.Document, path: []const u8) !void {
     const bytes = try core.exportGlb(a, doc);
