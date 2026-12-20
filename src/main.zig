@@ -61,3 +61,8 @@ fn exportFile(a: std.mem.Allocator, io: std.Io, doc: core.document.Document, pat
     defer a.free(bytes);
     try ui.atomicWrite(a, io, path, bytes);
 }
+
+test {
+    _ = @import("edits.zig");
+    _ = @import("animation_ui.zig");
+}

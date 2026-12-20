@@ -4,6 +4,9 @@ pub const surface = @import("surface.zig");
 pub const generation = @import("generation.zig");
 pub const animation = @import("anim.zig");
 pub const playback = @import("playback.zig");
+pub const frame_timeline = @import("frame_timeline.zig");
+pub const rig = @import("rig.zig");
+pub const rig_weights = @import("rig_weights.zig");
 pub const geometry = @import("geometry");
 const std = @import("std");
 

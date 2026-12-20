@@ -4,13 +4,14 @@ const c = @import("c.zig").api;
 const viewport = @import("viewport.zig");
 const live = @import("live.zig");
 const edits = @import("edits.zig");
+const anim_ui = @import("animation_ui.zig");
 const D = core.document.Document;
 const Slider = @import("slider.zig").Slider;
 const Property = @import("slider.zig").Property;
 const is_macos = @import("builtin").os.tag == .macos;
 const Tab = enum(c_int) { point, branch, surface };
-var app: *App = undefined;
-const App = struct {
+pub var app: *App = undefined;
+pub const App = struct {
     a: std.mem.Allocator,
     io: std.Io,
     doc: D = .{},
@@ -74,6 +75,7 @@ const App = struct {
     animation_revision: u64 = 0,
     player: core.playback.Player = undefined,
     player_source: c_uint = 0,
+    panel: ?anim_ui.Panel = null,
     player_last_us: i64 = 0,
     job: ?*Job = null,
     queued: ?core.generation.Request = null,
@@ -184,15 +186,15 @@ pub fn atomicWrite(a: std.mem.Allocator, io: std.Io, path: []const u8, bytes: []
 fn signal(widget: anytype, name: [*:0]const u8, callback: anytype) void {
     _ = c.g_signal_connect_data(widget, name, @ptrCast(callback), null, null, 0);
 }
-fn label(text: [*:0]const u8) ?*c.GtkWidget {
+pub fn label(text: [*:0]const u8) ?*c.GtkWidget {
     const w = c.gtk_label_new(text);
     c.gtk_label_set_xalign(@ptrCast(w), 0);
     return w;
 }
-fn status(text: [*:0]const u8) void {
+pub fn status(text: [*:0]const u8) void {
     c.gtk_label_set_text(@ptrCast(app.status), text);
 }
-fn report(err: anyerror) void {
+pub fn report(err: anyerror) void {
     const message: ?[*:0]const u8 = switch (err) {
         error.AmbiguousMirrorPoint => "Several points match this X reflection. Turn off Mirror edits X to split only this branch.",
         error.GridBudgetExceeded, error.WorkBudgetExceeded => "Surface exceeds the generation limit. Increase cell size or simplify the form.",
@@ -237,7 +239,7 @@ fn updateHistoryMenu() void {
         c.gtk_widget_set_sensitive(app.redo_item, redo_enabled);
     }
 }
-fn refresh() void {
+pub fn refresh() void {
     app.updating = true;
     defer app.updating = false;
     if (app.selected) |id| if (app.doc.index(id) == null) {
@@ -304,7 +306,7 @@ fn rebuild() !void {
     app.mesh = mesh;
     refresh();
 }
-fn commit(before: D) void {
+pub fn commit(before: D) void {
     if (app.doc.eql(&before)) {
         refresh();
         return;
@@ -449,7 +451,7 @@ fn draw(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboole
     viewport.draw(app.a, cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), app.doc, view, app.camera, app.selected, app.branch, app.guides) catch |err| report(err);
     return 1;
 }
-fn togglePlayClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+pub fn togglePlayClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     if (app.player.playing) stopPlayback() else startPlayback();
 }
 fn startPlayback() void {
@@ -468,7 +470,7 @@ fn startPlayback() void {
     }
     status("Playing animation");
 }
-fn stopPlayback() void {
+pub fn stopPlayback() void {
     app.player.playing = false;
     if (app.player_source != 0) {
         _ = c.g_source_remove(app.player_source);
@@ -476,7 +478,7 @@ fn stopPlayback() void {
     }
     c.gtk_widget_queue_draw(app.area);
 }
-fn resetPlaybackClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+pub fn resetPlaybackClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     stopPlayback();
     app.player.seconds = 0;
     app.player.clearPose();
@@ -509,6 +511,10 @@ fn playbackTick(_: ?*anyopaque) callconv(.c) c.gboolean {
         stopPlayback();
         return 0;
     };
+    if (app.panel) |*panel| {
+        panel.playhead = clock.displayFrame(app.player.seconds) catch 1;
+        if (panel.strip) |strip| c.gtk_widget_queue_draw(strip);
+    }
     c.gtk_widget_queue_draw(app.area);
     return 1;
 }
@@ -1230,10 +1236,10 @@ fn key(_: ?*c.GtkWidget, event: ?*c.GdkEventKey, _: ?*anyopaque) callconv(.c) c.
     }
     return 1;
 }
-fn pack(box: ?*c.GtkWidget, widget: ?*c.GtkWidget, expand: bool) void {
+pub fn pack(box: ?*c.GtkWidget, widget: ?*c.GtkWidget, expand: bool) void {
     c.gtk_box_pack_start(@ptrCast(box), widget, @intFromBool(expand), @intFromBool(expand), 0);
 }
-fn button(box: ?*c.GtkWidget, text: [*:0]const u8, callback: anytype) ?*c.GtkWidget {
+pub fn button(box: ?*c.GtkWidget, text: [*:0]const u8, callback: anytype) ?*c.GtkWidget {
     const w = c.gtk_button_new_with_label(text);
     signal(w, "clicked", callback);
     pack(box, w, false);
@@ -1408,7 +1414,7 @@ fn createCommands(root: ?*c.GtkWidget, night: bool) void {
     pack(bar, app.symmetry, false);
     style(button(bar, "Add isolated point", &addClicked), "suggested-action");
 }
-fn page(name: [*:0]const u8) ?*c.GtkWidget {
+pub fn page(name: [*:0]const u8) ?*c.GtkWidget {
     const content = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 9);
     c.gtk_container_set_border_width(content, 18);
     const scroll_panel = c.gtk_scrolled_window_new(null, null);
@@ -1417,7 +1423,7 @@ fn page(name: [*:0]const u8) ?*c.GtkWidget {
     _ = c.gtk_notebook_append_page(app.inspector, scroll_panel, c.gtk_label_new(name));
     return content;
 }
-fn heading(box: ?*c.GtkWidget, title: [*:0]const u8) void {
+pub fn heading(box: ?*c.GtkWidget, title: [*:0]const u8) void {
     const w = label(title);
     style(w, "section-label");
     pack(box, w, false);
@@ -1563,10 +1569,12 @@ fn create(window: ?*c.GtkWidget) void {
     pointInspector();
     branchInspector();
     surfaceInspector();
+    anim_ui.createPanel();
     app.status = label("Blank canvas — Add isolated point to begin");
     c.gtk_widget_set_name(app.status, "status-bar");
     pack(root, app.status, false);
     refresh();
+    anim_ui.refreshPanel();
     c.gtk_widget_show_all(app.window);
     c.gtk_widget_grab_focus(app.area);
     _ = c.g_timeout_add(25, &collectJob, null);
@@ -1794,6 +1802,7 @@ fn smokeActions() !void {
 /// Drives the transport synchronously: the smoke runs inside one main-loop
 /// callback, so g_timeout events would not fire on their own.
 fn playbackSmoke() !void {
+    if (app.panel == null) return error.AnimPanelMissing;
     const edge = app.doc.edges[0];
     const ops = [_]edits.Edit{
         .{ .set_bend_key = .{ .edge = .{ edge.a, edge.b }, .frame = 1, .radians = .{ 0, 0, 0 } } },

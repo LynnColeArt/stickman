@@ -301,16 +301,26 @@ interpretation of a track exists.
 
 ## 13. UI (`src/animation_ui.zig`)
 
-- New notebook page. Top: the `frame_timeline` drawing area — one row per
-  bend track and one per weight track, ruler scrub, key drag, loop-range
-  handles, edge auto-scroll, all from the borrowed component.
-- Below: Play/Stop, Loop toggle, fps entry (default 30), Add key at playhead,
-  Delete key, Capture shape (with name entry).
-- Row height and gutter match the component's constants; the panel scrolls
-  when tracks exceed the visible rows instead of resizing rows.
-- The panel is disabled while the generation queue is unsatisfied (no cached
-  mesh to skin) and enabled when the preview catches up, mirroring how the
-  rest of the editor treats unsatisfied revisions.
+As built for the playback slices:
+
+- New inspector page. Top: the `frame_timeline` drawing area — one row per
+  bend track (weight rows arrive with shapes), ruler scrub, key drag, loop
+  range handled by dragging the strip's orange handles: a drag commits
+  `set_loop` and thereby turns looping on; range previews live during the
+  drag. Clicking a row selects it; clicking a key grabs it, and release
+  commits the move as one atomic batch (remove at the old frame, set at the
+  new) through the shared `commit` path, so history and the two clocks stay
+  honest. Dragging the ruler scrubs the playhead; playing keeps the playhead
+  in sync and repaints the strip each tick.
+- The Loop checkbox from the original plan is superseded by the strip's
+  range handles — the range is the loop.
+- Transport row: Play / Pause, Stop (pauses, clears the pose and resets the
+  playhead), Add key (keys the selected row's current sampled value at the
+  playhead; a lone bend row is auto-selected), Delete key (exact frame at
+  the playhead), and a frames-per-second entry that applies on Enter and
+  restarts the tick when playing.
+- The panel disables while the generation queue is unsatisfied, mirroring
+  the rest of the editor's treatment of stale revisions.
 
 ## 14. MCP / live co-editing
 
