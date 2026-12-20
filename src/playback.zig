@@ -8,10 +8,49 @@ const d = @import("document.zig");
 const s = @import("surface.zig");
 const anim_mod = @import("anim.zig");
 const rig_mod = @import("rig.zig");
+const generation = @import("generation.zig");
 const geometry = @import("geometry");
 const m = geometry.math;
 
 pub const Vec3 = s.V;
+
+/// One active morph layer for a frame: sampled weight plus baked deltas.
+pub const Layer = struct { weight: f32, deltas: []const Vec3 };
+
+/// A baked shape's cache entry, keyed by its digest.
+pub const BakedShape = struct { digest: u64, deltas: []Vec3 };
+
+pub fn sourcesEqual(x: []const s.Mesh.Source, y: []const s.Mesh.Source) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |a, b| {
+        if (a.first_vertex != b.first_vertex or a.point != b.point) return false;
+    }
+    return true;
+}
+
+/// Bake one shape target: generate its document and store position deltas.
+/// The correspondence contract (section 8) is the exact check: the bake
+/// fails loudly instead of producing garbage deltas.
+pub fn bakeShape(a: std.mem.Allocator, doc: *const d.Document, mesh: *const s.Mesh, shape: usize) ![]Vec3 {
+    if (shape >= doc.anim.shape_count) return error.InvalidShape;
+    const snap = &doc.anim.shapes[shape].target;
+    var target = doc.*;
+    target.point_count = snap.point_count;
+    target.edge_count = snap.edge_count;
+    @memcpy(target.points[0..snap.point_count], snap.points[0..snap.point_count]);
+    @memcpy(target.edges[0..snap.edge_count], snap.edges[0..snap.edge_count]);
+    try target.validate();
+    var baked = try generation.generate(a, .{ .document = target });
+    defer baked.deinit(a);
+    if (baked.positions.len != mesh.positions.len) return error.CorrespondenceLost;
+    if (!sourcesEqual(baked.sources, mesh.sources)) return error.CorrespondenceLost;
+    const deltas = try a.alloc(Vec3, mesh.positions.len);
+    errdefer a.free(deltas);
+    for (deltas, baked.positions, mesh.positions) |*out, target_pos, base_pos| {
+        out.* = .{ target_pos[0] - base_pos[0], target_pos[1] - base_pos[1], target_pos[2] - base_pos[2] };
+    }
+    return deltas;
+}
 
 /// Bend euler XYZ expressed in the bone's rest frame, composed Rz·Ry·Rx.
 pub fn eulerDelta(radians: [3]f64) !m.Mat4 {
@@ -51,9 +90,11 @@ pub fn poseInto(
     rig: *const rig_mod.Rig,
     weights: []const geometry.Influence,
     time: f64,
+    layers: []const Layer,
     out: *?Pose,
     scratch: *[][4]f64,
     accum: *[][3]f32,
+    composed: *[]Vec3,
 ) !void {
     errdefer if (out.*) |*existing| {
         existing.deinit();
@@ -93,7 +134,23 @@ pub fn poseInto(
     const palette = try geometry.deform.evaluatePalette(a, rig.parents, rig.rest_local, deltas);
     defer palette.deinit(a);
     const pose_val = &out.*.?;
-    try geometry.deform.skinInto(mesh.positions, weights, palette.skin, pose_val.positions, scratch.*);
+    const input: []const Vec3 = blk: {
+        if (layers.len == 0) break :blk mesh.positions;
+        if (composed.len != mesh.positions.len) {
+            if (composed.len != 0) a.free(composed.*);
+            composed.* = try a.alloc(Vec3, mesh.positions.len);
+        }
+        @memcpy(composed.*, mesh.positions);
+        for (layers) |layer| {
+            if (layer.weight <= 0) continue;
+            if (layer.deltas.len != mesh.positions.len) return error.CorrespondenceLost;
+            for (composed.*, layer.deltas) |*point, delta| {
+            for (0..3) |axis| point.*[axis] += layer.weight * delta[axis];
+        }
+        }
+        break :blk composed.*;
+    };
+    try geometry.deform.skinInto(input, weights, palette.skin, pose_val.positions, scratch.*);
     // Normals rotate with the same skins; accumulate and renormalize. The
     // influence list is vertex-ascending, and unweighted vertices keep theirs.
     for (accum.*) |*row| row.* = .{ 0, 0, 0 };
@@ -128,15 +185,22 @@ pub fn pose(
     var out: ?Pose = null;
     var scratch: [][4]f64 = &.{};
     var accum: [][3]f32 = &.{};
+    var composed: []Vec3 = &.{};
     errdefer {
         if (out) |*p| p.deinit();
         if (scratch.len != 0) a.free(scratch);
         if (accum.len != 0) a.free(accum);
+        if (composed.len != 0) a.free(composed);
     }
-    try poseInto(a, doc, mesh, rig, weights, time, &out, &scratch, &accum);
+    try poseInto(a, doc, mesh, rig, weights, time, layersNone(), &out, &scratch, &accum, &composed);
     if (scratch.len != 0) a.free(scratch);
     if (accum.len != 0) a.free(accum);
+    if (composed.len != 0) a.free(composed);
     return out.?;
+}
+
+fn layersNone() []const Layer {
+    return &.{};
 }
 
 /// Transport and cache state. Owned by the UI loop; pure here for tests.
@@ -150,6 +214,9 @@ pub const Player = struct {
     pose_time: f64 = std.math.nan(f64),
     scratch: [][4]f64 = &.{},
     accum: [][3]f32 = &.{},
+    composed: []Vec3 = &.{},
+    baked: []?BakedShape = &.{},
+    baked_revision: u64 = 0,
     playing: bool = false,
     seconds: f64 = 0,
 
@@ -160,10 +227,23 @@ pub const Player = struct {
     pub fn deinit(self: *Player) void {
         self.dropPosed();
         self.dropRig();
+        self.dropBaked();
         if (self.scratch.len != 0) self.a.free(self.scratch);
         self.scratch = &.{};
         if (self.accum.len != 0) self.a.free(self.accum);
         self.accum = &.{};
+        if (self.composed.len != 0) self.a.free(self.composed);
+        self.composed = &.{};
+    }
+
+    fn dropBaked(self: *Player) void {
+        for (self.baked) |*entry| {
+            if (entry.*) |*shape| self.a.free(shape.deltas);
+            entry.* = null;
+        }
+        if (self.baked.len != 0) self.a.free(self.baked);
+        self.baked = &.{};
+        self.baked_revision = 0;
     }
 
     /// Show the rest pose again: buffers are freed so nothing posed draws.
@@ -190,6 +270,9 @@ pub const Player = struct {
         self.playing = false;
         self.dropPosed();
         self.dropRig();
+        self.dropBaked();
+        if (self.composed.len != 0) self.a.free(self.composed);
+        self.composed = &.{};
     }
 
     /// Animation edits only invalidate the pose; buffers are reused on the
@@ -226,10 +309,50 @@ pub const Player = struct {
         const clock = doc.anim.data.clock;
         const time = try clock.trackTime(seconds);
         if (self.posed == null or self.pose_time != time or self.animation_revision != animation_revision or self.geometry_revision != geometry_revision) {
-            try poseInto(self.a, doc, mesh, &self.rig.?, self.weights, time, &self.posed, &self.scratch, &self.accum);
+            const layers = try self.layersFor(doc, mesh, time);
+            defer self.a.free(layers);
+            try poseInto(self.a, doc, mesh, &self.rig.?, self.weights, time, layers, &self.posed, &self.scratch, &self.accum, &self.composed);
             self.pose_time = time;
         }
         return if (self.posed != null) &self.posed.? else null;
+    }
+
+    fn ensureBaked(self: *Player, doc: *const d.Document) !void {
+        if (self.baked.len == doc.anim.shape_count and self.baked.len != 0 and self.baked_revision == self.geometry_revision) return;
+        if (self.baked.len == 0 and doc.anim.shape_count == 0 and self.baked_revision == self.geometry_revision) return;
+        self.dropBaked();
+        if (doc.anim.shape_count == 0) return;
+        self.baked = try self.a.alloc(?BakedShape, doc.anim.shape_count);
+        for (self.baked) |*entry| entry.* = null;
+        self.baked_revision = self.geometry_revision;
+    }
+
+    fn bakedDeltas(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, shape: usize) ![]const Vec3 {
+        try self.ensureBaked(doc);
+        const digest = doc.anim.shapes[shape].digest;
+        if (shape >= self.baked.len) return error.InvalidShape;
+        const slot = &self.baked[shape];
+        if (slot.*) |stored| {
+            if (stored.digest == digest) return stored.deltas;
+            self.a.free(stored.deltas);
+            slot.* = null;
+        }
+        slot.* = .{ .digest = digest, .deltas = try bakeShape(self.a, doc, mesh, shape) };
+        return slot.*.?.deltas;
+    }
+
+    /// Sample the weight tracks into morph layers. Bakes happen here — at
+    /// transport start or commit reposes — never per playback tick.
+    fn layersFor(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, time: f64) ![]const Layer {
+        var layer_list: std.ArrayList(Layer) = .empty;
+        errdefer layer_list.deinit(self.a);
+        for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
+            if (track.kind != .weight or track.key_count == 0) continue;
+            const weight = try track.sampleWeight(time);
+            if (weight <= 1e-6) continue;
+            try layer_list.append(self.a, .{ .weight = weight, .deltas = try self.bakedDeltas(doc, mesh, track.shape) });
+        }
+        return layer_list.toOwnedSlice(self.a);
     }
 };
 
@@ -345,4 +468,56 @@ test "the player caches by revisions and drops control state on edit" {
     try std.testing.expect(player.posed == null);
     _ = try player.poseAt(&doc, &mesh, 8, 3, 2.0);
     try std.testing.expectEqual(@as(u64, 8), player.geometry_revision);
+}
+
+test "shape baking and composition match the generated target" {
+    const a = std.testing.allocator;
+    var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 6 };
+    const base = try doc.add(.{ 0, 0, 0 }, 0.2);
+    const tip = try doc.add(.{ 1, 0, 0 }, 0.2);
+    try doc.connect(base, tip);
+    var mesh = try @import("generation.zig").generate(a, .{ .document = doc });
+    defer mesh.deinit(a);
+    _ = try doc.captureShape("stretch");
+    doc.anim.shapes[0].target.points[1].position = .{ 2, 0, 0 };
+    doc.anim.shapes[0].digest = core_shapeDigest(&doc.anim.shapes[0].target);
+    try doc.validate();
+    for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
+        if (track.kind == .weight) {
+            try track.setKey(.{ .frame = 1, .value = .{ .weight = 1 } });
+        }
+    }
+    var target_doc = doc;
+    const snap = &doc.anim.shapes[0].target;
+    target_doc.point_count = snap.point_count;
+    target_doc.edge_count = snap.edge_count;
+    @memcpy(target_doc.points[0..snap.point_count], snap.points[0..snap.point_count]);
+    @memcpy(target_doc.edges[0..snap.edge_count], snap.edges[0..snap.edge_count]);
+    var target_mesh = try generation.generate(a, .{ .document = target_doc });
+    defer target_mesh.deinit(a);
+
+    var player = Player.init(a);
+    defer player.deinit();
+    const posed = try player.poseAt(&doc, &mesh, 1, 1, 0) orelse return error.NoPose;
+    for (target_mesh.positions, posed.positions) |expect, got| {
+        for (expect, got) |e, x| try std.testing.expectApproxEqAbs(e, x, 1e-3);
+    }
+}
+
+fn core_shapeDigest(target_path: *const @import("document.zig").ShapeTarget) u64 {
+    return @import("document.zig").shapeDigest(target_path);
+}
+
+test "baking rejects a mismatched surface" {
+    const a = std.testing.allocator;
+    var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 6 };
+    const base = try doc.add(.{ 0, 0, 0 }, 0.2);
+    const tip = try doc.add(.{ 1, 0, 0 }, 0.2);
+    try doc.connect(base, tip);
+    var mesh = try @import("generation.zig").generate(a, .{ .document = doc });
+    defer mesh.deinit(a);
+    _ = try doc.captureShape("anything");
+    var other_mesh = try generation.generate(a, .{ .document = d.Document.figure() });
+    defer other_mesh.deinit(a);
+    try std.testing.expectError(error.CorrespondenceLost, bakeShape(a, &doc, &other_mesh, 0));
 }

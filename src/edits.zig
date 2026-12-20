@@ -29,6 +29,10 @@ pub const Edit = union(enum) {
     set_animation_root: struct { root: ?u32 },
     set_bend_key: struct { edge: [2]u32, frame: u32, radians: [3]f32 },
     remove_bend_key: struct { edge: [2]u32, frame: u32 },
+    capture_shape: struct { name: []const u8 },
+    delete_shape: struct { index: usize },
+    set_weight_key: struct { shape: usize, frame: u32, weight: f32 },
+    remove_weight_key: struct { shape: usize, frame: u32 },
 
     fn apply(edit: Edit, doc: *Document) !void {
         switch (edit) {
@@ -83,6 +87,36 @@ pub const Edit = union(enum) {
             .remove_bend_key => |op| {
                 _ = doc.anim.data.removeBendKey(op.edge, op.frame);
             },
+            .capture_shape => |op| {
+                _ = try doc.captureShape(op.name);
+            },
+            .delete_shape => |op| {
+                try doc.deleteShape(op.index);
+            },
+            .set_weight_key => |op| {
+                if (op.shape >= doc.anim.shape_count) return error.InvalidShape;
+                const at = doc.anim.data.weightTrack(op.shape) orelse blk: {
+                    if (doc.anim.data.track_count == anim.max_tracks) return error.TrackLimit;
+                    doc.anim.data.tracks[doc.anim.data.track_count] = .{ .kind = .weight, .shape = op.shape };
+                    doc.anim.data.track_count += 1;
+                    break :blk &doc.anim.data.tracks[doc.anim.data.track_count - 1];
+                };
+                try at.setKey(.{ .frame = op.frame, .value = .{ .weight = op.weight } });
+                doc.anim.data.fixup();
+            },
+            .remove_weight_key => |op| {
+                if (op.shape >= doc.anim.shape_count) return error.InvalidShape;
+                if (doc.anim.data.weightTrack(op.shape)) |track| {
+                    if (track.removeKey(op.frame) and track.key_count == 0) {
+                        // An empty weight row disappears with its last key.
+                        const slice = doc.anim.data.tracks[0..doc.anim.data.track_count];
+                        const index = (@intFromPtr(track) - @intFromPtr(&doc.anim.data.tracks)) / @sizeOf(anim.Track);
+                        std.mem.copyForwards(anim.Track, slice[index .. doc.anim.data.track_count - 1], slice[index + 1 .. doc.anim.data.track_count]);
+                        doc.anim.data.track_count -= 1;
+                        doc.anim.data.fixup();
+                    }
+                }
+            },
         }
         try doc.validate();
     }
@@ -94,7 +128,7 @@ pub const Edit = union(enum) {
 /// explicit operation batches.
 pub fn animationOnly(operations: []const Edit) bool {
     for (operations) |op| switch (op) {
-        .set_frame_rate, .set_loop, .set_animation_root, .set_bend_key, .remove_bend_key => {},
+        .set_frame_rate, .set_loop, .set_animation_root, .set_bend_key, .remove_bend_key, .capture_shape, .delete_shape, .set_weight_key, .remove_weight_key => {},
         else => return false,
     };
     return true;

@@ -1820,6 +1820,18 @@ fn playbackSmoke() !void {
     if (!app.player.playing) return error.AnimSmokeStoppedEarly;
     resetPlaybackClicked(null, null);
     if (app.player.playing or app.player_source != 0) return error.AnimSmokeSourceLeak;
+    const shape_ops = [_]edits.Edit{
+        .{ .capture_shape = .{ .name = "smoke-shape" } },
+        .{ .set_weight_key = .{ .shape = 0, .frame = 6, .weight = 1 } },
+    };
+    if (!edits.animationOnly(&shape_ops)) return error.AnimShapeSmokeMisclassified;
+    if (edits.apply(&app.doc, &shape_ops) != null) return error.AnimShapeSmokeApplyFailed;
+    app.animation_revision += 1;
+    togglePlayClicked(null, null);
+    _ = playbackTick(null);
+    if (app.player.posed == null) return error.AnimShapeSmokeNoPose;
+    if (app.doc.anim.shape_count != 1) return error.AnimShapeSmokeCount;
+    resetPlaybackClicked(null, null);
     status("Playback smoke passed");
 }
 fn smokeLiveEdits() !void {

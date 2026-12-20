@@ -173,8 +173,10 @@ needed for those tests.
   subtract the base generated positions. Baked deltas are cached per
   (geometry revision, shape digest) — any control edit invalidates and
   re-bakes through the existing async generation queue (with its cancel
-  path). Baking is never on the playback thread and never triggered by
-  animation-only edits (section 9).
+  path). As built: bakes happen at transport start and at the commit re-poses
+  that introduce or stale a shape — synchronous, off the playback tick; the
+  per-frame path only ever consumes baked entries. Baking is never triggered
+  by pure playback (section 9).
 - Composition during playback: `geometry.morph.Layer` per shape
   (`deltas`, `weight`) through `morph.compose`, **before** skinning
   (morph-then-skin, matching glTF).

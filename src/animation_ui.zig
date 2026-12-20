@@ -14,6 +14,7 @@ pub const Panel = struct {
     strip: ?*c.GtkWidget = null,
     box: ?*c.GtkWidget = null,
     fps_entry: ?*c.GtkWidget = null,
+    name_entry: ?*c.GtkWidget = null,
     scroll_frame: u32 = 1,
     selected_row: ?usize = null,
     playhead: u32 = 1,
@@ -21,7 +22,7 @@ pub const Panel = struct {
     drag_key: ?DragKey = null,
 };
 
-const DragKey = struct { row: usize, from: u32, radians: [3]f32 };
+const DragKey = struct { row: usize, from: u32, value: anim_mod.Value };
 
 /// Seconds mapping to a one-based display frame under the current fps.
 pub fn secondsForFrame(frame: u32, fps: u32) f64 {
@@ -54,6 +55,15 @@ pub fn createPanel() void {
     c.gtk_widget_set_tooltip_text(entry, "Frames per second — Enter applies");
     signal(entry, "activate", &fpsChanged);
     ui.pack(options, entry, false);
+    const shapes_row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 6);
+    ui.pack(content, shapes_row, false);
+    const name_entry = c.gtk_entry_new();
+    c.gtk_entry_set_max_width_chars(name_entry, 20);
+    c.gtk_entry_set_width_chars(name_entry, 20);
+    c.gtk_widget_set_tooltip_text(name_entry, "Shape name for Capture");
+    ui.pack(shapes_row, name_entry, false);
+    _ = ui.button(shapes_row, "Capture shape", &captureClicked);
+    _ = ui.button(shapes_row, "Delete shape", &deleteShapeClicked);
     ui.heading(content, "Timeline — drag the ruler or a key; orange handles set the loop");
 
     const scroll = c.gtk_scrolled_window_new(null, null);
@@ -68,7 +78,7 @@ pub fn createPanel() void {
     c.gtk_container_add(scroll, strip);
     ui.pack(content, scroll, true);
 
-    ui.app.panel = .{ .strip = strip, .box = content, .fps_entry = entry };
+    ui.app.panel = .{ .strip = strip, .box = content, .fps_entry = entry, .name_entry = name_entry };
 }
 
 fn signal(widget: ?*c.GtkWidget, name: [*:0]const u8, callback: anytype) void {
@@ -130,9 +140,15 @@ fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.g
     var rows_memory: [anim_mod.max_tracks]timeline.Track = undefined;
     var labels: [anim_mod.max_tracks][40]u8 = undefined;
     for (data.tracks[0..count], 0..) |*track, i| {
-        const text = switch (track.kind) {
+        const text: [:0]const u8 = switch (track.kind) {
             .bend => std.fmt.bufPrintSentinel(&labels[i], "bend {d}.{d}", .{ track.edge[0], track.edge[1] }, 0) catch "bend",
-            .weight => std.fmt.bufPrintSentinel(&labels[i], "weight {d}", .{track.shape + 1}, 0) catch "weight",
+            .weight => blk: {
+                if (track.shape >= ui.app.doc.anim.shape_count) {
+                    break :blk std.fmt.bufPrintSentinel(&labels[i], "shape?", .{}, 0) catch "shape?";
+                }
+                const shape = &ui.app.doc.anim.shapes[track.shape];
+                break :blk std.fmt.bufPrintSentinel(&labels[i], "shape {s}", .{shape.name[0..shape.name_len]}, 0) catch "shape";
+            },
         };
         var row: timeline.Track = .{ .label = text, .span = null };
         row.selected = panel.selected_row == null or panel.selected_row.? == i;
@@ -204,24 +220,22 @@ fn stripPress(area: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) ca
         const data = &ui.app.doc.anim.data;
         if (row < data.track_count) {
             const track = &data.tracks[row];
-            if (track.kind == .bend) {
-                var nearest: ?u32 = null;
-                var radians: [3]f32 = .{ 0, 0, 0 };
-                for (track.keys[0..track.key_count]) |key| {
-                    const center = grid.left(key.frame) + timeline.cell / 2;
-                    if (@abs(e.x - center) <= timeline.cell / 2) {
-                        // Overlapping keys collapse to the last match at the
-                        // same frame — validation forbids duplicates anyway.
-                        nearest = key.frame;
-                        radians = key.value.bend;
-                    }
+            var nearest: ?u32 = null;
+            var captured: anim_mod.Value = undefined;
+            for (track.keys[0..track.key_count]) |key| {
+                const center = grid.left(key.frame) + timeline.cell / 2;
+                if (@abs(e.x - center) <= timeline.cell / 2) {
+                    // Overlapping keys collapse to the last match at the same
+                    // frame — validation forbids duplicates anyway.
+                    nearest = key.frame;
+                    captured = key.value;
                 }
-                if (nearest != null) {
-                    panel.drag_key = .{ .row = row, .from = nearest.?, .radians = radians };
-                    panel.drag = timeline.Drag.begin(grid, e.x, .{ .key = nearest.? });
-                    c.gtk_widget_queue_draw(panel.strip);
-                    return 1;
-                }
+            }
+            if (nearest != null) {
+                panel.drag_key = .{ .row = row, .from = nearest.?, .value = captured };
+                panel.drag = timeline.Drag.begin(grid, e.x, .{ .key = nearest.? });
+                c.gtk_widget_queue_draw(panel.strip);
+                return 1;
             }
         }
         c.gtk_widget_queue_draw(panel.strip);
@@ -275,10 +289,17 @@ fn stripRelease(_: ?*c.GtkWidget, _: ?*c.GdkEventButton, _: ?*anyopaque) callcon
         .key => {
             if (panel.drag_key) |dkey| {
                 const to = drag.frame(grid);
+                const track = &ui.app.doc.anim.data.tracks[dkey.row];
                 if (to != dkey.from) {
                     const ops = [_]edits.Edit{
-                        .{ .remove_bend_key = .{ .edge = ui.app.doc.anim.data.tracks[dkey.row].edge, .frame = dkey.from } },
-                        .{ .set_bend_key = .{ .edge = ui.app.doc.anim.data.tracks[dkey.row].edge, .frame = to, .radians = dkey.radians } },
+                        switch (track.kind) {
+                            .bend => .{ .remove_bend_key = .{ .edge = track.edge, .frame = dkey.from } },
+                            .weight => .{ .remove_weight_key = .{ .shape = track.shape, .frame = dkey.from } },
+                        },
+                        switch (track.kind) {
+                            .bend => .{ .set_bend_key = .{ .edge = track.edge, .frame = to, .radians = dkey.value.bend } },
+                            .weight => .{ .set_weight_key = .{ .shape = track.shape, .frame = to, .weight = dkey.value.weight } },
+                        },
                     };
                     commitOps(&ops);
                 }
@@ -343,7 +364,11 @@ fn addKeyClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
         ui.status("Only bend rows accept keys");
         return;
     }
-    const ops = [_]edits.Edit{addKeyOp(track, panel.playhead)};
+    const op: edits.Edit = switch (track.kind) {
+        .bend => addKeyOp(track, panel.playhead),
+        .weight => .{ .set_weight_key = .{ .shape = track.shape, .frame = panel.playhead, .weight = track.sampleWeight(@floatFromInt(panel.playhead)) catch 0 } },
+    };
+    const ops = [_]edits.Edit{op};
     commitOps(&ops);
 }
 
@@ -361,6 +386,38 @@ fn defaultBendRow() ?usize {
 
 
 
+fn captureClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    const panel = thePanel();
+    const name_ptr = c.gtk_entry_get_text(@ptrCast(panel.name_entry));
+    const name = std.mem.span(name_ptr);
+    if (name.len == 0) {
+        ui.status("Type a name before capturing a shape");
+        return;
+    }
+    const ops = [_]edits.Edit{.{ .capture_shape = .{ .name = name } }};
+    commitOps(&ops);
+}
+
+fn deleteShapeClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    const panel = thePanel();
+    const data = &ui.app.doc.anim.data;
+    const row = panel.selected_row orelse {
+        ui.status("Select a shape row to delete");
+        return;
+    };
+    if (row >= data.track_count) {
+        ui.status("Select a shape row to delete");
+        return;
+    }
+    const track = &data.tracks[row];
+    if (track.kind != .weight) {
+        ui.status("Select a shape row to delete");
+        return;
+    }
+    const ops = [_]edits.Edit{.{ .delete_shape = .{ .index = track.shape } }};
+    commitOps(&ops);
+}
+
 fn deleteKeyClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     const panel = thePanel();
     const data = &ui.app.doc.anim.data;
@@ -373,6 +430,10 @@ fn deleteKeyClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
         ui.status("No key at the playhead on the selected row");
         return;
     }
-    const ops = [_]edits.Edit{.{ .remove_bend_key = .{ .edge = track.edge, .frame = panel.playhead } }};
+    const op: edits.Edit = switch (track.kind) {
+        .bend => .{ .remove_bend_key = .{ .edge = track.edge, .frame = panel.playhead } },
+        .weight => .{ .remove_weight_key = .{ .shape = track.shape, .frame = panel.playhead } },
+    };
+    const ops = [_]edits.Edit{op};
     commitOps(&ops);
 }

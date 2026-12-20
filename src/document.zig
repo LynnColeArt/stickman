@@ -638,6 +638,60 @@ pub const Document = struct {
         self.anim.data.fixup();
     }
 
+    /// Capture the whole control structure as a named shape target. Validity
+    /// comes from the bake-time correspondence check, not from capture (a
+    /// full snapshot at capture time is trivially the same graph); the name
+    /// and capacity rules apply here, and a resting weight track appears
+    /// with the shape so the timeline row exists immediately.
+    pub fn captureShape(self: *Document, name: []const u8) !usize {
+        if (name.len == 0 or name.len > max_shape_name) return error.ShapeNameTooLong;
+        if (self.anim.shapeIndex(name) != null) return error.DuplicateShapeName;
+        if (self.anim.shape_count == max_shapes) return error.ShapeLimit;
+        const shape_at = self.anim.shape_count;
+        var target: ShapeTarget = @as(ShapeTarget, std.mem.zeroes(ShapeTarget));
+        target.point_count = self.point_count;
+        target.edge_count = self.edge_count;
+        @memcpy(target.points[0..self.point_count], self.pointSlice());
+        @memcpy(target.edges[0..self.edge_count], self.edgeSlice());
+        self.anim.shapes[shape_at] = .{ .name_len = name.len, .name = @splat(0), .digest = shapeDigest(&target), .target = target };
+        @memcpy(self.anim.shapes[shape_at].name[0..name.len], name);
+        self.anim.shape_count = shape_at + 1;
+        if (self.anim.data.track_count < anim.max_tracks) {
+            var track = anim.Track.weightTrack(shape_at);
+            track.setKey(.{ .frame = 1, .value = .{ .weight = 0 } }) catch {};
+            self.anim.data.tracks[self.anim.data.track_count] = track;
+            self.anim.data.track_count += 1;
+            self.anim.data.fixup();
+        }
+        try self.validate();
+        return shape_at;
+    }
+
+    /// Remove a shape and its weight track; remaining weight tracks re-point.
+    pub fn deleteShape(self: *Document, shape_at: usize) !void {
+        if (shape_at >= self.anim.shape_count) return error.InvalidShape;
+        var n: usize = 0;
+        for (self.anim.shapes[0..self.anim.shape_count], 0..) |shape, i| {
+            if (i == shape_at) continue;
+            self.anim.shapes[n] = shape;
+            n += 1;
+        }
+        self.anim.shape_count = n;
+        // Re-point survivors and push the removed row out of range so the
+        // prune drops it; then remap and prune happen in the honest order.
+        for (self.anim.data.tracks[0..self.anim.data.track_count]) |*track| {
+            if (track.kind != .weight) continue;
+            if (track.shape == shape_at) {
+                track.shape = self.anim.shape_count;
+            } else if (track.shape > shape_at) {
+                track.shape -= 1;
+            }
+        }
+        self.pruneAnimation();
+        self.anim.data.fixup();
+        try self.validate();
+    }
+
     /// Recompute derived animation bookkeeping after any direct mutation.
     pub fn fixupAnimation(self: *Document) void {
         self.pruneAnimation();
@@ -1490,4 +1544,31 @@ test "decode rejects tracks on absent branches and unknown shapes" {
     try std.testing.expectError(error.InvalidTrack, Document.decode(a, without_edge));
     const unknown_shape = "{\"version\":7,\"next_id\":2,\"symmetry\":false,\"segments\":12,\"rings\":8,\"generation\":{},\"points\":[{\"id\":1,\"position\":[0,0,0],\"radius\":0.3}],\"edges\":[],\"animation\":{\"tracks\":[{\"kind\":\"weight\",\"shape\":\"ghost\",\"keys\":[{\"frame\":1,\"weight\":0.5}]}]}}";
     try std.testing.expectError(error.InvalidAnimation, Document.decode(a, unknown_shape));
+}
+
+test "capture and delete shapes ride the file and history" {
+    const a = std.testing.allocator;
+    var doc = Document.figure();
+    _ = try doc.captureShape("flared");
+    try std.testing.expectEqual(@as(usize, 1), doc.anim.shape_count);
+    try std.testing.expectEqual(@as(usize, 1), doc.anim.data.track_count);
+    try std.testing.expect(doc.anim.data.tracks[0].kind == .weight);
+    try std.testing.expectError(error.DuplicateShapeName, doc.captureShape("flared"));
+    var name_bufs: [max_shapes - 1][24]u8 = undefined;
+    for (1..max_shapes, 0..) |i, slot| {
+        _ = try doc.captureShape(std.fmt.bufPrintSentinel(&name_bufs[slot], "shape-{d}", .{i}, 0) catch unreachable);
+    }
+    try std.testing.expectEqual(@as(usize, max_shapes), doc.anim.shape_count);
+    try std.testing.expectError(error.ShapeLimit, doc.captureShape("overflow"));
+    const bytes = try doc.encode(a);
+    defer a.free(bytes);
+    var reopened = try Document.decode(a, bytes);
+    try std.testing.expect(doc.eql(&reopened));
+    try std.testing.expect(haveShape(reopened, "flared"));
+    try reopened.deleteShape(0);
+    try std.testing.expectEqual(@as(usize, max_shapes - 1), reopened.anim.shape_count);
+}
+
+fn haveShape(doc: Document, name: []const u8) bool {
+    return doc.anim.shapeIndex(name) != null;
 }
