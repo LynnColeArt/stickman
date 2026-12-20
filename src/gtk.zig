@@ -192,6 +192,12 @@ pub extern "c" fn cairo_save(?*cairo_t) void;
 pub extern "c" fn cairo_restore(?*cairo_t) void;
 pub extern "c" fn cairo_scale(?*cairo_t, f64, f64) void;
 
+// Verified against /usr/include/cairo/cairo.h:996, 1033, 1555, 1587.
+pub extern "c" fn cairo_fill(?*cairo_t) void;
+pub extern "c" fn cairo_clip(?*cairo_t) void;
+pub extern "c" fn cairo_set_font_size(?*cairo_t, f64) void;
+pub extern "c" fn cairo_show_text(?*cairo_t, [*:0]const u8) void;
+
 pub const GTK_POLICY_AUTOMATIC = 1;
 pub const GTK_POLICY_NEVER = 2;
 pub extern "c" fn gtk_scrolled_window_new(?*anyopaque, ?*anyopaque) ?*GtkWidget;

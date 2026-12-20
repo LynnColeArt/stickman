@@ -33,6 +33,7 @@ test {
     std.testing.refAllDecls(document);
     std.testing.refAllDecls(surface);
     std.testing.refAllDecls(generation);
+    _ = @import("frame_timeline.zig");
 }
 
 test "object color attribute is preserved by ordinary and fused GLB roundtrips" {

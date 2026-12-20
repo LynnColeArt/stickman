@@ -1,0 +1,34 @@
+# Provenance
+
+Stick Man is self-contained: its only imports are the vendored
+`scoundrill-geometry` module, system GTK/Cairo and Zig's standard library.
+This file records where and how component code was brought into the repo.
+
+## `src/frame_timeline.zig`
+
+- Origin: the Actamorph studio (`~/projects/cerebus`),
+  `src/frame_timeline.zig`, copied at Cerebus commit `dccd20f`
+  ("Share timeline gestures across Pose, Perform and Render and make marked
+  ranges undoable").
+- History: first extracted from the Pose editor as reusable drawing and hit
+  testing at `2a5c5ab`; gesture sharing landed at `dccd20f`. Git logs record a
+  sole author, `LynnColeArt`. Both components are proprietary to the same
+  owner and the extraction is owner-approved; there are no third-party
+  obligations on this file.
+- Adaptations for Stick Man:
+  1. None to this file beyond the two provenance comment lines; both sides
+     import a module named `gtk`. `build.zig` defines that module with
+     `src/gtk.zig` as its root and adds it to both the `core` and `root`
+     module import lists, so `src/gtk.zig` belongs to exactly one module.
+  2. `src/gtk.zig` gained four declarations the widget needs
+     (`cairo_fill`, `cairo_clip`, `cairo_set_font_size`, `cairo_show_text`),
+     verified against the installed `/usr/include/cairo/cairo.h`.
+  3. `src/c.zig` re-exports the `gtk` module through its existing shim
+     (`pub const api = @import("gtk")`) instead of the previous file import.
+  4. No other change: the six headless test blocks ride along verbatim.
+- Verify:
+  `diff ~/projects/cerebus/src/frame_timeline.zig src/frame_timeline.zig`
+  should show only the provenance comment lines; and
+  `git -C ~/projects/cerebus log --oneline -3 -- src/frame_timeline.zig`.
+- The widget's ownership contract is unchanged: it does not own a clip, an
+  edit history or a playback clock. The owning app provides those.
