@@ -22,7 +22,8 @@ animating a branch is not editing rest geometry.
 - [x] Stop playback and clear posed geometry on document replacement; update
   controls during generation and reset the local timeline on load/new.
 - [ ] Verify the new authoring smoke test end-to-end under a working GTK
-  display. Test mouse picking, editing, scrubbing, range handles, undo/redo,
+  display. Current environment blocks Xvfb from establishing its listening
+  socket; the smoke test compiled but could not run. Test mouse picking, editing, scrubbing, range handles, undo/redo,
   and screenshot layout; the callback test alone is not a usability test.
 - [ ] Expose root choice, interpolation, explicit track deletion and shape
   selection even with no keyed weight; define collision handling for key moves.
@@ -43,6 +44,29 @@ edits; no stale pose after same-frame key edits or root changes.
 The gallery's committed GLBs currently put animation samplers on the root
 object, not in each animation object. The native decoder mirrors the mistake.
 Passing the native encoder/decoder roundtrip cannot establish compliance.
+
+Reproducible independent gate (uses the existing pinned validator environment
+in Scoundrill Geometry, no new runtime dependency):
+
+```sh
+zig build
+tools/validate-animation.sh zig-out/bin/stick-man \
+  ../scoundrill-geometry/tools/asset-validation/check.mjs
+```
+
+Baseline, freshly generated with Stick Man at `029e8a7`, Khronos
+`gltf-validator` 2.0.0-dev.3.10:
+
+| Asset | Errors | Warnings |
+| --- | ---: | ---: |
+| Walk | 1 | 15 |
+| Swim | 1 | 6 |
+| Sway | 1 | 12 |
+
+All three fail with `UNDEFINED_PROPERTY /animations/0` (required samplers
+missing). The gate deliberately fails until the interchange implementation is
+corrected; it does not alter the committed gallery. A clean schema report alone
+will still not establish numerical playback parity.
 
 - Extend/fix the canonical scoundrill-geometry interchange implementation,
   then vendor the verified change with provenance. Do not fork the GLB

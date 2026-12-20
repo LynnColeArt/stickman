@@ -23,14 +23,15 @@ These models were built, colored, and rendered through the MCP server. Click a p
 Stick Man adds a timeline over generated figures: bones are derived from the
 edge graph, skin weights fall out of branch proximity, and keyed bend tracks and
 shape morphs play live in the editor. Every model here was authored by code and
-exported with its animation — each GLB opens in Blender, three.js or Godot with
-the walk, swim or sway baked in. Regenerate everything with `stick-man --anim-demo DIR`.
+exported with its animation. The prototype GLBs are not yet conformant to
+glTF 2.0; external playback is pending the [animation studio release gate](docs/animation-studio.md#phase-2--correct-animated-glb-interchange-release-blocker).
+Regenerate everything with `stick-man --anim-demo DIR`.
 
 | Walking Stickman | Swimming Fish | Swaying Tree |
 | :---: | :---: | :---: |
 | [![A stick figure mid-stride with swung arms and open legs](assets/gallery/stickman-walking.png)](assets/gallery/stickman-walking.png) | [![A fish with a raised dorsal fin at mid-wave](assets/gallery/fish-swimming.png)](assets/gallery/fish-swimming.png) | [![A young tree bending in the wind](assets/gallery/tree-swaying.png)](assets/gallery/tree-swaying.png) |
 | [Editable model](examples/gallery/stickman-walking.stick.json) | [Editable model](examples/gallery/fish-swimming.stick.json) | [Editable model](examples/gallery/tree-swaying.stick.json) |
-| [Animated GLB](examples/gallery/stickman-walking.glb) | [Animated GLB](examples/gallery/fish-swimming.glb) | [Animated GLB](examples/gallery/tree-swaying.glb) |
+| [Prototype GLB](examples/gallery/stickman-walking.glb) | [Prototype GLB](examples/gallery/fish-swimming.glb) | [Prototype GLB](examples/gallery/tree-swaying.glb) |
 
 ## Run on Linux
 
