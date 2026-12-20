@@ -3,6 +3,7 @@ pub const color = @import("color.zig");
 pub const surface = @import("surface.zig");
 pub const generation = @import("generation.zig");
 pub const animation = @import("anim.zig");
+pub const playback = @import("playback.zig");
 pub const geometry = @import("geometry");
 const std = @import("std");
 
@@ -38,6 +39,7 @@ test {
     _ = @import("anim.zig");
     _ = @import("rig.zig");
     _ = @import("rig_weights.zig");
+    _ = @import("playback.zig");
 }
 
 test "object color attribute is preserved by ordinary and fused GLB roundtrips" {

@@ -72,6 +72,9 @@ const App = struct {
     smoke_failed: bool = false,
     revision: u64 = 0,
     animation_revision: u64 = 0,
+    player: core.playback.Player = undefined,
+    player_source: c_uint = 0,
+    player_last_us: i64 = 0,
     job: ?*Job = null,
     queued: ?core.generation.Request = null,
 };
@@ -286,6 +289,7 @@ fn refresh() void {
 }
 fn rebuild() !void {
     try app.doc.validate();
+    app.player.invalidateControl();
     invalidateJobs();
     if (app.doc.point_count > 0) {
         app.queued = .{ .document = app.doc, .revision = app.revision };
@@ -322,6 +326,9 @@ fn commit(before: D) void {
     } else {
         // Animation-only commit: no generation queue, no weight invalidation.
         app.animation_revision += 1;
+        if (app.player.playing or app.player.posed != null) {
+            _ = app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds) catch null;
+        }
         refresh();
     }
     if (app.drag != .slider) {
@@ -432,7 +439,77 @@ fn shareLiveClicked(widget: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     shareLive(c.gtk_check_menu_item_get_active(widget) != 0);
 }
 fn draw(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboolean {
-    viewport.draw(app.a, cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), app.doc, app.mesh, app.camera, app.selected, app.branch, app.guides) catch |err| report(err);
+    var view = app.mesh;
+    if (app.player.posed) |*p| {
+        // Lend posed positions and normals; the rest of the mesh is borrowed.
+        if (p.positions.len == app.mesh.positions.len and p.normals.len == app.mesh.normals.len) {
+            view = .{ .positions = p.positions, .normals = p.normals, .indices = app.mesh.indices, .colors = app.mesh.colors, .sources = app.mesh.sources, .revision = app.mesh.revision, .mode = app.mesh.mode };
+        }
+    }
+    viewport.draw(app.a, cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), app.doc, view, app.camera, app.selected, app.branch, app.guides) catch |err| report(err);
+    return 1;
+}
+fn togglePlayClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    if (app.player.playing) stopPlayback() else startPlayback();
+}
+fn startPlayback() void {
+    if (app.doc.point_count == 0) {
+        status("Add points first — animation deforms the generated surface");
+        return;
+    }
+    if (app.doc.anim.data.track_count == 0) {
+        status("Key a bend first: the playback tick only runs when tracks exist");
+        return;
+    }
+    app.player.playing = true;
+    if (app.player_source == 0) {
+        const interval: c_uint = @intCast(@max(1, 1000 / @as(u32, @max(1, app.doc.anim.data.clock.fps))));
+        app.player_source = c.g_timeout_add(interval, &playbackTick, null);
+    }
+    status("Playing animation");
+}
+fn stopPlayback() void {
+    app.player.playing = false;
+    if (app.player_source != 0) {
+        _ = c.g_source_remove(app.player_source);
+        app.player_source = 0;
+    }
+    c.gtk_widget_queue_draw(app.area);
+}
+fn resetPlaybackClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    stopPlayback();
+    app.player.seconds = 0;
+    app.player.clearPose();
+    c.gtk_widget_queue_draw(app.area);
+    status("Playback stopped");
+}
+fn playbackTick(_: ?*anyopaque) callconv(.c) c.gboolean {
+    if (!app.player.playing) {
+        app.player_source = 0;
+        return 0;
+    }
+    const now_us = c.g_get_monotonic_time();
+    if (app.player_last_us != 0) {
+        const dt = @as(f64, @floatFromInt(now_us - app.player_last_us)) / 1_000_000.0;
+        app.player.seconds += @min(dt, 0.25);
+    }
+    app.player_last_us = now_us;
+    const clock = app.doc.anim.data.clock;
+    if (clock.loop == null) {
+        const end_seconds = @as(f64, @floatFromInt(clock.end)) / @as(f64, @floatFromInt(@max(1, clock.fps)));
+        if (app.player.seconds >= end_seconds) {
+            app.player.seconds = end_seconds;
+            _ = app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds) catch null;
+            stopPlayback();
+            return 0;
+        }
+    }
+    _ = app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds) catch |err| {
+        report(err);
+        stopPlayback();
+        return 0;
+    };
+    c.gtk_widget_queue_draw(app.area);
     return 1;
 }
 fn editProperty(property: Property, number: f64) void {
@@ -1273,6 +1350,11 @@ fn createMacMenus(night: bool) void {
     _ = macCheck(view, "Show control structure", "guides", app.guides, setGuides);
     _ = macAction(view, "Frame figure", "frame", &resetCamera, &.{null});
     c.g_menu_append_submenu(menus, "View", view);
+    const animation = c.g_menu_new();
+    defer c.g_object_unref(animation);
+    _ = macAction(animation, "Play / Pause", "play-animation", &togglePlayClicked, &.{ "<Primary>p", null });
+    _ = macAction(animation, "Stop", "stop-animation", &resetPlaybackClicked, &.{null});
+    c.g_menu_append_submenu(menus, "Animation", animation);
     _ = macAction(null, "", "quit", &macQuit, &.{ "<Primary>q", null });
     c.gtk_application_set_menubar(app.application, menus);
 }
@@ -1300,6 +1382,9 @@ fn createWindowMenus(bar: ?*c.GtkWidget, night: bool) void {
     app.night_mode = checkMenu(view, "Night mode", night, &nightChanged);
     _ = checkMenu(view, "Show control structure", true, &guidesChanged);
     _ = menuAction(view, "_Frame figure", &resetCamera);
+    const animation = submenu(menus, "_Animation");
+    shortcut(menuAction(animation, "_Play / Pause", &togglePlayClicked), group, 'p', false);
+    _ = menuAction(animation, "Sto_p", &resetPlaybackClicked);
 }
 fn createCommands(root: ?*c.GtkWidget, night: bool) void {
     const bar = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8);
@@ -1499,6 +1584,8 @@ fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8) !void {
     defer a.destroy(app);
     app.* = .{ .a = a, .io = io, .smoke_dir = smoke_dir };
     app.history = core.document.History.init(a);
+    app.player = core.playback.Player.init(a);
+    defer app.player.deinit();
     defer app.history.deinit();
     app.mesh = try core.generation.generate(a, .{ .document = app.doc });
     defer app.mesh.deinit(a);
@@ -1702,6 +1789,29 @@ fn smokeActions() !void {
     newClicked(null, null);
     if (app.doc.point_count != 0 or !equalSaved()) return error.FinalBlankSmokeFailed;
     try profileSmoke();
+    try playbackSmoke();
+}
+/// Drives the transport synchronously: the smoke runs inside one main-loop
+/// callback, so g_timeout events would not fire on their own.
+fn playbackSmoke() !void {
+    const edge = app.doc.edges[0];
+    const ops = [_]edits.Edit{
+        .{ .set_bend_key = .{ .edge = .{ edge.a, edge.b }, .frame = 1, .radians = .{ 0, 0, 0 } } },
+        .{ .set_bend_key = .{ .edge = .{ edge.a, edge.b }, .frame = 12, .radians = .{ 0, 0.3, 0 } } },
+        .{ .set_frame_rate = .{ .fps = 30 } },
+    };
+    if (!edits.animationOnly(&ops)) return error.AnimSmokeOpsMisclassified;
+    if (edits.apply(&app.doc, &ops) != null) return error.AnimSmokeApplyFailed;
+    app.animation_revision += 1;
+    togglePlayClicked(null, null);
+    if (app.player_source == 0) return error.AnimSmokeNoTick;
+    var ticks: usize = 0;
+    while (ticks < 6) : (ticks += 1) _ = playbackTick(null);
+    if (app.player.posed == null) return error.AnimSmokeNoPose;
+    if (!app.player.playing) return error.AnimSmokeStoppedEarly;
+    resetPlaybackClicked(null, null);
+    if (app.player.playing or app.player_source != 0) return error.AnimSmokeSourceLeak;
+    status("Playback smoke passed");
 }
 fn smokeLiveEdits() !void {
     try startLive();

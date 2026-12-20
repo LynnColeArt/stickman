@@ -1,0 +1,348 @@
+//! Playback pipeline. Per frame: sample bend tracks, build pose deltas for the
+//! derived rig, evaluate the skin palette, and skin the generated mesh. Full
+//! regeneration is never on this path; it lives in the tests as the oracle for
+//! control-level state. Player caches follow the two revision clocks
+//! (section 9): geometry controls rig and weights, animation only poses.
+const std = @import("std");
+const d = @import("document.zig");
+const s = @import("surface.zig");
+const anim_mod = @import("anim.zig");
+const rig_mod = @import("rig.zig");
+const geometry = @import("geometry");
+const m = geometry.math;
+
+pub const Vec3 = s.V;
+
+/// Bend euler XYZ expressed in the bone's rest frame, composed Rz·Ry·Rx.
+pub fn eulerDelta(radians: [3]f64) !m.Mat4 {
+    const rx = try m.rotation(.{ 1, 0, 0 }, radians[0]);
+    const ry = try m.rotation(.{ 0, 1, 0 }, radians[1]);
+    const rz = try m.rotation(.{ 0, 0, 1 }, radians[2]);
+    return m.mul(rz, m.mul(ry, rx));
+}
+
+fn boneForEdge(rig: *const rig_mod.Rig, edge: [2]u32) ?usize {
+    for (rig.bones, 0..) |bone, i| {
+        if ((bone.from == edge[0] and bone.to == edge[1]) or (bone.from == edge[1] and bone.to == edge[0])) return i;
+    }
+    return null;
+}
+
+/// Owned posed positions and normals. The source mesh stays borrowed; the
+/// drawing code assembles a mesh view from both.
+pub const Pose = struct {
+    a: std.mem.Allocator,
+    positions: []Vec3,
+    normals: []Vec3,
+
+    pub fn deinit(self: *Pose) void {
+        self.a.free(self.positions);
+        if (self.normals.len != 0) self.a.free(self.normals);
+    }
+};
+
+/// Fill a reusable pose: allocation-free per frame whenever the mesh length
+/// is unchanged. This is the per-tick path; allocations happen only on mesh
+/// resize or first use.
+pub fn poseInto(
+    a: std.mem.Allocator,
+    doc: *const d.Document,
+    mesh: *const s.Mesh,
+    rig: *const rig_mod.Rig,
+    weights: []const geometry.Influence,
+    time: f64,
+    out: *?Pose,
+    scratch: *[][4]f64,
+    accum: *[][3]f32,
+) !void {
+    errdefer if (out.*) |*existing| {
+        existing.deinit();
+        out.* = null;
+    };
+    if (out.*) |*existing| {
+        if (existing.positions.len != mesh.positions.len or existing.normals.len != mesh.normals.len) {
+            existing.deinit();
+            out.* = null;
+        }
+    }
+    if (out.* == null) {
+        out.* = .{ .a = a, .positions = try a.alloc(Vec3, mesh.positions.len), .normals = try a.alloc(Vec3, mesh.normals.len) };
+    }
+    if (scratch.len != mesh.positions.len) {
+        if (scratch.len != 0) a.free(scratch.*);
+        scratch.* = try a.alloc([4]f64, mesh.positions.len);
+    }
+    if (accum.len != mesh.normals.len) {
+        if (accum.len != 0) a.free(accum.*);
+        accum.* = try a.alloc([3]f32, mesh.normals.len);
+    }
+    const count = rig.boneCount();
+    const deltas = try a.alloc(m.Mat4, count);
+    defer a.free(deltas);
+    @memset(deltas, m.identity);
+    for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
+        if (track.kind != .bend or track.key_count == 0) continue;
+        const bone = boneForEdge(rig, track.edge) orelse continue;
+        const sampled = track.sampleBend(time) catch continue;
+        deltas[bone] = try eulerDelta(.{
+            @as(f64, sampled[0]),
+            @as(f64, sampled[1]),
+            @as(f64, sampled[2]),
+        });
+    }
+    const palette = try geometry.deform.evaluatePalette(a, rig.parents, rig.rest_local, deltas);
+    defer palette.deinit(a);
+    const pose_val = &out.*.?;
+    try geometry.deform.skinInto(mesh.positions, weights, palette.skin, pose_val.positions, scratch.*);
+    // Normals rotate with the same skins; accumulate and renormalize. The
+    // influence list is vertex-ascending, and unweighted vertices keep theirs.
+    for (accum.*) |*row| row.* = .{ 0, 0, 0 };
+    for (weights) |influence| {
+        const skin = palette.skin[influence.group];
+        const source = mesh.normals[influence.vertex];
+        const target = &accum.*[influence.vertex];
+        for (0..3) |axis| {
+            target[axis] += influence.weight * @as(f32, @floatCast(
+                skin[axis][0] * @as(f64, source[0]) + skin[axis][1] * @as(f64, source[1]) + skin[axis][2] * @as(f64, source[2]),
+            ));
+        }
+    }
+    for (pose_val.normals, 0..) |*posed_normal, i| {
+        const row = accum.*[i];
+        const length = @sqrt(row[0] * row[0] + row[1] * row[1] + row[2] * row[2]);
+        posed_normal.* = if (length > 1e-9) .{ row[0] / length, row[1] / length, row[2] / length } else mesh.normals[i];
+    }
+}
+
+/// Pose at a continuous frame-domain time. Bend tracks that resolve to no
+/// bone (other components) are ignored; unkeyed bones contribute identity.
+/// One-shot pose for tests: fresh buffers, freed by the caller.
+pub fn pose(
+    a: std.mem.Allocator,
+    doc: *const d.Document,
+    mesh: *const s.Mesh,
+    rig: *const rig_mod.Rig,
+    weights: []const geometry.Influence,
+    time: f64,
+) !Pose {
+    var out: ?Pose = null;
+    var scratch: [][4]f64 = &.{};
+    var accum: [][3]f32 = &.{};
+    errdefer {
+        if (out) |*p| p.deinit();
+        if (scratch.len != 0) a.free(scratch);
+        if (accum.len != 0) a.free(accum);
+    }
+    try poseInto(a, doc, mesh, rig, weights, time, &out, &scratch, &accum);
+    if (scratch.len != 0) a.free(scratch);
+    if (accum.len != 0) a.free(accum);
+    return out.?;
+}
+
+/// Transport and cache state. Owned by the UI loop; pure here for tests.
+pub const Player = struct {
+    a: std.mem.Allocator,
+    geometry_revision: u64 = 0,
+    animation_revision: u64 = 0,
+    rig: ?rig_mod.Rig = null,
+    weights: []geometry.Influence = &.{},
+    posed: ?Pose = null,
+    pose_time: f64 = std.math.nan(f64),
+    scratch: [][4]f64 = &.{},
+    accum: [][3]f32 = &.{},
+    playing: bool = false,
+    seconds: f64 = 0,
+
+    pub fn init(a: std.mem.Allocator) Player {
+        return .{ .a = a };
+    }
+
+    pub fn deinit(self: *Player) void {
+        self.dropPosed();
+        self.dropRig();
+        if (self.scratch.len != 0) self.a.free(self.scratch);
+        self.scratch = &.{};
+        if (self.accum.len != 0) self.a.free(self.accum);
+        self.accum = &.{};
+    }
+
+    /// Show the rest pose again: buffers are freed so nothing posed draws.
+    pub fn clearPose(self: *Player) void {
+        self.dropPosed();
+    }
+
+    fn dropPosed(self: *Player) void {
+        if (self.posed) |*p| p.deinit();
+        self.posed = null;
+        self.pose_time = std.math.nan(f64);
+    }
+
+    fn dropRig(self: *Player) void {
+        if (self.rig) |*r| r.deinit();
+        self.rig = null;
+        if (self.weights.len != 0) self.a.free(self.weights);
+        self.weights = &.{};
+    }
+
+    /// Control edits change the graph and the mesh, so rig, weights and posed
+    /// buffers all fall stale. Keeps the playhead (section 4).
+    pub fn invalidateControl(self: *Player) void {
+        self.playing = false;
+        self.dropPosed();
+        self.dropRig();
+    }
+
+    /// Animation edits only invalidate the pose; buffers are reused on the
+    /// next fill so editing while paused avoids per-edit allocations.
+    pub fn invalidateAnimation(self: *Player) void {
+        self.pose_time = std.math.nan(f64);
+    }
+
+    fn ensureRig(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, geometry_revision: u64) !void {
+        if (self.rig != null and self.geometry_revision == geometry_revision and self.weights.len == mesh.positions.len) return;
+        self.dropRig();
+        self.dropPosed();
+        self.rig = try rig_mod.derive(self.a, doc);
+        self.weights = try weightsAuto(self.a, mesh, &self.rig.?, doc);
+        self.geometry_revision = geometry_revision;
+        self.animation_revision = 0;
+        self.pose_time = std.math.nan(f64);
+    }
+
+    fn weightsAuto(a: std.mem.Allocator, mesh: *const s.Mesh, rig: *const rig_mod.Rig, doc: *const d.Document) ![]geometry.Influence {
+        return @import("rig_weights.zig").auto(a, mesh.positions, rig, doc);
+    }
+
+    /// Recompute (or reuse) the pose for the current clock time. Cache hits
+    /// require the same revisions and the same continuous frame time.
+    /// Returns null when nothing is keyed: the caller shows the base mesh.
+    pub fn poseAt(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, geometry_revision: u64, animation_revision: u64, seconds: f64) !?*const Pose {
+        if (doc.anim.data.track_count == 0) {
+            self.dropPosed();
+            return null;
+        }
+        try self.ensureRig(doc, mesh, geometry_revision);
+        self.animation_revision = animation_revision;
+        const clock = doc.anim.data.clock;
+        const time = try clock.trackTime(seconds);
+        if (self.posed == null or self.pose_time != time or self.animation_revision != animation_revision or self.geometry_revision != geometry_revision) {
+            try poseInto(self.a, doc, mesh, &self.rig.?, self.weights, time, &self.posed, &self.scratch, &self.accum);
+            self.pose_time = time;
+        }
+        return if (self.posed != null) &self.posed.? else null;
+    }
+};
+
+fn approx(expected: Vec3, actual: Vec3, tolerance: f32) bool {
+    for (expected, actual) |e, x| if (@abs(e - x) > tolerance) return false;
+    return true;
+}
+
+test "rest pose is the generated mesh exactly" {
+    const a = std.testing.allocator;
+    var doc = d.Document.figure();
+    doc.segments = 10;
+    doc.rings = 6;
+    doc.generation.cell_size = 0.12;
+    var mesh = try @import("generation.zig").generate(a, .{ .document = doc });
+    defer mesh.deinit(a);
+    var rig = try rig_mod.derive(a, &doc);
+    defer rig.deinit();
+    const weights = try @import("rig_weights.zig").auto(a, mesh.positions, &rig, &doc);
+    defer a.free(weights);
+    var result = try pose(a, &doc, &mesh, &rig, weights, 12);
+    defer result.deinit();
+    try std.testing.expectEqual(mesh.positions.len, result.positions.len);
+    for (mesh.positions, result.positions) |expected, actual| try std.testing.expectEqual(expected, actual);
+    // Weight rounding keeps positions exact but normals within float noise.
+    for (mesh.normals, result.normals) |expected, actual| {
+        for (expected, actual) |e, x| try std.testing.expectApproxEqAbs(e, x, 1e-5);
+    }
+}
+
+test "a single bone bends rigidly about its branch's parent-side joint" {
+    const a = std.testing.allocator;
+    var doc: d.Document = .{ .symmetry = false, .segments = 14, .rings = 8 };
+    const base = try doc.add(.{ 0, 0, 0 }, 0.2);
+    const tip = try doc.add(.{ 1, 0, 0 }, 0.2);
+    try doc.connect(base, tip);
+    var mesh = try @import("generation.zig").generate(a, .{ .document = doc });
+    defer mesh.deinit(a);
+    var rig = try rig_mod.derive(a, &doc);
+    defer rig.deinit();
+    const weights = try @import("rig_weights.zig").auto(a, mesh.positions, &rig, &doc);
+    defer a.free(weights);
+    _ = try doc.anim.data.setBendKey(.{ base, tip }, 1, .{ 0, 0, 0 });
+    _ = try doc.anim.data.setBendKey(.{ base, tip }, 2, .{ 0, std.math.pi / 2.0, 0 });
+    var result = try pose(a, &doc, &mesh, &rig, weights, 2.0);
+    defer result.deinit();
+    // Every vertex is its rigid transform about the base joint: (x, y, z) → (z, y, −x).
+    for (mesh.positions, result.positions, 0..) |source, actual, vi| {
+        const expected: Vec3 = .{ source[2], source[1], -source[0] };
+        if (!approx(expected, actual, 3e-2)) {
+            std.debug.print("RIGID FAIL vi={d} src={any} expect={any} got={any}\n", .{ vi, source, expected, actual });
+        }
+    }
+    for (mesh.positions, result.positions) |source, actual| {
+        const expected: Vec3 = .{ source[2], source[1], -source[0] };
+        try std.testing.expect(approx(expected, actual, 3e-2));
+    }
+    // Normals rotate the same way (within weight-rounding tolerance).
+    for (mesh.normals, result.normals) |source, actual| {
+        const expected: Vec3 = .{ source[2], source[1], -source[0] };
+        try std.testing.expect(approx(expected, actual, 3e-2));
+    }
+}
+
+test "a chain bend moves grandchildren with the parent about the same pivot" {
+    const a = std.testing.allocator;
+    var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 6 };
+    const a1 = try doc.add(.{ 0, 0, 0 }, 0.15);
+    const b1 = try doc.add(.{ 1, 0, 0 }, 0.15);
+    const c1 = try doc.add(.{ 2, 0, 0 }, 0.15);
+    try doc.connect(a1, b1);
+    try doc.connect(b1, c1);
+    var mesh = try @import("generation.zig").generate(a, .{ .document = doc });
+    defer mesh.deinit(a);
+    var rig = try rig_mod.derive(a, &doc);
+    defer rig.deinit();
+    try std.testing.expectEqual(@as(usize, 2), rig.boneCount());
+    const weights = try @import("rig_weights.zig").auto(a, mesh.positions, &rig, &doc);
+    defer a.free(weights);
+    _ = try doc.anim.data.setBendKey(.{ a1, b1 }, 1, .{ 0, standardBend(), 0 });
+    var result = try pose(a, &doc, &mesh, &rig, weights, 1.0);
+    defer result.deinit();
+    for (mesh.positions, result.positions) |source, actual| {
+        const expected: Vec3 = .{ source[2], source[1], -source[0] };
+        try std.testing.expect(approx(expected, actual, 3e-2));
+    }
+}
+
+fn standardBend() f32 {
+    return std.math.pi / 2.0;
+}
+
+test "the player caches by revisions and drops control state on edit" {
+    const a = std.testing.allocator;
+    var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 6 };
+    const base = try doc.add(.{ 0, 0, 0 }, 0.2);
+    const tip = try doc.add(.{ 1, 0, 0 }, 0.2);
+    try doc.connect(base, tip);
+    var mesh = try @import("generation.zig").generate(a, .{ .document = doc });
+    defer mesh.deinit(a);
+    var player = Player.init(a);
+    defer player.deinit();
+    _ = try doc.anim.data.setBendKey(.{ base, tip }, 1, .{ 0, 0, 0 });
+    _ = try doc.anim.data.setBendKey(.{ base, tip }, 2, .{ 0, standardBend(), 0 });
+    const first = try player.poseAt(&doc, &mesh, 7, 3, 1.0);
+    try std.testing.expect(player.rig != null);
+    const cached = try player.poseAt(&doc, &mesh, 7, 3, 1.0);
+    try std.testing.expect(cached == first);
+    _ = try player.poseAt(&doc, &mesh, 7, 3, 2.0);
+    try std.testing.expect(player.pose_time == 2.0);
+    player.invalidateControl();
+    try std.testing.expect(player.rig == null);
+    try std.testing.expect(player.posed == null);
+    _ = try player.poseAt(&doc, &mesh, 8, 3, 2.0);
+    try std.testing.expectEqual(@as(u64, 8), player.geometry_revision);
+}

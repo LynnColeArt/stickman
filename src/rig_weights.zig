@@ -10,6 +10,11 @@ const rigmod = @import("rig.zig");
 
 pub const max_influences: usize = 4;
 
+/// Falloff reach per bone: twice the branch radius so the generated surface
+/// itself (distance == radius from the spine) still carries a strong grip
+/// instead of the kernel's zero point.
+const reach_factor: f32 = 2;
+
 const Slot = struct { weight: f32 = 0, group: u32 = 0 };
 
 fn keepSlot(best: *[max_influences]Slot, weight: f32, group: u32) void {
@@ -32,7 +37,7 @@ pub fn auto(a: std.mem.Allocator, positions: []const g.Vec3, rig: *const rigmod.
     for (rig.bones, 0..) |bone, k| {
         const from = doc.index(bone.from).?;
         const to = doc.index(bone.to).?;
-        radii[k] = @max(doc.points[from].radius, doc.points[to].radius);
+        radii[k] = reach_factor * @max(doc.points[from].radius, doc.points[to].radius);
     }
     const best = try a.alloc([max_influences]Slot, positions.len);
     defer a.free(best);

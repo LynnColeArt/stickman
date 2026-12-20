@@ -92,14 +92,15 @@ needed for those tests.
   skeleton; smaller components stay rigid in v1. The single-root constraint of
   the glTF skin profile is the reason; revisiting costs nothing later.
 - Bone frames are full rigid rests, not translation-only. A bone's frame
-  origin sits at its child joint; X points along the branch (parent → child);
-  Z completes a right-handed frame against world +Y, with a
-  document-stable fallback for near-vertical branches recorded next to the
-  code; Y closes the right-handed triple. `rest_local` composes that child
-  frame into the parent's frame — orientation plus translation. The bend
-  eulers of section 7 are expressed in exactly this frame, and
-  `deform.worldTransforms` / `deform.evaluatePalette(parents, rest_local,
-  pose_delta)` consume it directly.
+  origin sits at the branch's parent-side joint — the pivot a bend swings, so
+  the elbow bends the forearm; X points along the branch (parent → child); Z
+  completes a right-handed frame against world +Y, with a document-stable
+  fallback for near-vertical branches recorded next to the code; Y closes the
+  right-handed triple. `rest_local` composes that child frame into the parent's
+  frame — orientation plus translation. The bend eulers of section 7 are
+  expressed in exactly this frame, and `deform.worldTransforms` /
+  `deform.evaluatePalette(parents, rest_local, pose_delta)` consume it
+  directly (deltas right-multiply `rest_local`).
 - Joint names are `b<point-id>` so `.stick.json`, glTF and test failures all
   refer to the same thing.
 - The rig is pure and recomputed only when the geometry revision changes

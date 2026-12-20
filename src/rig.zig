@@ -48,9 +48,10 @@ fn crossF(a: [3]f64, b: [3]f64) [3]f64 {
     return .{ a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
 }
 
-/// The rest frame of a branch: origin at the child joint, X from parent to
-/// child, Z a right-handed completion against world +Y, falling back to the
-/// cross with world Z for near-vertical branches (X within 1e-6 of ±Y).
+/// The rest frame of a branch: origin at the branch's parent-side joint (the
+/// pivot a bend swings), X from parent to child, Z a right-handed completion
+/// against world +Y, falling back to the cross with world Z for near-vertical
+/// branches (X within 1e-6 of ±Y).
 fn branchFrame(from_pos: Vec3, to_pos: Vec3) !m.Mat4 {
     var axis: [3]f64 = .{
         @as(f64, to_pos[0]) - @as(f64, from_pos[0]),
@@ -67,9 +68,9 @@ fn branchFrame(from_pos: Vec3, to_pos: Vec3) !m.Mat4 {
     for (&z) |*c| c.* /= zlen;
     const y = crossF(z, axis);
     return .{
-        .{ axis[0], y[0], z[0], @as(f64, to_pos[0]) },
-        .{ axis[1], y[1], z[1], @as(f64, to_pos[1]) },
-        .{ axis[2], y[2], z[2], @as(f64, to_pos[2]) },
+        .{ axis[0], y[0], z[0], @as(f64, from_pos[0]) },
+        .{ axis[1], y[1], z[1], @as(f64, from_pos[1]) },
+        .{ axis[2], y[2], z[2], @as(f64, from_pos[2]) },
         .{ 0, 0, 0, 1 },
     };
 }
