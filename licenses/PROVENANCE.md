@@ -32,3 +32,10 @@ This file records where and how component code was brought into the repo.
   `git -C ~/projects/cerebus log --oneline -3 -- src/frame_timeline.zig`.
 - The widget's ownership contract is unchanged: it does not own a clip, an
   edit history or a playback clock. The owning app provides those.
+
+## `vendor/scoundrill-geometry` bump for animation channels
+
+- Upstream `scoundrill-geometry` gained the animated interchange profile
+  (glTF animation channels: rotation on joint nodes, morph weights VEC4 on
+  the mesh node) at commit `9ec31f0`; `vendor/…/src/gltf.zig` is refreshed
+  to that source. Other vendor files are unchanged from the recorded base.

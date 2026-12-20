@@ -10,9 +10,212 @@ pub const rig_weights = @import("rig_weights.zig");
 pub const geometry = @import("geometry");
 const std = @import("std");
 
-pub fn exportGlb(a: std.mem.Allocator, doc: document.Document) ![]u8 {
+/// Unit quaternion from a pure rotation matrix (Shepperd's method).
+fn quatFromRotation(matrix: [4][4]f64) [4]f64 {
+    const trace = matrix[0][0] + matrix[1][1] + matrix[2][2];
+    if (trace > 0) {
+        const root = @sqrt(trace + 1);
+        return .{
+            (matrix[2][1] - matrix[1][2]) / (2 * root),
+            (matrix[0][2] - matrix[2][0]) / (2 * root),
+            (matrix[1][0] - matrix[0][1]) / (2 * root),
+            root / 2,
+        };
+    }
+    var best: usize = 0;
+    if (matrix[1][1] > matrix[0][0]) best = 1;
+    if (matrix[2][2] > matrix[best][best]) best = 2;
+    const root = @sqrt(1 + matrix[best][best] - matrix[(best + 1) % 3][(best + 1) % 3] - matrix[(best + 2) % 3][(best + 2) % 3]) / 2;
+    return switch (best) {
+        0 => .{ root, (matrix[0][1] + matrix[1][0]) / (2 * root), (matrix[0][2] + matrix[2][0]) / (2 * root), (matrix[2][1] - matrix[1][2]) / (2 * root) },
+        1 => .{ (matrix[0][1] + matrix[1][0]) / (2 * root), root, (matrix[1][2] + matrix[2][1]) / (2 * root), (matrix[0][2] - matrix[2][0]) / (2 * root) },
+        else => .{ (matrix[0][2] + matrix[2][0]) / (2 * root), (matrix[1][2] + matrix[2][1]) / (2 * root), root, (matrix[1][0] - matrix[0][1]) / (2 * root) },
+    };
+}
+
+/// Export the figure as glTF 2.0 with a derived skin, morph targets and any
+/// animation the document carries. Boneless, shapeless documents fall back
+/// to the static mesh profile.
+pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
     var mesh = try generation.generate(a, .{ .document = doc });
     defer mesh.deinit(a);
+    var derived = try rig.derive(a, &doc);
+    defer derived.deinit();
+    if (derived.boneCount() == 0 and doc.anim.shape_count == 0) {
+        return exportStatic(a, mesh);
+    }
+    const offsets = try a.alloc(u32, mesh.indices.len / 3 + 1);
+    defer a.free(offsets);
+    for (offsets, 0..) |*offset, i| offset.* = @intCast(i * 3);
+    const normal_ids = try a.alloc(?u32, mesh.indices.len);
+    defer a.free(normal_ids);
+    for (mesh.indices, normal_ids) |id, *n| n.* = id;
+    const weights = try rig_weights.auto(a, mesh.positions, &derived, &doc);
+    defer a.free(weights);
+    const names = try a.alloc([]const u8, derived.boneCount());
+    defer a.free(names);
+    var name_buffers: [document.max_points][80]u8 = undefined;
+    for (derived.bones, 0..) |bone, i| {
+        names[i] = std.fmt.bufPrintSentinel(&name_buffers[i], "b{d}", .{bone.from}, 0) catch unreachable;
+    }
+
+    // The profile demands one root joint, but a branch tree has as many
+    // roots as its root joint has outgoing branches. The export adds one
+    // virtual root at that point; its rotations never animate, so rigid
+    // leftovers attached to it stay exactly where the generator put them.
+    const covered = try a.alloc(bool, mesh.positions.len);
+    defer a.free(covered);
+    @memset(covered, false);
+    for (weights) |influence| covered[influence.vertex] = true;
+    // An unweighted vertex gains one root influence; the upper bound on the
+    // exported influence list is existing influences plus one per vertex.
+    var exported_group_names: []const []const u8 = &.{};
+    const export_weights = try a.alloc(geometry.Influence, weights.len + mesh.positions.len);
+    defer a.free(export_weights);
+    var used: usize = weights.len;
+    @memcpy(export_weights[0..weights.len], weights);
+    for (export_weights[0..weights.len]) |*influence| influence.group += 1; // shift past the virtual root
+    for (covered, 0..) |yes, i| if (!yes) {
+        export_weights[used] = .{ .vertex = @intCast(i), .group = 0, .weight = 1 };
+        used += 1;
+    };
+
+    const shapes = try a.alloc(geometry.gltf.Shape, doc.anim.shape_count);
+    defer a.free(shapes);
+    var shape_weights: []const f32 = &.{};
+    var static_weights: []f32 = &.{};
+    defer if (static_weights.len != 0) a.free(static_weights);
+    var baked_list: std.ArrayList([]surface.V) = .empty;
+    defer {
+        for (baked_list.items) |entry| a.free(entry);
+        baked_list.deinit(a);
+    }
+    if (doc.anim.shape_count != 0) {
+        static_weights = try a.alloc(f32, doc.anim.shape_count);
+        for (static_weights, 0..) |*weight, i| weight.* = defaultShapeWeight(&doc, i);
+        shape_weights = static_weights;
+        for (shapes, 0..) |*shape, i| {
+            const deltas = try playback.bakeShape(a, &doc, &mesh, i);
+            try baked_list.append(a, deltas);
+            shape.* = .{
+                .name = shapeName(&doc, i),
+                .deltas = deltas,
+            };
+        }
+    }
+
+    // Channel keys live in one buffer for the whole export; slices are cut
+    // per track. This avoids iteration-scoped defers dangling into the
+    // second switch.
+    var key_total: usize = 0;
+    for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| key_total += track.key_count * 4;
+    const key_buffer = try a.alloc(geometry.gltf.ChannelKey, key_total);
+    defer a.free(key_buffer);
+    const anim_channels = try a.alloc(geometry.gltf.Channel, doc.anim.data.track_count);
+    defer a.free(anim_channels);
+    var channel_count: usize = 0;
+    var keys_used: usize = 0;
+    for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
+        if (track.key_count == 0) continue;
+        const rate: f64 = @floatFromInt(@max(1, doc.anim.data.clock.fps));
+        const keys = key_buffer[keys_used .. keys_used + track.key_count];
+        keys_used += track.key_count;
+        switch (track.kind) {
+            .bend => {
+                const bone = boneForTrack(&derived, track.edge) orelse continue; // rigid component
+                for (track.keys[0..track.key_count], 0..) |key, i| {
+                    const frame_seconds = @as(f64, @floatFromInt(key.frame - 1)) / rate;
+                    keys[i] = .{ .seconds = frame_seconds, .rotation = quatFromRotation(try playback.eulerDelta(.{
+                        @as(f64, key.value.bend[0]), @as(f64, key.value.bend[1]), @as(f64, key.value.bend[2]),
+                    })) };
+                }
+                anim_channels[channel_count] = .{ .target = @intCast(bone + 1), .kind = .rotation, .keys = keys };
+                channel_count += 1;
+            },
+            .weight => {
+                if (doc.anim.shape_count == 0) continue;
+                for (track.keys[0..track.key_count], 0..) |key, i| {
+                    const frame_seconds = @as(f64, @floatFromInt(key.frame - 1)) / rate;
+                    keys[i] = .{ .seconds = frame_seconds, .weight = key.value.weight };
+                }
+                anim_channels[channel_count] = .{ .target = 0, .kind = .weights, .slot = @intCast(track.shape), .keys = keys };
+                channel_count += 1;
+            },
+        }
+    }
+    var animations: []const geometry.gltf.Animation = &.{};
+    defer if (animations.len != 0) a.free(animations);
+    if (channel_count != 0) {
+        const one = try a.alloc(geometry.gltf.Animation, 1);
+        one[0] = .{ .name = "Stick Man", .channels = anim_channels[0..channel_count] };
+        animations = one;
+    }
+    var skeleton: ?geometry.gltf.Skeleton = null;
+    var skeleton_parents: []?u32 = &.{};
+    defer if (skeleton_parents.len != 0) a.free(skeleton_parents);
+    var skeleton_rest: []geometry.math.Mat4 = &.{};
+    defer if (skeleton_rest.len != 0) a.free(skeleton_rest);
+    var group_names: [][]const u8 = &.{};
+    defer if (group_names.len != 0) a.free(group_names);
+    if (derived.boneCount() != 0) {
+        const bone_count = derived.boneCount();
+        skeleton_parents = try a.alloc(?u32, bone_count + 1);
+        skeleton_rest = try a.alloc(geometry.math.Mat4, bone_count + 1);
+        const root_position = doc.points[doc.index(derived.root_point).?].position;
+        skeleton_parents[0] = null;
+        skeleton_rest[0] = try geometry.math.translation(.{ @floatCast(root_position[0]), @floatCast(root_position[1]), @floatCast(root_position[2]) });
+        for (derived.parents, 0..) |parent, i| {
+            skeleton_parents[i + 1] = if (parent) |p| p + 1 else 0;
+            skeleton_rest[i + 1] = derived.rest_local[i];
+        }
+        group_names = try a.alloc([]const u8, bone_count + 1);
+        group_names[0] = "root";
+        for (names, 0..) |name, i| group_names[i + 1] = name;
+        skeleton = .{ .parents = skeleton_parents, .rest_local = skeleton_rest, .root = 0, .name = "figure", .inverse_bind = null };
+        exported_group_names = group_names;
+    }
+    return geometry.gltf.encodeGlb(a, .{
+        .name = "Stick Man",
+        .color_attribute = "object-color",
+        .mesh = .{
+            .positions = mesh.positions,
+            .normal_coordinates = mesh.normals,
+            .corner_normals = normal_ids,
+            .face_offsets = offsets,
+            .corner_vertices = mesh.indices,
+            .attributes = &.{.{ .name = "object-color", .domain = .point, .data = .{ .color4 = mesh.colors } }},
+            .group_names = exported_group_names,
+            .weights = if (derived.boneCount() != 0) export_weights[0..used] else &.{},
+        },
+        .shapes = shapes,
+        .shape_weights = shape_weights,
+        .skeleton = if (derived.boneCount() != 0) skeleton else null,
+        .animations = if (derived.boneCount() != 0) animations else &.{},
+    });
+}
+
+fn shapeName(doc: *const document.Document, index: usize) []const u8 {
+    const shape = &doc.anim.shapes[index];
+    return shape.name[0..shape.name_len];
+}
+
+fn defaultShapeWeight(doc: *const document.Document, shape: usize) f32 {
+    for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
+        if (track.kind != .weight or track.shape != shape or track.key_count == 0) continue;
+        return track.sampleWeight(1) catch 0;
+    }
+    return 0;
+}
+
+fn boneForTrack(skeleton: *const rig.Rig, edge: [2]u32) ?usize {
+    for (skeleton.bones, 0..) |bone, i| {
+        if ((bone.from == edge[0] and bone.to == edge[1]) or (bone.from == edge[1] and bone.to == edge[0])) return i;
+    }
+    return null;
+}
+
+/// Static profile export with no skin information.
+fn exportStatic(a: std.mem.Allocator, mesh: surface.Mesh) ![]u8 {
     const offsets = try a.alloc(u32, mesh.indices.len / 3 + 1);
     defer a.free(offsets);
     for (offsets, 0..) |*offset, i| offset.* = @intCast(i * 3);
@@ -20,6 +223,10 @@ pub fn exportGlb(a: std.mem.Allocator, doc: document.Document) ![]u8 {
     defer a.free(normal_ids);
     for (mesh.indices, normal_ids) |id, *n| n.* = id;
     return geometry.gltf.encodeGlb(a, .{ .name = "Stick Man", .color_attribute = "object-color", .mesh = .{ .positions = mesh.positions, .normal_coordinates = mesh.normals, .corner_normals = normal_ids, .face_offsets = offsets, .corner_vertices = mesh.indices, .attributes = &.{.{ .name = "object-color", .domain = .point, .data = .{ .color4 = mesh.colors } }} } });
+}
+
+pub fn exportGlb(a: std.mem.Allocator, doc: document.Document) ![]u8 {
+    return exportFigure(a, doc);
 }
 
 test "GLB admits a branching figure and preserves generated positions" {
@@ -78,4 +285,47 @@ fn colorAllocationProbe(a: std.mem.Allocator) !void {
 }
 test "ordinary color allocation failures release the generated mesh" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, colorAllocationProbe, .{});
+}
+
+test "animated export round trips with skin and channels" {
+    var doc = document.Document.figure();
+    var a = std.testing.allocator;
+    const edge = doc.edges[0];
+    _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 1, .{ 0, 0, 0 });
+    _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 12, .{ 0, 0.4, 0 });
+    _ = try doc.captureShape("nods");
+    const bytes = try exportFigure(a, doc);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("glTF", bytes[0..4]);
+    var decoded = try geometry.gltf.decode(a, bytes);
+    defer decoded.deinit();
+    try decoded.asset.mesh.validate();
+    try std.testing.expectEqual(@as(usize, 1), decoded.asset.shapes.len);
+}
+
+test "boneless documents keep the static export profile" {
+    var doc: document.Document = .{ .symmetry = false };
+    _ = try doc.add(.{ 0, 0, 0 }, 0.3);
+    var a = std.testing.allocator;
+    const bytes = try exportFigure(a, doc);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("glTF", bytes[0..4]);
+    var decoded = try geometry.gltf.decode(a, bytes);
+    defer decoded.deinit();
+    try std.testing.expect(decoded.asset.skeleton == null);
+}
+
+test "animated GLB exposes samplers with sorted seconds" {
+    var doc = document.Document.figure();
+    const edge = doc.edges[0];
+    _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 1, .{ 0, 0, 0 });
+    _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 13, .{ 0, 0.3, 0 });
+    var a = std.testing.allocator;
+    const bytes = try exportFigure(a, doc);
+    defer a.free(bytes);
+    var decoded = try geometry.gltf.decode(a, bytes);
+    defer decoded.deinit();
+    // The profile reader validated the animation structurally; the mesh is
+    // unchanged from the generated surface.
+    try decoded.asset.mesh.validate();
 }

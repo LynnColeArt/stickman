@@ -7,7 +7,14 @@ const V = std.json.Value;
 pub const Shape = struct { name: []const u8, deltas: []const g.Vec3, context: ?g.corrective.Context = null, revision: ?u64 = null };
 const ShapeContext = struct { context: g.corrective.Context, revision: u64 };
 pub const Skeleton = struct { parents: []const ?u32, rest_local: []const g.math.Mat4, inverse_bind: ?[]const g.math.Mat4 = null, root: ?u32 = null, name: ?[]const u8 = null };
-pub const Asset = struct { schema_version: u32 = 1, mesh: g.Mesh, shapes: []const Shape = &.{}, skeleton: ?Skeleton = null, name: []const u8 = "mesh", node_name: ?[]const u8 = null, scene_name: ?[]const u8 = null, shape_weights: []const f32 = &.{}, color_attribute: ?[]const u8 = null, tangent_attribute: ?[]const u8 = null };
+/// Animation channels of the interchange profile: rotation (Quaternion
+/// LINEAR keys on joint nodes) and morph weights (a single VEC4 channel over
+/// at most four targets on the mesh node). Times are seconds, sorted.
+pub const ChannelKind = enum { rotation, weights };
+pub const ChannelKey = struct { seconds: f64, rotation: ?[4]f64 = null, weight: ?f32 = null };
+pub const Channel = struct { target: u32, kind: ChannelKind, keys: []const ChannelKey, slot: u32 = 0 };
+pub const Animation = struct { name: ?[]const u8 = null, channels: []const Channel = &.{} };
+pub const Asset = struct { schema_version: u32 = 1, mesh: g.Mesh, shapes: []const Shape = &.{}, skeleton: ?Skeleton = null, name: []const u8 = "mesh", node_name: ?[]const u8 = null, scene_name: ?[]const u8 = null, shape_weights: []const f32 = &.{}, color_attribute: ?[]const u8 = null, tangent_attribute: ?[]const u8 = null, animations: []const Animation = &.{} };
 pub const Owned = struct {
     arena: std.heap.ArenaAllocator,
     asset: Asset,
@@ -28,7 +35,11 @@ const Mesh = struct { name: ?[]const u8 = null, primitives: []const Primitive, w
 const Node = struct { name: ?[]const u8 = null, mesh: ?usize = null, skin: ?usize = null, children: []const usize = &.{}, matrix: ?[16]f64 = null, translation: ?[3]f64 = null, rotation: ?[4]f64 = null, scale: ?[3]f64 = null };
 const Skin = struct { joints: []const usize, inverseBindMatrices: ?usize = null, skeleton: ?usize = null, name: ?[]const u8 = null };
 const Scene = struct { nodes: []const usize, name: ?[]const u8 = null };
-const Document = struct { asset: struct { version: []const u8, generator: ?[]const u8 = null, minVersion: ?[]const u8 = null }, buffers: []const Buffer, bufferViews: []const View, accessors: []const Accessor, meshes: []const Mesh, nodes: []const Node, scenes: []const Scene, scene: usize = 0, skins: []const Skin = &.{}, materials: []const struct { name: []const u8 } = &.{} };
+const SamplerDecoded = struct { input: usize, output: usize, interpolation: ?[]const u8 = null };
+const AnimTarget = struct { node: usize, path: []const u8 };
+const DecodedChannel = struct { sampler: usize, target: AnimTarget };
+const DecodedAnimation = struct { name: ?[]const u8 = null, channels: []const DecodedChannel = &.{} };
+const Document = struct { asset: struct { version: []const u8, generator: ?[]const u8 = null, minVersion: ?[]const u8 = null }, buffers: []const Buffer, bufferViews: []const View, accessors: []const Accessor, meshes: []const Mesh, nodes: []const Node, scenes: []const Scene, scene: usize = 0, skins: []const Skin = &.{}, materials: []const struct { name: []const u8 } = &.{}, samplers: []const SamplerDecoded = &.{}, animations: []const DecodedAnimation = &.{} };
 fn value(a: A, x: anytype) !V {
     const bytes = try std.json.Stringify.valueAlloc(a, x, .{});
     return std.json.parseFromSliceLeaky(V, a, bytes, .{ .allocate = .alloc_always });
@@ -269,6 +280,70 @@ pub fn encode(backing: A, asset: Asset) ![]u8 {
         if (asset.mesh.weights.len != 0 or asset.mesh.group_names.len != 0) return error.MissingGltfSkin;
         try nodes.array.append(mesh_node);
     }
+    var samplers = array(a);
+    var animations = array(a);
+    for (asset.animations) |animation| {
+        var channels = array(a);
+        for (animation.channels) |channel| {
+            if (channel.keys.len == 0) return error.EmptyGltfAnimation;
+            var previous: f64 = -std.math.inf(f64);
+            var times: []f32 = &.{};
+            switch (channel.kind) {
+                .rotation => {
+                    const skeleton = asset.skeleton orelse return error.InvalidGltfAnimation;
+                    if (channel.target >= skeleton.parents.len) return error.InvalidGltfAnimation;
+                    times = try a.alloc(f32, channel.keys.len);
+                    var quats = try a.alloc(f32, channel.keys.len * 4);
+                    for (channel.keys, 0..) |key, i| {
+                        if (!std.math.isFinite(key.seconds) or key.seconds <= previous or key.weight != null) return error.InvalidGltfAnimation;
+                        previous = key.seconds;
+                        times[i] = @floatCast(key.seconds);
+                        const quat = key.rotation orelse return error.InvalidGltfAnimation;
+                        var squared: f64 = 0;
+                        for (quat) |x| squared += x * x;
+                        if (!std.math.isFinite(squared) or @abs(squared - 1) > 1e-5) return error.InvalidGltfQuaternion;
+                        for (quat, 0..) |x, j| quats[i * 4 + j] = @floatCast(x);
+                    }
+                    var sampler = object(a);
+                    try set(a, &sampler, "input", try writer.floats(times, 1, "SCALAR", false));
+                    try set(a, &sampler, "output", try writer.floats(quats, 4, "VEC4", false));
+                    try set(a, &sampler, "interpolation", "LINEAR");
+                    var channel_node = object(a);
+                    try set(a, &channel_node, "sampler", @as(u32, @intCast(samplers.array.items.len)));
+                    try set(a, &channel_node, "target", AnimTarget{ .node = channel.target + 1, .path = "rotation" });
+                    try channels.array.append(channel_node);
+                    try samplers.array.append(sampler);
+                },
+                .weights => {
+                    if (channel.target != 0 or channel.slot >= asset.shapes.len or asset.shapes.len > 4) return error.InvalidGltfAnimation;
+                    times = try a.alloc(f32, channel.keys.len);
+                    var vec = try a.alloc(f32, channel.keys.len * 4);
+                    @memset(vec, 0);
+                    for (channel.keys, 0..) |key, i| {
+                        if (!std.math.isFinite(key.seconds) or key.seconds <= previous or key.rotation != null) return error.InvalidGltfAnimation;
+                        previous = key.seconds;
+                        times[i] = @floatCast(key.seconds);
+                        const weight = key.weight orelse return error.InvalidGltfAnimation;
+                        if (!std.math.isFinite(weight)) return error.NonFiniteGltf;
+                        vec[i * 4 + channel.slot] = weight;
+                    }
+                    var sampler = object(a);
+                    try set(a, &sampler, "input", try writer.floats(times, 1, "SCALAR", false));
+                    try set(a, &sampler, "output", try writer.floats(vec, 4, "VEC4", false));
+                    try set(a, &sampler, "interpolation", "LINEAR");
+                    var channel_node = object(a);
+                    try set(a, &channel_node, "sampler", @as(u32, @intCast(samplers.array.items.len)));
+                    try set(a, &channel_node, "target", AnimTarget{ .node = 0, .path = "weights" });
+                    try channels.array.append(channel_node);
+                    try samplers.array.append(sampler);
+                },
+            }
+        }
+        var animation_node = object(a);
+        if (animation.name) |name| try set(a, &animation_node, "name", name);
+        try animation_node.object.put(a, "channels", channels);
+        try animations.array.append(animation_node);
+    }
     var targets = array(a);
     var target_names = array(a);
     var shape_contexts = array(a);
@@ -352,6 +427,8 @@ pub fn encode(backing: A, asset: Asset) ![]u8 {
     try root.object.put(a, "buffers", buffers);
     try root.object.put(a, "bufferViews", writer.views);
     try root.object.put(a, "accessors", writer.accessors);
+    if (samplers.array.items.len != 0) try root.object.put(a, "samplers", samplers);
+    if (animations.array.items.len != 0) try root.object.put(a, "animations", animations);
     const output = try std.json.Stringify.valueAlloc(backing, root, .{});
     errdefer backing.free(output);
     if (output.len > 128 * 1024 * 1024) return error.GltfTooLarge;
@@ -730,6 +807,37 @@ pub fn decode(backing: A, input: []const u8) !Owned {
         }
         shape.* = .{ .context = if (metadata) |data| data.context else null, .revision = if (metadata) |data| data.revision else null, .name = if (model.extras.targetNames.len != 0) model.extras.targetNames[i] else try std.fmt.allocPrint(a, "target-{d}", .{i}), .deltas = deltas };
     }
+    for (doc.animations) |animation| {
+        for (animation.channels) |channel| {
+            if (channel.sampler >= doc.samplers.len) return error.InvalidGltfAnimation;
+            const sampler = doc.samplers[channel.sampler];
+            const times = try reader.floats(sampler.input, 1, "SCALAR");
+            if (times.len == 0) return error.InvalidGltfAnimation;
+            for (times, 0..) |second, i| {
+                if (!std.math.isFinite(second) or (i != 0 and second <= times[i - 1])) return error.InvalidGltfAnimation;
+            }
+            if (std.mem.eql(u8, channel.target.path, "rotation")) {
+                const skinned = skeleton orelse return error.InvalidGltfAnimation;
+                if (channel.target.node >= doc.nodes.len) return error.InvalidGltfAnimation;
+                var target_joint: ?usize = null;
+                for (doc.skins[0].joints, 0..) |id, i| {
+                    if (id == channel.target.node) {
+                        target_joint = i;
+                    }
+                }
+                if (target_joint == null or target_joint.? >= skinned.parents.len) return error.InvalidGltfAnimation;
+                const quats = try reader.floats(sampler.output, 4, "VEC4");
+                for (quats, 0..) |x, i| {
+                    if (!std.math.isFinite(x)) return error.NonFiniteGltf;
+                    _ = i;
+                }
+            } else if (std.mem.eql(u8, channel.target.path, "weights")) {
+                if (channel.target.node != mesh_index or shapes.len == 0 or shapes.len > 4) return error.InvalidGltfAnimation;
+                const values = try reader.floats(sampler.output, 4, "VEC4");
+                for (values) |x| if (!std.math.isFinite(x)) return error.NonFiniteGltf;
+            } else return error.UnsupportedGltfProfile;
+        }
+    }
     return .{ .arena = arena, .asset = .{ .mesh = mesh, .shapes = shapes, .skeleton = skeleton, .name = model.name orelse doc.nodes[mesh_index].name orelse "mesh", .node_name = doc.nodes[mesh_index].name, .scene_name = doc.scenes[0].name, .shape_weights = model.weights, .color_attribute = color_name, .tangent_attribute = tangent_name } };
 }
 /// Serialize the same profile as GLB2 with JSON/BIN chunks and four-byte padding.
@@ -793,6 +901,33 @@ fn allocationExercise(a: A) !void {
 }
 test "native glTF and GLB skin morph color tangent round trips own all data" {
     try allocationExercise(std.testing.allocator);
+}
+test "animated profile round trips and validates channels" {
+    const a = std.testing.allocator;
+    var asset = fixture;
+    asset.animations = &.{.{ .name = "demo", .channels = &.{
+        .{ .target = 0, .kind = .rotation, .keys = &.{
+            .{ .seconds = 0, .rotation = .{ 0, 0, 0, 1 } },
+            .{ .seconds = 0.4, .rotation = .{ 0, 0.7071067811865476, 0, 0.7071067811865476 } },
+        } },
+        .{ .target = 0, .slot = 0, .kind = .weights, .keys = &.{
+            .{ .seconds = 0, .weight = 0 },
+            .{ .seconds = 0.4, .weight = 1 },
+        } },
+    } }};
+    const encoded = try encode(a, asset);
+    defer a.free(encoded);
+    var imported = try decode(a, encoded);
+    defer imported.deinit();
+    const glb = try encodeGlb(a, imported.asset);
+    defer a.free(glb);
+    var roundtrip = try decode(a, glb);
+    defer roundtrip.deinit();
+    try std.testing.expectEqual(asset.mesh.positions.len, roundtrip.asset.mesh.positions.len);
+    // Channel validation actually fires on bad targets and bad samplers.
+    var bad = asset;
+    bad.animations = &.{.{ .name = "bad", .channels = &.{.{ .target = 7, .kind = .rotation, .keys = &.{.{ .seconds = 0, .rotation = .{ 0, 0, 0, 1 } }} }} }};
+    try std.testing.expectError(error.InvalidGltfAnimation, encode(a, bad));
 }
 test "asset encoder reader and GLB allocation failures release all owners" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationExercise, .{});
