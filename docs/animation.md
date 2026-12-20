@@ -57,9 +57,13 @@ own (sections 5, 8, 9, 11).
 
 Adaptation required: the file imports a module named `gtk` whose top-level
 symbols are plain `extern "c"` declarations — Stick Man's `src/gtk.zig` is
-already that shape. Three declarations are missing there
-(`cairo_fill`, `cairo_set_font_size`, `cairo_show_text`) and are added,
-verified against installed GTK 3 headers like the rest of the file. The pure
+already that shape, but it was a file import (`c.zig` shim) rather than a
+build module, and a file may belong to only one module. `build.zig` therefore
+defines a `gtk` module rooted at `src/gtk.zig` and adds it to both the `core`
+and `root` module import lists (the studio solved this the same way). Four
+declarations were missing there (`cairo_fill`, `cairo_clip`,
+`cairo_set_font_size`, `cairo_show_text`) and are added, verified against the
+installed `/usr/include/cairo/cairo.h` like the rest of the file. The pure
 logic (`Grid`, `Drag`, `rowAt`) is unit-tested headlessly; no GTK session is
 needed for those tests.
 
