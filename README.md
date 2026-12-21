@@ -2,7 +2,9 @@
 
 Stick Man is a 3D modeler for Linux and Apple silicon Macs. Build figures from points and branches. Pose a limb by dragging its joints, give it a broad shoulder or a pointed tip, then export the colored surface as a GLB mesh.
 
-Stick Man 0.3.0 lets you and a local MCP agent edit the same open model without saving between edits. Turn on **File → Share Live with MCP** to get started. [Live editing setup](#edit-alongside-the-agent)
+Stick Man 0.4.0 adds a full-width timeline, animated GLB export, object groups and compressed projects. You can animate a figure in the editor or through MCP.
+
+Stick Man lets you and a local MCP agent edit the same open model without saving between edits. Turn on **File → Share Live with MCP** to get started. [Live editing setup](#edit-alongside-the-agent)
 
 ## MCP gallery
 
@@ -17,6 +19,16 @@ These models were built, colored, and rendered through the MCP server. Click a p
 | :---: | :---: | :---: |
 | [![Jade teapot with gold inlay beside a steaming cup](assets/gallery/kettle-for-two.png)](assets/gallery/kettle-for-two.png) | [![A twisting bonsai with green foliage and peach blossoms under an amber moon](assets/gallery/midnight-bonsai.png)](assets/gallery/midnight-bonsai.png) | [![Retro cream and red rocket with a golden flame among stars](assets/gallery/pocket-rocket.png)](assets/gallery/pocket-rocket.png) |
 | [Editable model](examples/gallery/kettle-for-two.stick.json) | [Editable model](examples/gallery/midnight-bonsai.stick.json) | [Editable model](examples/gallery/pocket-rocket.stick.json) |
+
+## Animation gallery
+
+Open an editable project and press Play to see the motion. Move the playhead to another frame and pose the figure to add a key. The orange bar selects the range for animated GLB export. To regenerate all three examples, run `stick-man --anim-demo DIR`.
+
+| Walking Stickman | Swimming Fish | Swaying Tree |
+| :---: | :---: | :---: |
+| [![A stick figure mid-stride with swung arms and open legs](assets/gallery/stickman-walking.png)](assets/gallery/stickman-walking.png) | [![A fish with a raised dorsal fin at mid-wave](assets/gallery/fish-swimming.png)](assets/gallery/fish-swimming.png) | [![A young tree bending in the wind](assets/gallery/tree-swaying.png)](assets/gallery/tree-swaying.png) |
+| [Editable model](examples/gallery/stickman-walking.stick.json) | [Editable model](examples/gallery/fish-swimming.stick.json) | [Editable model](examples/gallery/tree-swaying.stick.json) |
+| [Animated GLB](examples/gallery/stickman-walking.glb) | [Animated GLB](examples/gallery/fish-swimming.glb) | [Animated GLB](examples/gallery/tree-swaying.glb) |
 
 ## Run on Linux
 
@@ -41,11 +53,11 @@ sudo apt install stick-man
 stick-man
 ```
 
-The package is `0.3.0-1`. You can also open **Stick Man** from the desktop application menu. Example projects are in `/usr/share/stick-man/examples`.
+You can also open **Stick Man** from the desktop application menu. Example projects are in `/usr/share/stick-man/examples`.
 
 ### Linux x86-64 archive
 
-Download `stick-man-0.3.0-linux-x86_64.tar.gz` and `SHA256SUMS`. Verify the archive before extracting it. The executable uses the system GTK 3 and Cairo libraries. [Stick Man v0.3.0 release](https://github.com/LynnColeArt/stickman/releases/tag/v0.3.0)
+Download `stick-man-0.4.0-linux-x86_64.tar.gz` and `SHA256SUMS`. Verify the archive before extracting it. The executable uses the system GTK 3, Cairo and Zstandard libraries. [Stick Man v0.4.0 release](https://github.com/LynnColeArt/stickman/releases/tag/v0.4.0)
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
@@ -72,18 +84,18 @@ Stick Man requires an Apple silicon Mac running macOS 26 Tahoe or later. The Fil
 
 ### Apple silicon ZIP
 
-Download `stick-man-0.3.0-macos-arm64.zip` and `SHA256SUMS-macos`. In the download directory, verify the ZIP and install the runtime libraries with Homebrew. [Stick Man v0.3.0 release](https://github.com/LynnColeArt/stickman/releases/tag/v0.3.0)
+Download `stick-man-0.4.0-macos-arm64.zip` and `SHA256SUMS-macos`. In the download directory, verify the ZIP and install the runtime libraries with Homebrew. [Stick Man v0.4.0 release](https://github.com/LynnColeArt/stickman/releases/tag/v0.4.0)
 
 ```sh
 shasum -a 256 -c SHA256SUMS-macos
-brew install gtk+3 librsvg shared-mime-info
+brew install gtk+3 librsvg shared-mime-info zstd
 ```
 
 Extract the ZIP and open **Stick Man.app**. The app is ad hoc signed and has no Apple notarization. [Apple’s first-launch guidance](https://support.apple.com/en-us/102445)
 
 ### Homebrew
 
-The formula builds Stick Man 0.3.0 from the release source archive with Zig 0.16.0 and installs its runtime dependencies. For an existing installation, run `brew update && brew upgrade lynncoleart/tools/stick-man`. [Lynn Cole Art tap](https://github.com/LynnColeArt/homebrew-tools)
+The formula builds Stick Man from the release source archive with Zig 0.16.0 and installs its runtime dependencies. For an existing installation, run `brew update && brew upgrade lynncoleart/tools/stick-man`. [Lynn Cole Art tap](https://github.com/LynnColeArt/homebrew-tools)
 
 ```sh
 brew install lynncoleart/tools/stick-man
@@ -100,10 +112,10 @@ To package a source checkout on Apple silicon, install Zig **0.16.0**, `pkgconf`
 
 ![Stick Man’s viewport with two colored objects, height and width handles on the selected point, and the Point inspector](assets/editor.png)
 
-1. Click **Add isolated point** to place the first joint. Press **E** to extend a limb or **B** to grow a branch. To try an existing model, choose **File → Open** and select [the example figure](examples/figure.stick.json).
+1. Start with the point in the viewport. Click **Create isolated point** to add another object. Press **E** to extend a limb or **B** to grow a branch. To try an existing model, choose **File → Open** and select [the example figure](examples/figure.stick.json).
 2. Drag a joint to pose it. Use the **Point** inspector to set its width, height and depth in meters. In the viewport, the purple diamonds adjust height, the green squares adjust width, and the blue squares adjust depth. For a pointed tip, make the last joint smaller than its neighbor.
 3. Drag the shaded body to move the whole connected figure. On a thin limb, **Shift-drag** any point or branch to pick up the whole figure. Add another isolated point to start a separate object.
-4. Choose **File → Save** to keep an editable `.stick.json` project. Choose **File → Export GLB** to write the surface mesh with its vertex colors.
+4. Choose **File → Save** to keep an editable, compressed `.stick` project. Use **Save As** with a `.stick.json` filename for plain JSON. Choose **File → Export GLB** to write the surface mesh with its vertex colors.
 
 ### Viewport controls
 
@@ -136,7 +148,7 @@ For APT or Homebrew installations, use `stick-man` on your PATH and point it at 
 
 ## MCP server
 
-Stick Man includes a local stdio MCP server for creating and editing `.stick.json` models, rendering PNG previews, and exporting GLB meshes. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) to run it. The Linux and macOS archives use the included executable. A source checkout uses the build described above.
+Stick Man includes a local stdio MCP server for creating and editing `.stick` and `.stick.json` models, rendering PNG previews, and exporting GLB meshes. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) to run it. The Linux and macOS archives use the included executable. A source checkout uses the build described above.
 
 Add this entry to an MCP client's server configuration. Use absolute paths to the server script and an existing workspace directory.
 
@@ -165,6 +177,10 @@ Use `--binary /path/to/stick-man` to select a different build that includes MCP 
 | `edit_model` | Apply an ordered batch using the latest revision returned for that project |
 | `render_preview` | Save a PNG and return the image inline |
 | `export_glb` | Save a GLB with vertex colors |
+| `new_project` | Start a new project in a shared editor |
+| `open_project` | Open an existing project in a shared editor |
+| `save_project` | Save the current shared project |
+| `save_project_as` | Save to a new path or convert between project formats |
 | `list_live_models` | Find documents that the editor is sharing |
 | `wait_for_model_change` | Wait for a newer revision of a shared document |
 

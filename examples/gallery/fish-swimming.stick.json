@@ -123,6 +123,7 @@
       "first": 1,
       "last": 10
     },
+    "export_full": true,
     "shapes": [],
     "tracks": [
       {
