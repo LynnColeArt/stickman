@@ -1,10 +1,12 @@
 # Stick Man
 
-Stick Man is a 3D modeler for Linux and Apple silicon Macs. Build figures from points and branches. Pose a limb by dragging its joints, give it a broad shoulder or a pointed tip, then export the colored surface as a GLB mesh.
+Stick Man is a 3D modeler and animation editor for Linux and Apple silicon Macs. Build a figure from points and branches, pose it on the timeline, and export an animated GLB.
 
-Stick Man 0.4.0 adds a full-width timeline, animated GLB export, object groups and compressed projects. You can animate a figure in the editor or through MCP.
+[![Milo tips his top hat under the moon at frame 63, with the Point inspector on the right and the full timeline below](assets/timeline.png)](assets/timeline.png)
 
-Stick Man lets you and a local MCP agent edit the same open model without saving between edits. Turn on **File → Share Live with MCP** to get started. [Live editing setup](#edit-alongside-the-agent)
+*The gold diamonds mark keyframes. The orange bar sets the export range, here from frame 1 to 97.*
+
+Stick Man 0.4.0 adds a full-width timeline, animated GLB export, object groups and compressed projects. To work alongside a local MCP agent in the same editor, turn on **File → Share Live with MCP**. [Live editing setup](#edit-alongside-the-agent)
 
 ## MCP gallery
 
@@ -110,7 +112,7 @@ To package a source checkout on Apple silicon, install Zig **0.16.0**, `pkgconf`
 
 ## Make a figure
 
-![Stick Man’s viewport with two colored objects, height and width handles on the selected point, and the Point inspector](assets/editor.png)
+[![Milo before animation, with control points along his limbs, tail and cane and a point selected on his head](assets/editor.png)](assets/editor.png)
 
 1. Start with the point in the viewport. Click **Create isolated point** to add another object. Press **E** to extend a limb or **B** to grow a branch. To try an existing model, choose **File → Open** and select [the example figure](examples/figure.stick.json).
 2. Drag a joint to pose it. Use the **Point** inspector to set its width, height and depth in meters. In the viewport, the purple diamonds adjust height, the green squares adjust width, and the blue squares adjust depth. For a pointed tip, make the last joint smaller than its neighbor.
