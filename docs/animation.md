@@ -237,12 +237,15 @@ between authored keys for quaternion playback. The loop range is editor
 state. See the [interchange gate](animation-studio.md#phase-2--animated-glb-interchange)
 for the export subset and Blender verification.
 
-## 12. File format: `Disk` version 7
+## 12. Project file compatibility
 
-- `version: 7`. The optional key `animation` carries everything; a file with
-  no `animation` key (all v6 files) decodes to a static document with default
-  clock and no tracks, exactly as today.
-- Shape of the new key:
+- Projects with default animation state save as v6, which Stick Man 0.3.0
+  can open. This includes projects using Fused surfaces and custom colors or
+  blends. An older v7 file with default animation state also saves as v6.
+- Projects with tracks, captured shapes, a root override, a loop, or a
+  nondefault frame rate save as v7. Removing all of that state returns the
+  project to v6 on the next save. Stick Man reads both versions.
+- The v7 animation block:
 
 ```json
 "animation": {
@@ -355,9 +358,10 @@ asset — over the document seam, without touching a single vertex.
 - `playback`: rest frame equals the generated mesh exactly; single-bone bend
   equals a rigid rotation of that bone's assigned surface; mid-document-edit
   pause preserves playhead and state.
-- Format: v7 roundtrip with and without `animation`, v6 decode unchanged,
-  version 8 now the unsupported sentinel (updated from the existing v7 test),
-  `History` roundtrip with animation edits.
+- Format: static v7 projects save as v6 with their control data intact.
+  Animated v7 projects retain their settings and tracks through save/reopen
+  and history. MCP integration inspects, edits, renders and exports both
+  versions.
 - GLB: animated encode/decode roundtrip in geometry's test suite, independent
   Khronos validation of generated demos, and analytic playback checks in Blender
   for a two-joint rig and two staggered morph tracks.

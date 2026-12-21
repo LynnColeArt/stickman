@@ -22,6 +22,10 @@ async def check(workspace: Path) -> None:
     legacy = workspace / "legacy.stick.json"
     shutil.copyfile(ROOT / "examples" / "figure.stick.json", legacy)
     before = legacy.read_bytes()
+    animated = workspace / "animated.stick.json"
+    shutil.copyfile(ROOT / "examples" / "gallery" / "fish-swimming.stick.json", animated)
+    animated_before = animated.read_bytes()
+    animation = json.loads(animated_before)["animation"]
     server = StdioServerParameters(command="uv", args=[
         "run", str(ROOT / "tools" / "stick-man-mcp.py"), "--workspace", str(workspace),
     ], env={"DISPLAY": "", "WAYLAND_DISPLAY": ""})
@@ -63,6 +67,7 @@ async def check(workspace: Path) -> None:
         ])
         original_revision = created.structuredContent["revision"]
         assert created.structuredContent["model"]["next_id"] == 4
+        assert created.structuredContent["model"]["version"] == 6
         await call("create_model", "already exists", path=path)
         await call("create_model", "workspace-relative", path="../outside.stick.json")
         file = workspace / path
@@ -83,6 +88,7 @@ async def check(workspace: Path) -> None:
             {"op": "update_point", "id": 5, "size": [0.14, 0.14, 0.9], "negative": True},
         ])
         model = updated.structuredContent["model"]
+        assert model["version"] == 6 and "animation" not in model
         assert [point["id"] for point in model["points"]] == [1, 2, 4, 5]
         assert model["points"][-1]["negative"] and model["generation"]["mode"] == "fused"
         await call("edit_model", "project has changed", path=path, revision=original_revision, operations=[])
@@ -105,6 +111,28 @@ async def check(workspace: Path) -> None:
         assert (workspace / "model.glb").read_bytes() == glb
         await call("export_glb", path=path, output="model.glb", overwrite=True)
         assert (workspace / "model.glb").read_bytes() == glb
+
+        inspected = (await call("inspect_model", path=animated.name)).structuredContent
+        assert inspected["model"]["version"] == 7
+        assert inspected["model"]["animation"] == animation
+        assert animated.read_bytes() == animated_before
+        updated = (await call("edit_model", path=animated.name, revision=inspected["revision"], operations=[
+            {"op": "set_object_color", "id": 1, "rgb": [0.25, 0.5, 0.75]},
+        ])).structuredContent
+        assert updated["revision"] != inspected["revision"]
+        saved = json.loads(animated.read_bytes())
+        assert saved == updated["model"]
+        assert saved["version"] == 7 and saved["animation"] == animation
+        assert saved["points"][0]["color"] == [0.25, 0.5, 0.75]
+        reopened = (await call("inspect_model", path=animated.name)).structuredContent
+        assert reopened == updated
+        await call("render_preview", path=animated.name, output="animated.png")
+        assert (workspace / "animated.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        await call("export_glb", path=animated.name, output="animated.glb")
+        glb = (workspace / "animated.glb").read_bytes()
+        chunk_len = struct.unpack_from("<I", glb, 12)[0]
+        asset = json.loads(glb[20:20 + chunk_len])
+        assert asset["animations"][0]["channels"] and asset["animations"][0]["samplers"]
 
 
 if __name__ == "__main__":

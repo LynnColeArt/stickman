@@ -142,7 +142,7 @@ fn freeAnimDiskOwned(a: std.mem.Allocator, owned: *AnimDiskOwned) void {
     a.free(owned.disk.tracks);
 }
 
-pub const Disk = struct { version: u32 = 7, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const Edge, animation: ?AnimDisk = null };
+pub const Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const Edge, animation: ?AnimDisk = null };
 pub const Document = struct {
     points: [max_points]Point = undefined,
     edges: [max_edges]Edge = undefined,
@@ -773,9 +773,19 @@ pub const Document = struct {
     }
     pub fn encode(self: *const Document, a: std.mem.Allocator) ![]u8 {
         try self.validate();
-        var maybe = try self.animDiskOwned(a);
-        defer if (maybe) |*owned| freeAnimDiskOwned(a, owned);
-        return std.json.Stringify.valueAlloc(a, Disk{ .next_id = self.next_id, .symmetry = self.symmetry, .segments = self.segments, .rings = self.rings, .generation = self.generation, .points = self.pointSlice(), .edges = self.edgeSlice(), .animation = if (maybe) |owned| owned.disk else null }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+        var animation = try self.animDiskOwned(a);
+        defer if (animation) |*owned| freeAnimDiskOwned(a, owned);
+        return std.json.Stringify.valueAlloc(a, Disk{
+            .version = if (animation == null) 6 else 7,
+            .next_id = self.next_id,
+            .symmetry = self.symmetry,
+            .segments = self.segments,
+            .rings = self.rings,
+            .generation = self.generation,
+            .points = self.pointSlice(),
+            .edges = self.edgeSlice(),
+            .animation = if (animation) |owned| owned.disk else null,
+        }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
     }
 
     /// Serialized animation, allocations owned together; null when the state
@@ -1500,16 +1510,59 @@ test "animation rides the project file and history" {
     try std.testing.expectEqual(@as(usize, 2), doc.anim.data.tracks[0].key_count);
 }
 
-test "a default document saves as version 7 without the animation key" {
+test "a static version 7 project saves as version 6 without losing controls" {
     const a = std.testing.allocator;
-    var doc = Document.figure();
+    const previous =
+        \\{
+        \\  "version":7,"next_id":3,"symmetry":false,"segments":16,"rings":12,
+        \\  "generation":{"mode":"fused","refine":false},
+        \\  "points":[
+        \\    {"id":1,"position":[0,0,0],"radius":0.3,"color":[0.1,0.2,0.3],"blend":0.2},
+        \\    {"id":2,"position":[0,1,0],"radius":0.2}
+        \\  ],
+        \\  "edges":[{"a":1,"b":2,"depth_scale":1.3,"blend":0.1}]
+        \\}
+    ;
+    const doc = try Document.decode(a, previous);
     const bytes = try doc.encode(a);
     defer a.free(bytes);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"animation\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"version\": 7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"version\": 6") != null);
     const reopened = try Document.decode(a, bytes);
-    try std.testing.expectEqual(@as(usize, 0), reopened.anim.data.track_count);
-    try std.testing.expectEqual(@as(u32, 30), reopened.anim.data.clock.fps);
+    try std.testing.expect(doc.eql(&reopened));
+}
+
+test "each kind of animation state independently requires version 7" {
+    const a = std.testing.allocator;
+    const State = enum { bend, shape, fps, loop, root };
+    for (std.enums.values(State)) |state| {
+        var doc = Document.figure();
+        const edge = doc.edges[0];
+        switch (state) {
+            .bend => _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 10, .{ 0, 0, 0.5 }),
+            .shape => {
+                _ = try doc.captureShape("target");
+                // Retain the captured target with no keyed weights.
+                doc.anim.data.tracks[0] = .{ .kind = .bend };
+                doc.anim.data.track_count = 0;
+                doc.anim.data.fixup();
+            },
+            .fps => doc.anim.data.clock.fps = 24,
+            .loop => doc.anim.data.clock.loop = .{ .first = 1, .last = 12 },
+            .root => doc.anim.data.root = edge.a,
+        }
+        const bytes = try doc.encode(a);
+        defer a.free(bytes);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "\"version\": 7") != null);
+        const reopened = try Document.decode(a, bytes);
+        try std.testing.expect(doc.eql(&reopened));
+
+        doc.anim = .{};
+        const static = try doc.encode(a);
+        defer a.free(static);
+        try std.testing.expect(std.mem.indexOf(u8, static, "\"version\": 6") != null);
+        try std.testing.expect(std.mem.indexOf(u8, static, "\"animation\"") == null);
+    }
 }
 
 test "shapes roundtrip with digest verification" {

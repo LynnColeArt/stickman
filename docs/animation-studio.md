@@ -2,7 +2,7 @@
 
 Status: work in progress. This is a delivery roadmap, not a declaration that
 the existing prototype meets all acceptance criteria. The architectural
-baseline is [animation.md](animation.md); the existing format is v7.
+baseline is [animation.md](animation.md), including v6 and v7 compatibility.
 
 ## Goal
 
