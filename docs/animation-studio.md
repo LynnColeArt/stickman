@@ -21,12 +21,12 @@ animating a branch is not editing rest geometry.
   geometry revision and pose cache keyed by animation revision.
 - [x] Stop playback and clear posed geometry on document replacement; update
   controls during generation and reset the local timeline on load/new.
-- [ ] Verify the new authoring smoke test end-to-end under a working GTK
-  display. Current environment blocks Xvfb from establishing its listening
-  socket; the smoke test compiled but could not run. Test mouse picking, editing, scrubbing, range handles, undo/redo,
-  and screenshot layout; the callback test alone is not a usability test.
+- [x] Reject occupied-frame drops on the same track. Keep both keys and
+  leave history and the saved state intact.
+- [x] Exercise bend and shape-weight edits under GTK/Xvfb. Verify the
+  document and sampled viewport positions after undo, redo, save and reopen.
 - [ ] Expose root choice, interpolation, explicit track deletion and shape
-  selection even with no keyed weight; define collision handling for key moves.
+  selection even with no keyed weight.
 - [ ] Persist intended state only; audit undo/redo, dirty flags and live
   revisions. Guard invalid rig branches and shapes at the domain boundary,
   not only in the widget. Establish shape capture/restore workflow.

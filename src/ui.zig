@@ -9,7 +9,9 @@ const D = core.document.Document;
 const Slider = @import("slider.zig").Slider;
 const Property = @import("slider.zig").Property;
 const is_macos = @import("builtin").os.tag == .macos;
-const Tab = enum(c_int) { point, branch, surface };
+const Tab = enum(c_int) { point, branch, surface, animation };
+const inspector_min_width = 340;
+const animation_inspector_min_width = 600;
 pub var app: *App = undefined;
 pub const App = struct {
     a: std.mem.Allocator,
@@ -310,6 +312,18 @@ fn rebuild() !void {
     app.mesh = mesh;
     refresh();
 }
+fn refreshAnimationEdit() void {
+    // Animation-only edits reuse the surface and resample any visible pose.
+    app.animation_revision += 1;
+    if (app.player.playing or app.player.posed != null) {
+        _ = app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds) catch |err| {
+            app.player.clearPose();
+            report(err);
+        };
+    }
+    refresh();
+}
+
 pub fn commit(before: D) void {
     if (app.doc.eql(&before)) {
         refresh();
@@ -330,12 +344,7 @@ pub fn commit(before: D) void {
             return;
         };
     } else {
-        // Animation-only commit: no generation queue, no weight invalidation.
-        app.animation_revision += 1;
-        if (app.player.playing or app.player.posed != null) {
-            _ = app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds) catch null;
-        }
-        refresh();
+        refreshAnimationEdit();
     }
     if (app.drag != .slider) {
         app.history.record(&before);
@@ -1030,25 +1039,24 @@ fn deleteClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
 fn undoClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     cancelActive();
     const before = app.doc;
-    if (app.history.undo(&app.doc)) {
-        if (app.doc.controlEql(&before)) {
-            app.animation_revision += 1;
-            refresh();
-        } else rebuild() catch |err| report(err);
-    }
+    if (app.history.undo(&app.doc)) refreshHistoryEdit(&before);
 }
 fn redoClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     cancelActive();
     const before = app.doc;
-    if (app.history.redo(&app.doc)) {
-        if (app.doc.controlEql(&before)) {
-            app.animation_revision += 1;
-            refresh();
-        } else rebuild() catch |err| report(err);
+    if (app.history.redo(&app.doc)) refreshHistoryEdit(&before);
+}
+fn refreshHistoryEdit(before: *const D) void {
+    if (!app.doc.controlEql(before)) {
+        rebuild() catch |err| report(err);
+        return;
     }
+    refreshAnimationEdit();
+    anim_ui.refreshSelectedSample();
 }
 fn cancelActive() void {
     if (app.drag != .none) cancelDrag();
+    anim_ui.cancelDrag();
 }
 fn resetCamera(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     app.camera = .{};
@@ -1553,6 +1561,11 @@ fn surfaceInspector() void {
     _ = button(app.structure_actions, "Make positive", &addStructure);
     _ = button(app.structure_actions, "Make negative", &cutStructure);
 }
+fn inspectorPageChanged(_: ?*c.GtkWidget, _: ?*c.GtkWidget, page_index: c_uint, data: ?*anyopaque) callconv(.c) void {
+    const panel: ?*c.GtkWidget = @ptrCast(@alignCast(data));
+    const width: c_int = if (page_index == @intFromEnum(Tab.animation)) animation_inspector_min_width else inspector_min_width;
+    c.gtk_widget_set_size_request(panel, width, -1);
+}
 fn create(window: ?*c.GtkWidget) void {
     app.window = window;
     const night = nightPreference();
@@ -1584,7 +1597,7 @@ fn create(window: ?*c.GtkWidget) void {
     const panel = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
     c.gtk_widget_set_name(panel, "inspector");
     c.gtk_widget_set_hexpand(panel, 0);
-    c.gtk_widget_set_size_request(panel, 340, -1);
+    c.gtk_widget_set_size_request(panel, inspector_min_width, -1);
     pack(body, panel, false);
     const title = label("Inspector");
     c.gtk_widget_set_name(title, "inspector-title");
@@ -1598,6 +1611,7 @@ fn create(window: ?*c.GtkWidget) void {
     branchInspector();
     surfaceInspector();
     anim_ui.createPanel();
+    _ = c.g_signal_connect_data(app.inspector, "switch-page", @ptrCast(&inspectorPageChanged), panel, null, 0);
     app.status = label("Blank canvas — Add isolated point to begin");
     c.gtk_widget_set_name(app.status, "status-bar");
     pack(root, app.status, false);
@@ -1831,7 +1845,10 @@ fn smokeActions() !void {
 /// callback, so g_timeout events would not fire on their own.
 fn playbackSmoke() !void {
     if (app.panel == null) return error.AnimPanelMissing;
-    const figure = D.figure();
+    var figure: D = .{ .symmetry = false, .segments = 12, .rings = 8 };
+    const base = try figure.add(.{ 0, 0, 0 }, 0.2);
+    const tip = try figure.add(.{ 0, 0.75, 0 }, 0.16);
+    try figure.connect(base, tip);
     const bytes = try figure.encode(app.a);
     defer app.a.free(bytes);
     const project = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "animation-authoring.stick.json" });
@@ -1839,8 +1856,57 @@ fn playbackSmoke() !void {
     try atomicWrite(app.a, app.io, project, bytes);
     try loadAt(project);
     try waitSurface();
-    c.gtk_notebook_set_current_page(app.inspector, 3);
+    showTab(.animation);
     try anim_ui.smokeAuthoring();
+    const authored = app.doc;
+    try saveAt(project);
+    const animation_revision = app.animation_revision;
+    const undo_count = app.history.undo_count;
+    try anim_ui.smokeDragKey(0, 1, 12);
+    try anim_ui.smokeDragKey(1, 1, 6);
+    if (!app.doc.eql(&authored) or !equalSaved() or app.animation_revision != animation_revision or
+        app.history.undo_count != undo_count) return error.AnimCollisionChangedProject;
+
+    try anim_ui.smokeDragKey(0, 12, 13);
+    const moved = app.doc.anim.data.track(0) orelse return error.SmokeTrackMissing;
+    if (moved.findKey(12) != null or moved.findKey(13) == null or app.doc.anim.data.clock.end != 13) return error.AnimUnoccupiedDropFailed;
+    undoClicked(null, null);
+    if (!app.doc.eql(&authored) or !equalSaved()) return error.AnimMoveUndoFailed;
+
+    const geometry_revision = app.revision;
+    const sample_frame = 6;
+    anim_ui.setPlayheadFrame(sample_frame);
+    const original_pose = try app.a.dupe(core.surface.V, try animationSmokePositions());
+    defer app.a.free(original_pose);
+
+    try anim_ui.smokeEditKey(0, 12, "60");
+    const bent = app.doc;
+    const bend = bent.anim.data.tracks[0].keys[1];
+    try std.testing.expectApproxEqAbs(@as(f32, std.math.pi / 3.0), bend.value.bend[2], 1e-5);
+    anim_ui.setPlayheadFrame(sample_frame);
+    const bent_pose = try app.a.dupe(core.surface.V, try animationSmokePositions());
+    defer app.a.free(bent_pose);
+    if (std.mem.eql(u8, std.mem.sliceAsBytes(original_pose), std.mem.sliceAsBytes(bent_pose))) return error.AnimBendPoseUnchanged;
+
+    try anim_ui.smokeEditKey(1, sample_frame, "0.25");
+    const edited = app.doc;
+    const weight = edited.anim.data.tracks[1].keys[1];
+    try std.testing.expectEqual(@as(f32, 0.25), weight.value.weight);
+    const edited_pose = try app.a.dupe(core.surface.V, try animationSmokePositions());
+    defer app.a.free(edited_pose);
+    if (std.mem.eql(u8, std.mem.sliceAsBytes(bent_pose), std.mem.sliceAsBytes(edited_pose))) return error.AnimShapePoseUnchanged;
+
+    undoClicked(null, null);
+    try expectAnimationSmokeState(&bent, bent_pose);
+    undoClicked(null, null);
+    try expectAnimationSmokeState(&authored, original_pose);
+    if (!equalSaved()) return error.AnimUndoDirtyProject;
+    redoClicked(null, null);
+    try expectAnimationSmokeState(&bent, bent_pose);
+    redoClicked(null, null);
+    try expectAnimationSmokeState(&edited, edited_pose);
+    if (equalSaved() or app.revision != geometry_revision or app.job != null or app.queued != null) return error.AnimEditChangedSurface;
+
     resetPlaybackClicked(null, null);
     togglePlayClicked(null, null);
     if (app.player_source == 0) return error.AnimSmokeNoTick;
@@ -1853,9 +1919,18 @@ fn playbackSmoke() !void {
     try saveAt(project);
     try loadAt(project);
     try waitSurface();
-    if (app.doc.anim.shape_count != 1 or app.doc.anim.data.track_count != 2) return error.AnimAuthoringRoundtripFailed;
-    c.gtk_notebook_set_current_page(app.inspector, 3);
+    showTab(.animation);
+    anim_ui.setPlayheadFrame(sample_frame);
+    try expectAnimationSmokeState(&edited, edited_pose);
+    if (!equalSaved()) return error.AnimReopenDirtyProject;
     status("Playback smoke passed");
+}
+fn animationSmokePositions() ![]const core.surface.V {
+    return if (app.player.posed) |pose| pose.positions else error.AnimSmokeNoPose;
+}
+fn expectAnimationSmokeState(doc: *const D, positions: []const core.surface.V) !void {
+    if (!app.doc.eql(doc)) return error.AnimSmokeWrongDocument;
+    try std.testing.expectEqualSlices(core.surface.V, positions, try animationSmokePositions());
 }
 fn smokeLiveEdits() !void {
     try startLive();

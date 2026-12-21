@@ -26,7 +26,7 @@ pub const Panel = struct {
     drag_key: ?DragKey = null,
 };
 
-const DragKey = struct { row: usize, from: u32, value: anim_mod.Value };
+const DragKey = struct { row: usize, from: u32 };
 
 /// Seconds mapping to a one-based display frame under the current fps.
 pub fn secondsForFrame(frame: u32, fps: u32) f64 {
@@ -200,27 +200,24 @@ fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.g
         rows_memory[i] = row;
     }
     var preview = currentRange();
-    var skip: ?u32 = null;
     if (panel.drag) |drag| {
         if (drag.target == .handle) preview = drag.range(grid, currentRange());
     }
-    if (panel.drag_key) |dkey| {
-        if (panel.drag) |drag| if (drag.target == .key) {
-            skip = dkey.from;
-        };
-    }
     const painter = timeline.Painter.begin(cr, grid, rows_memory[0..count], preview);
     for (data.tracks[0..count], 0..) |*track, i| {
-        for (track.keys[0..track.key_count]) |key| {
-            if (skip != null and skip.? == key.frame) continue;
-            const selected = panel.drag_key != null and panel.drag_key.?.row == i;
-            painter.key(i, key.frame, selected);
-        }
-        if (panel.drag_key) |dkey| {
-            if (dkey.row == i) {
-                if (panel.drag) |drag| painter.key(i, drag.frame(grid), true);
+        const source = if (panel.drag_key) |key| if (key.row == i) key.from else null else null;
+        var pending: ?u32 = null;
+        if (source) |from| {
+            if (panel.drag) |drag| {
+                const to = drag.frame(grid);
+                if (from == to or track.findKey(to) == null) pending = to;
             }
         }
+        for (track.keys[0..track.key_count]) |key| {
+            if (pending != null and source == key.frame) continue;
+            painter.key(i, key.frame, source == key.frame);
+        }
+        if (pending) |to| painter.key(i, to, true);
     }
     painter.finish(panel.playhead);
     return 1;
@@ -238,7 +235,7 @@ fn commitOps(ops: []const edits.Edit) void {
     ui.commit(before);
 }
 
-fn setPlayheadFrame(frame: u32) void {
+pub fn setPlayheadFrame(frame: u32) void {
     ui.stopPlayback();
     const clamped = if (clock().loop) |l| std.math.clamp(frame, l.first, l.last) else std.math.clamp(frame, 1, anim_mod.max_clip);
     const panel = thePanel();
@@ -289,20 +286,18 @@ fn stripPress(area: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) ca
             const track = &data.tracks[row];
             showSample(track, panel.playhead);
             var nearest: ?u32 = null;
-            var captured: anim_mod.Value = undefined;
             for (track.keys[0..track.key_count]) |key| {
                 const center = grid.left(key.frame) + timeline.cell / 2;
                 if (@abs(e.x - center) <= timeline.cell / 2) {
                     // Overlapping keys collapse to the last match at the same
                     // frame — validation forbids duplicates anyway.
                     nearest = key.frame;
-                    captured = key.value;
                 }
             }
             if (nearest != null) {
                 setPlayheadFrame(nearest.?);
                 showSample(track, nearest.?);
-                panel.drag_key = .{ .row = row, .from = nearest.?, .value = captured };
+                panel.drag_key = .{ .row = row, .from = nearest.? };
                 panel.drag = timeline.Drag.begin(grid, e.x, .{ .key = nearest.? });
                 c.gtk_widget_queue_draw(panel.strip);
                 return 1;
@@ -351,34 +346,14 @@ fn stripMotion(_: ?*c.GtkWidget, event: ?*c.GdkEventMotion, _: ?*anyopaque) call
     return 1;
 }
 
-fn stripRelease(_: ?*c.GtkWidget, _: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.c) c.gboolean {
+fn stripRelease(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.c) c.gboolean {
     const panel = thePanel();
-    const drag = panel.drag orelse return 1;
+    var drag = panel.drag orelse return 1;
     const grid = gridFor(c.gtk_widget_get_allocated_width(panel.strip));
     switch (drag.target) {
-        .key => {
-            if (panel.drag_key) |dkey| {
-                const to = drag.frame(grid);
-                if (dkey.row >= ui.app.doc.anim.data.track_count) {
-                    panel.drag = null;
-                    panel.drag_key = null;
-                    return 1;
-                }
-                const track = &ui.app.doc.anim.data.tracks[dkey.row];
-                if (to != dkey.from) {
-                    const ops = [_]edits.Edit{
-                        switch (track.kind) {
-                            .bend => .{ .remove_bend_key = .{ .edge = track.edge, .frame = dkey.from } },
-                            .weight => .{ .remove_weight_key = .{ .shape = track.shape, .frame = dkey.from } },
-                        },
-                        switch (track.kind) {
-                            .bend => .{ .set_bend_key = .{ .edge = track.edge, .frame = to, .radians = dkey.value.bend } },
-                            .weight => .{ .set_weight_key = .{ .shape = track.shape, .frame = to, .weight = dkey.value.weight } },
-                        },
-                    };
-                    commitOps(&ops);
-                }
-            }
+        .key => if (panel.drag_key) |key| {
+            if (event) |release| drag.move(release.x - drag.origin);
+            moveDraggedKey(key, drag.frame(grid));
         },
         .handle => {
             const committed = editLoopRange(drag.range(grid, currentRange()));
@@ -386,10 +361,30 @@ fn stripRelease(_: ?*c.GtkWidget, _: ?*c.GdkEventButton, _: ?*anyopaque) callcon
         },
         else => {},
     }
+    cancelDrag();
+    return 1;
+}
+
+pub fn cancelDrag() void {
+    const panel = if (ui.app.panel) |*p| p else return;
+    if (panel.drag == null) return;
     panel.drag = null;
     panel.drag_key = null;
     c.gtk_widget_queue_draw(panel.strip);
-    return 1;
+}
+
+fn moveDraggedKey(key: DragKey, to: u32) void {
+    const data = &ui.app.doc.anim.data;
+    if (to == key.from or key.row >= data.track_count) return;
+    const before = ui.app.doc;
+    data.tracks[key.row].moveKey(key.from, to) catch |err| {
+        if (err == error.KeyFrameOccupied) {
+            ui.status("That frame already has a key on this track");
+        } else ui.report(err);
+        return;
+    };
+    data.fixup();
+    ui.commit(before);
 }
 
 fn editLoopRange(range: timeline.Range) [1]edits.Edit {
@@ -453,6 +448,13 @@ fn showSample(track: *const anim_mod.Track, frame: u32) void {
             c.gtk_entry_set_text(thePanel().weight_entry, std.fmt.bufPrintSentinel(&buffer, "{d:.3}", .{weight}, 0) catch return);
         },
     }
+}
+
+pub fn refreshSelectedSample() void {
+    const panel = if (ui.app.panel) |*p| p else return;
+    const row = panel.selected_row orelse return;
+    const track = ui.app.doc.anim.data.track(row) orelse return;
+    showSample(track, panel.playhead);
 }
 
 fn frameChanged(entry: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
@@ -611,8 +613,13 @@ pub fn smokeAuthoring() !void {
     if (clock().loop == null) return error.SmokeLoopMissing;
     c.gtk_toggle_button_set_active(@ptrCast(panel.loop_toggle), 0);
     if (clock().loop != null) return error.SmokeLoopNotRemoved;
-    c.gtk_entry_set_text(panel.name_entry, "smoke-shape");
-    captureClicked(null, null);
+    // Translate the target as a whole so its surface keeps vertex correspondence.
+    const rest = ui.app.doc;
+    var target = rest;
+    try target.translateObject(edge.a, .{ 0, 0, 0.125 });
+    _ = try target.captureShape("smoke-shape");
+    ui.app.doc.anim = target.anim;
+    ui.commit(rest);
     if (ui.app.doc.anim.shape_count != 1 or ui.app.doc.anim.data.track_count != 2) return error.SmokeShapeMissing;
     panel.selected_row = 1;
     setPlayheadFrame(6);
@@ -621,4 +628,41 @@ pub fn smokeAuthoring() !void {
     const weight_track = ui.app.doc.anim.data.track(1) orelse return error.SmokeWeightTrackMissing;
     const key = weight_track.findKey(6) orelse return error.SmokeWeightKeyMissing;
     if (weight_track.keys[key].value.weight != 0.75) return error.SmokeWeightIncorrect;
+}
+
+/// Drive the same press, motion and release handlers as a pointer gesture.
+pub fn smokeDragKey(row: usize, from: u32, to: u32) !void {
+    const panel = thePanel();
+    panel.scroll_frame = 1;
+    const grid = gridFor(c.gtk_widget_get_allocated_width(panel.strip));
+    const y: f64 = @floatFromInt(timeline.ruler_height + row * timeline.row_height + timeline.row_height / 2);
+    var button = std.mem.zeroes(c.GdkEventButton);
+    button.button = 1;
+    button.x = grid.left(from) + timeline.cell / 2;
+    button.y = y;
+    _ = stripPress(panel.strip, &button, null);
+    if (panel.drag_key == null or panel.drag_key.?.from != from) return error.SmokeDragKeyMissing;
+
+    button.x = grid.left(to) + timeline.cell / 2;
+    if (grid.frameAt(button.x) != to) return error.SmokeDragFrameMismatch;
+    var motion = std.mem.zeroes(c.GdkEventMotion);
+    motion.x = (panel.drag.?.origin + button.x) / 2;
+    motion.y = y;
+    _ = stripMotion(panel.strip, &motion, null);
+    _ = stripRelease(panel.strip, &button, null);
+    if (panel.drag != null or panel.drag_key != null) return error.SmokeDragNotCleared;
+}
+
+pub fn smokeEditKey(row: usize, frame: u32, value: [:0]const u8) !void {
+    const panel = thePanel();
+    const track = ui.app.doc.anim.data.track(row) orelse return error.SmokeTrackMissing;
+    panel.selected_row = row;
+    setPlayheadFrame(frame);
+    showSample(track, frame);
+    const entry = switch (track.kind) {
+        .bend => panel.bend_entries[2],
+        .weight => panel.weight_entry,
+    };
+    c.gtk_entry_set_text(entry, value);
+    addKeyClicked(null, null);
 }

@@ -95,6 +95,27 @@ pub const Track = struct {
         return true;
     }
 
+    /// Move a key within this track without replacing an occupied frame.
+    pub fn moveKey(self: *Track, from: u32, to: u32) !void {
+        const start = self.findKey(from) orelse return error.MissingKey;
+        if (from == to) return;
+        if (to == 0 or to > max_clip) return error.InvalidKey;
+        if (self.findKey(to) != null) return error.KeyFrameOccupied;
+
+        const value = self.keys[start].value;
+        var at = start;
+        if (to < from) {
+            while (at > 0 and self.keys[at - 1].frame > to) : (at -= 1) {
+                self.keys[at] = self.keys[at - 1];
+            }
+        } else {
+            while (at + 1 < self.key_count and self.keys[at + 1].frame < to) : (at += 1) {
+                self.keys[at] = self.keys[at + 1];
+            }
+        }
+        self.keys[at] = .{ .frame = to, .value = value };
+    }
+
     fn scalarComponent(self: *const Track, axis: usize, time: f64) !f64 {
         const count = self.key_count;
         if (count == 0) return 0;
@@ -315,6 +336,29 @@ test "bend keys stay sorted, replace in place and count against the cap" {
     var full = Track.bendTrack(.{ 3, 4 });
     for (0..max_keys) |f| try full.setKey(.{ .frame = @intCast(f + 1), .value = .{ .bend = .{ 0, 0, 0 } } });
     try std.testing.expectError(error.TrackFull, full.setKey(.{ .frame = max_keys + 1, .value = .{ .bend = .{ 0, 0, 0 } } }));
+}
+
+test "key moves reject collisions and preserve order, values and track settings" {
+    var track = Track.weightTrack(3);
+    track.interp = .cubic;
+    try track.setKey(.{ .frame = 1, .value = .{ .weight = 0 } });
+    try track.setKey(.{ .frame = 6, .value = .{ .weight = 0.25 } });
+    try track.setKey(.{ .frame = 12, .value = .{ .weight = 0.75 } });
+    const original = track;
+    try std.testing.expectError(error.KeyFrameOccupied, track.moveKey(1, 12));
+    try std.testing.expectError(error.InvalidKey, track.moveKey(6, max_clip + 1));
+    try std.testing.expectError(error.MissingKey, track.moveKey(3, 4));
+    try track.moveKey(6, 6);
+    try std.testing.expectEqualDeep(original, track);
+    try track.moveKey(1, 10);
+    try track.moveKey(12, 2);
+    try std.testing.expectEqualSlices(Key, &.{
+        .{ .frame = 2, .value = .{ .weight = 0.75 } },
+        .{ .frame = 6, .value = .{ .weight = 0.25 } },
+        .{ .frame = 10, .value = .{ .weight = 0 } },
+    }, track.keys[0..track.key_count]);
+    try std.testing.expectEqual(.cubic, track.interp);
+    try std.testing.expectEqual(@as(usize, 3), track.shape);
 }
 
 test "removing the last key drops the whole bend track" {
