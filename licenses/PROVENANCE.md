@@ -16,8 +16,8 @@ This file records where and how component code was brought into the repo.
   owner and the extraction is owner-approved; there are no third-party
   obligations on this file.
 - Adaptations for Stick Man:
-  1. None to this file beyond the two provenance comment lines; both sides
-     import a module named `gtk`. `build.zig` defines that module with
+  1. Key markers use high-contrast diamonds. Both sides import a module named
+     `gtk`. `build.zig` defines that module with
      `src/gtk.zig` as its root and adds it to both the `core` and `root`
      module import lists, so `src/gtk.zig` belongs to exactly one module.
   2. `src/gtk.zig` gained four declarations the widget needs
@@ -28,14 +28,14 @@ This file records where and how component code was brought into the repo.
   4. No other change: the six headless test blocks ride along verbatim.
 - Verify:
   `diff ~/projects/cerebus/src/frame_timeline.zig src/frame_timeline.zig`
-  should show only the provenance comment lines; and
+  should show the provenance comments and key marker drawing changes; and
   `git -C ~/projects/cerebus log --oneline -3 -- src/frame_timeline.zig`.
 - The widget's ownership contract is unchanged: it does not own a clip, an
   edit history or a playback clock. The owning app provides those.
 
-## `vendor/scoundrill-geometry` bump for animation channels
+## `vendor/scoundrill-geometry` animation codec
 
-- Upstream `scoundrill-geometry` gained the animated interchange profile
-  (glTF animation channels: rotation on joint nodes, morph weights VEC4 on
-  the mesh node) at commit `9ec31f0`; `vendor/…/src/gltf.zig` is refreshed
-  to that source. Other vendor files are unchanged from the recorded base.
+The preview originally copied the animation codec at `9ec31f0`. The
+vendor now tracks Scoundrill Geometry commit `0b45e98bef047bad341bc73b1b1ab98495015d70`.
+The refresh replaces `src/gltf.zig` and `src/math.zig` with the canonical files.
+`UPSTREAM.json` records the upstream hashes and the existing comment overrides.

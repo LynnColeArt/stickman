@@ -5,6 +5,7 @@
 """End-to-end stdio test against a locally built Stick Man executable."""
 import asyncio
 import base64
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -22,6 +23,10 @@ async def check(workspace: Path) -> None:
     legacy = workspace / "legacy.stick.json"
     shutil.copyfile(ROOT / "examples" / "figure.stick.json", legacy)
     before = legacy.read_bytes()
+    animated = workspace / "animated.stick.json"
+    shutil.copyfile(ROOT / "examples" / "gallery" / "fish-swimming.stick.json", animated)
+    animated_before = animated.read_bytes()
+    animation = json.loads(animated_before)["animation"]
     server = StdioServerParameters(command="uv", args=[
         "run", str(ROOT / "tools" / "stick-man-mcp.py"), "--workspace", str(workspace),
     ], env={"DISPLAY": "", "WAYLAND_DISPLAY": ""})
@@ -32,6 +37,7 @@ async def check(workspace: Path) -> None:
         assert {tool.name for tool in (await client.list_tools()).tools} == {
             "create_model", "inspect_model", "edit_model", "render_preview", "export_glb",
             "list_live_models", "wait_for_model_change",
+            "save_project", "save_project_as", "new_project", "open_project",
         }
 
         async def call(tool: str, expected_error: str | None = None, **arguments):
@@ -63,6 +69,7 @@ async def check(workspace: Path) -> None:
         ])
         original_revision = created.structuredContent["revision"]
         assert created.structuredContent["model"]["next_id"] == 4
+        assert created.structuredContent["model"]["version"] == 6
         await call("create_model", "already exists", path=path)
         await call("create_model", "workspace-relative", path="../outside.stick.json")
         file = workspace / path
@@ -83,6 +90,7 @@ async def check(workspace: Path) -> None:
             {"op": "update_point", "id": 5, "size": [0.14, 0.14, 0.9], "negative": True},
         ])
         model = updated.structuredContent["model"]
+        assert model["version"] == 6 and "animation" not in model
         assert [point["id"] for point in model["points"]] == [1, 2, 4, 5]
         assert model["points"][-1]["negative"] and model["generation"]["mode"] == "fused"
         await call("edit_model", "project has changed", path=path, revision=original_revision, operations=[])
@@ -105,6 +113,150 @@ async def check(workspace: Path) -> None:
         assert (workspace / "model.glb").read_bytes() == glb
         await call("export_glb", path=path, output="model.glb", overwrite=True)
         assert (workspace / "model.glb").read_bytes() == glb
+
+        inspected = (await call("inspect_model", path=animated.name)).structuredContent
+        assert inspected["model"]["version"] == 7
+        assert inspected["model"]["animation"] == animation
+        assert animated.read_bytes() == animated_before
+        updated = (await call("edit_model", path=animated.name, revision=inspected["revision"], operations=[
+            {"op": "set_object_color", "id": 1, "rgb": [0.25, 0.5, 0.75]},
+        ])).structuredContent
+        assert updated["revision"] != inspected["revision"]
+        saved = json.loads(animated.read_bytes())
+        assert saved == updated["model"]
+        assert saved["version"] == 7 and saved["animation"] == animation
+        assert saved["points"][0]["color"] == [0.25, 0.5, 0.75]
+        reopened = (await call("inspect_model", path=animated.name)).structuredContent
+        assert reopened == updated
+        await call("render_preview", path=animated.name, output="animated.png")
+        assert (workspace / "animated.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        await call("export_glb", path=animated.name, output="animated.glb")
+        glb = (workspace / "animated.glb").read_bytes()
+        chunk_len = struct.unpack_from("<I", glb, 12)[0]
+        asset = json.loads(glb[20:20 + chunk_len])
+        assert asset["animations"][0]["channels"] and asset["animations"][0]["samplers"]
+
+        # Author a timeline from scratch and check the saved native tracks.
+        clip = "timeline.stick.json"
+        keyed = (await call("create_model", path=clip, operations=[
+            {"op": "add_point", "position": [0, 0, 0]},
+            {"op": "add_point", "position": [0, 1, 0]},
+            {"op": "connect", "endpoints": [1, 2]},
+            {"op": "set_animation_root", "root": 1},
+            {"op": "set_frame_rate", "fps": 24},
+            {"op": "set_loop", "loop": {"first": 1, "last": 60}},
+            {"op": "set_export_range", "range": {"first": 5, "last": 55}},
+            {"op": "set_position_key", "point": 2, "frame": 60, "position": [1, 0, 0]},
+            {"op": "set_bend_key", "edge": [1, 2], "frame": 5, "radians": [0, 0, 0.5]},
+            {"op": "capture_shape", "name": "test"},
+            {"op": "set_weight_key", "shape": 0, "frame": 5, "weight": 0.75},
+            {"op": "rename_layer", "point": 2, "name": "Blue bell"},
+            {"op": "rename_layer", "edge": [2, 1], "name": "Curl"},
+            {"op": "rename_layer", "shape": 0, "name": "Pulsation"},
+        ])).structuredContent
+        assert keyed == (await call("inspect_model", path=clip)).structuredContent
+        data = keyed["model"]["animation"]
+        assert data["fps"] == 24 and data["loop"] == {"first": 1, "last": 60}
+        assert data["export_range"] == {"first": 5, "last": 55}
+        assert data["object_names"] == [{"point": 1, "name": "Blue bell"}]
+        assert [t.get("label") for t in data["tracks"]] == [None, "Curl", "Pulsation"]
+        tracks = {t["kind"]: t["keys"] for t in data["tracks"]}
+        assert [k["frame"] for k in tracks["position"]] == [1, 60]
+        assert tracks["bend"][0]["radians"] == [0, 0, 0.5]
+        assert tracks["weight"][-1]["weight"] == 0.75
+        await call("edit_model", "InvalidSelection", path=clip, revision=keyed["revision"], operations=[
+            {"op": "remove_position_key", "point": 1, "frame": 60},
+            {"op": "set_position_key", "point": 99, "frame": 5, "position": [1, 0, 0]},
+        ])
+        assert keyed == (await call("inspect_model", path=clip)).structuredContent
+        cleared = (await call("edit_model", path=clip, revision=keyed["revision"], operations=[
+            {"op": "remove_position_key", "point": 1, "frame": 60},
+            {"op": "remove_position_key", "point": 2, "frame": 1},
+            {"op": "remove_bend_key", "edge": [1, 2], "frame": 5},
+            {"op": "remove_weight_key", "shape": 0, "frame": 5},
+            {"op": "delete_shape", "index": 0},
+            {"op": "set_animation_root", "root": None},
+            {"op": "set_loop", "loop": None},
+            {"op": "set_export_range", "range": None},
+        ])).structuredContent
+        data = cleared["model"]["animation"]
+        assert data["export_full"] and "loop" not in data and "root" not in data
+        assert data["tracks"] == [] and data["shapes"] == []
+
+        grouped = (await call("edit_model", path=clip, revision=cleared["revision"], operations=[
+            {"op": "create_group", "name": "Hat", "points": [2]},
+            {"op": "create_group", "name": "Kat", "groups": [1]},
+            {"op": "set_group_key", "group": 2, "frame": 90, "scale": 1.25,
+             "position": [0, 2, 0], "radians": [0, 0, 1]},
+            {"op": "update_group", "group": 1, "name": "Top hat", "locked": True},
+        ])).structuredContent
+        hierarchy = grouped["model"]["animation"]["hierarchy"]
+        assert hierarchy["members"] == [{"point": 1, "link": {"parent": 1}}]
+        assert hierarchy["groups"][0]["link"]["parent"] == 2
+        assert [key["frame"] for key in hierarchy["keys"]] == [1, 90]
+        await call("edit_model", "GroupLocked", path=clip, revision=grouped["revision"],
+                   operations=[{"op": "update_point", "id": 1, "position": [1, 0, 0]}])
+        await call("edit_model", "GroupCycle", path=clip, revision=grouped["revision"], operations=[
+            {"op": "update_group", "group": 1, "locked": False},
+            {"op": "reparent", "groups": [2], "parent": 1},
+        ])
+        assert grouped == (await call("inspect_model", path=clip)).structuredContent
+        moved = (await call("edit_model", path=clip, revision=grouped["revision"], operations=[
+            {"op": "update_group", "group": 1, "locked": False},
+            {"op": "reparent", "points": [1], "parent": 2, "frame": 30},
+            {"op": "ungroup", "group": 1, "frame": 30},
+            {"op": "remove_group_key", "group": 2, "frame": 90},
+        ])).structuredContent
+        hierarchy = moved["model"]["animation"]["hierarchy"]
+        assert len(hierarchy["groups"]) == len(hierarchy["keys"]) == 1
+        assert hierarchy["members"][0]["link"]["parent"] == 2
+
+        # Compressed snapshots expose the same structured data as JSON.
+        native = "moon.stick"
+        shot = (await call("create_model", path=native, operations=[
+            {"op": "add_point", "position": [0, 0, 0]},
+            *({"op": "capture_shape", "name": f"Blink {i}"} for i in range(10)),
+            {"op": "set_weight_key", "shape": 9, "frame": 11, "weight": 1},
+        ])).structuredContent
+        raw = (workspace / native).read_bytes()
+        assert raw.startswith(b"STICK") and shot["revision"] == hashlib.sha256(raw).hexdigest()
+        assert shot == (await call("inspect_model", path=native)).structuredContent
+        assert shot["model"]["animation"]["tracks"][0]["shape"] == "Blink 9"
+        await call("create_model", "already exists", path=native)
+        await call("create_model", "workspace-relative", path="../escaped.stick")
+        await call("edit_model", "InvalidSelection", path=native, revision=shot["revision"],
+                   operations=[{"op": "delete_point", "id": 999}])
+        assert (workspace / native).read_bytes() == raw
+        result = (await call("edit_model", path=native, revision=shot["revision"], operations=[
+            {"op": "delete_shape", "index": 8},
+            *({"op": "create_group", "name": f"Group {i}"} for i in range(40)),
+            {"op": "reparent", "points": [1], "parent": 40},
+            *({"op": "set_group_key", "group": 40, "frame": frame, "position": [0, 0.1, 0]}
+              for frame in range(1, 601)),
+        ])).structuredContent
+        assert result == (await call("inspect_model", path=native)).structuredContent
+        assert (workspace / native).read_bytes().startswith(b"STICK")
+        assert len(result["model"]["animation"]["hierarchy"]["groups"]) == 40
+        assert len(result["model"]["animation"]["hierarchy"]["keys"]) == 600
+        await call("edit_model", "project has changed", path=native, revision=shot["revision"], operations=[])
+        await call("render_preview", path=native, output="moon.png")
+        await call("export_glb", path=native, output="moon.glb")
+        assert (workspace / "moon.glb").read_bytes()[:4] == b"glTF"
+        (workspace / "truncated.stick").write_bytes(raw[:-1])
+        await call("inspect_model", "InvalidStickFile", path="truncated.stick")
+
+        # Cross the old point boundary with independent tracks and a long first track.
+        dense = (await call("create_model", path="many.stick.json", operations=[
+            *({"op": "add_point", "position": [i / 4, 0, 0]} for i in range(160)),
+            *({"op": "set_position_key", "point": i, "frame": 9, "position": [0, 1, 0]}
+              for i in range(1, 161)),
+            *({"op": "set_position_key", "point": 1, "frame": f, "position": [0, 2, 0]}
+              for f in range(10, 180)),
+        ])).structuredContent
+        tracks = dense["model"]["animation"]["tracks"]
+        assert len(dense["model"]["points"]) == len(tracks) == 160
+        assert tracks[-1]["point"] == 160 and len(tracks[0]["keys"]) == 172
+        assert dense == (await call("inspect_model", path="many.stick.json")).structuredContent
 
 
 if __name__ == "__main__":

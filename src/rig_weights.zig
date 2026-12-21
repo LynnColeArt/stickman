@@ -7,6 +7,7 @@ const std = @import("std");
 const d = @import("document.zig");
 const g = @import("geometry");
 const rigmod = @import("rig.zig");
+const surface = @import("surface.zig");
 
 pub const max_influences: usize = 4;
 
@@ -31,10 +32,35 @@ fn keepSlot(best: *[max_influences]Slot, weight: f32, group: u32) void {
 
 /// Caller-owned influences, sorted by (vertex, group). Deterministic for a
 /// given mesh and rig.
-pub fn auto(a: std.mem.Allocator, positions: []const g.Vec3, rig: *const rigmod.Rig, doc: *const d.Document) ![]g.Influence {
+pub fn auto(a: std.mem.Allocator, mesh: *const surface.Mesh, rig: *const rigmod.Rig, doc: *const d.Document) ![]g.Influence {
+    const positions = mesh.positions;
+    const roots = try doc.objectRoots(a);
+    defer a.free(roots);
+    const vertex_roots = try a.alloc(u32, positions.len);
+    defer a.free(vertex_roots);
+    if (mesh.sources.len != 0) {
+        for (mesh.sources, 0..) |source, i| {
+            const end = if (i + 1 < mesh.sources.len) mesh.sources[i + 1].first_vertex else positions.len;
+            @memset(vertex_roots[source.first_vertex..end], roots[doc.index(source.point).?]);
+        }
+    } else {
+        // Fused surfaces have no per-vertex control point provenance.
+        for (positions, vertex_roots) |position, *layer| {
+            var best_distance = std.math.inf(f32);
+            for (doc.pointSlice(), 0..) |point, i| {
+                const offset = surface.sub(position, point.position);
+                const distance = @sqrt(surface.dot(offset, offset)) - point.radius;
+                if (distance < best_distance) {
+                    best_distance = distance;
+                    layer.* = roots[i];
+                }
+            }
+        }
+    }
     const radii = try a.alloc(f32, rig.boneCount());
     defer a.free(radii);
     for (rig.bones, 0..) |bone, k| {
+        if (bone.edge == null) continue;
         const from = doc.index(bone.from).?;
         const to = doc.index(bone.to).?;
         radii[k] = reach_factor * @max(doc.points[from].radius, doc.points[to].radius);
@@ -46,6 +72,7 @@ pub fn auto(a: std.mem.Allocator, positions: []const g.Vec3, rig: *const rigmod.
         best[i] = @splat(.{});
     }
     for (rig.bones, 0..) |bone, k| {
+        if (bone.edge == null) continue;
         const start = bone.from_pos;
         const extent = [3]f32{
             bone.to_pos[0] - start[0],
@@ -57,6 +84,7 @@ pub fn auto(a: std.mem.Allocator, positions: []const g.Vec3, rig: *const rigmod.
         if (reach <= 0) continue;
         const reach_sq = reach * reach;
         for (positions, 0..) |point, vi| {
+            if (vertex_roots[vi] != bone.layer) continue;
             const offset = [3]f32{ point[0] - start[0], point[1] - start[1], point[2] - start[2] };
             var t: f32 = if (length_sq > 0)
                 (offset[0] * extent[0] + offset[1] * extent[1] + offset[2] * extent[2]) / length_sq
@@ -84,7 +112,12 @@ pub fn auto(a: std.mem.Allocator, positions: []const g.Vec3, rig: *const rigmod.
     for (best, 0..) |row, vi| {
         var sum: f32 = 0;
         for (row) |slot| sum += slot.weight;
-        if (sum <= 1e-6) continue;
+        if (sum <= 1e-6) {
+            if (rig.motion_joints[doc.index(vertex_roots[vi]).?]) |group| {
+                try out.append(a, .{ .vertex = @intCast(vi), .group = group, .weight = 1 });
+            }
+            continue;
+        }
         for (row) |slot| {
             if (slot.weight <= 0) continue;
             try out.append(a, .{ .vertex = @intCast(vi), .group = slot.group, .weight = slot.weight / sum });
@@ -96,6 +129,7 @@ pub fn auto(a: std.mem.Allocator, positions: []const g.Vec3, rig: *const rigmod.
 test "weights are deterministic, capped at four and normalized" {
     const a = std.testing.allocator;
     var doc = d.Document.figure();
+    defer doc.deinit();
     doc.segments = 10;
     doc.rings = 6;
     doc.generation.cell_size = 0.12;
@@ -103,9 +137,9 @@ test "weights are deterministic, capped at four and normalized" {
     defer mesh.deinit(a);
     var rig = try rigmod.derive(a, &doc);
     defer rig.deinit();
-    const one = try auto(a, mesh.positions, &rig, &doc);
+    const one = try auto(a, &mesh, &rig, &doc);
     defer a.free(one);
-    const two = try auto(a, mesh.positions, &rig, &doc);
+    const two = try auto(a, &mesh, &rig, &doc);
     defer a.free(two);
     try std.testing.expectEqual(one.len, two.len);
     for (one, two) |x, y| try std.testing.expectEqual(x, y);

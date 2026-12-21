@@ -7,13 +7,14 @@ const atomicWrite = @import("ui.zig").atomicWrite;
 pub fn applyEdits(a: std.mem.Allocator, io: std.Io, source: []const u8, request_path: []const u8, output: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     var doc: Document = .{ .symmetry = false };
+    defer doc.deinit();
     if (!std.mem.eql(u8, source, "-")) {
-        const bytes = try cwd.readFileAlloc(io, source, a, .limited(1024 * 1024));
+        const bytes = try cwd.readFileAlloc(io, source, a, .limited(document.file_limit));
         defer a.free(bytes);
         doc = try Document.decode(a, bytes);
     }
 
-    const request = try cwd.readFileAlloc(io, request_path, a, .limited(1024 * 1024));
+    const request = try cwd.readFileAlloc(io, request_path, a, .limited(document.file_limit));
     defer a.free(request);
     const parsed = try std.json.parseFromSlice([]edits.Edit, a, request, .{});
     defer parsed.deinit();
@@ -24,5 +25,7 @@ pub fn applyEdits(a: std.mem.Allocator, io: std.Io, source: []const u8, request_
 
     const bytes = try doc.encode(a);
     defer a.free(bytes);
-    try atomicWrite(a, io, output, bytes);
+    const compressed = if (document.format.compressedPath(output)) try document.format.pack(a, bytes) else null;
+    defer if (compressed) |buf| a.free(buf);
+    try atomicWrite(a, io, output, compressed orelse bytes);
 }

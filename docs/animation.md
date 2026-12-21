@@ -1,10 +1,8 @@
 # Animation: timelines over generated figures
 
-Status: design for review. No code in this slice. The agreed v1 deliverable is
-on-screen loop playback with skinning plus animated GLB export; this document
-records the model, the borrowed component, the file-format change and the test
-plan before any of it is built. Review feedback — morph correspondence, cache
-granularity, bone coordinate frames — is incorporated in sections 5, 8 and 9.
+The animation prototype is under hardening. See the
+[Animation studio roadmap](animation-studio.md) for verified workflows and
+remaining release gates.
 
 ## 1. Summary
 
@@ -14,7 +12,7 @@ it from a frame timeline: one bend channel per animated branch, one weight
 channel per captured shape. Playback deforms the already-generated mesh with
 linear-blend skinning and morph weights; full regeneration is the test oracle,
 never the playback path. Export produces glTF 2.0 with a skin, morph targets and
-animation samplers, so a walking figure can be opened in Blender unchanged.
+animation samplers. The regenerated gallery imports with animation in Blender.
 
 Three acceptance scenarios: a stick man walks, a fish swims (spine bend chain),
 a tree sways in the wind. One timeline, three rig topologies.
@@ -101,8 +99,8 @@ needed for those tests.
   expressed in exactly this frame, and `deform.worldTransforms` /
   `deform.evaluatePalette(parents, rest_local, pose_delta)` consume it
   directly (deltas right-multiply `rest_local`).
-- Joint names are `b<point-id>` so `.stick.json`, glTF and test failures all
-  refer to the same thing.
+- Joint names are `b<parent-point-id>.<child-point-id>` so sibling branches
+  have distinct names in glTF.
 - The rig is pure and recomputed only when the geometry revision changes
   (section 9); derivation is unit-tested for determinism.
 
@@ -130,23 +128,26 @@ needed for those tests.
   comments). Interpolation via `geometry.animation` (`step`/`linear`/`cubic`;
   default `linear`).
 - `weight` track — one per shape (section 8). Value is `f32` clamped 0..1.
-- No point-offset tracks in v1 (non-goal); bends and shape weights cover the
-  three scenarios.
+- A position track translates a connected object relative to its rest
+  position. Each isolated point can have its own position track.
 - Keys are sorted by frame. A track with no keys contributes its rest value
   (bend: identity, weight: 0). A one-key track is constant. Looping is a hard
   snap at the seam: sampling at `loop.last` yields that key's value, and the
   next instant wraps to `loop.first` — authors key matching endpoint poses;
   the panel's loop handles make the seam visible.
-- Value-copyable capacities (they ride whole-document history snapshots):
-  at most 16 tracks, 128 keys per track, 8 shapes, 48-byte shape names.
+- Position, bend and shape tracks share a dynamic key pool. Groups,
+  group transform keys and captured shapes also grow on demand.
+  Shape names accept up to 48 UTF-8 bytes.
+  See [groups and recovery](animation-studio.md#groups-and-recovery).
 
 ## 8. Shapes (blendshapes at the control level)
 
 - A shape is `{ name, target, digest }` where `target` is a full document
   snapshot of `points` and `edges` captured by the user at authoring time and
-  `digest` is a wyhash over the canonical JSON of the snapshot, recorded at
-  capture. Documents are capped at 128 points / 256 edges, so snapshots are
-  trivial.
+  `digest` is a Wyhash over the ordered control fields. Points and edges
+  grow on demand. Adding geometry extends each target with the new rest
+  controls. Removing geometry removes those controls from the targets.
+  Both operations update the digest and preserve existing shape edits.
 - Capture validation: topology must match the base document — same point
   count, same ids, same edges (`{a, b}` set equality). Only positions, sizes,
   negatives, colors and blends may differ. Capture rejects topology changes
@@ -195,8 +196,9 @@ mesh generation or blendshape re-baking.
   bake caches all follow this clock.
 - `animation_revision` — bumped by animation-state edits: track and keyframe
   changes, fps, loop range, root override, shape lists. It never launches a
-  generation job, never recomputes rig or weights, and never re-bakes a
-  shape.
+  geometry generation job. Root overrides are an exception to rig/weight
+  reuse: the rig cache includes the selected root. Shape list/digest changes
+  can invalidate corresponding bakes.
 - `commit()` classifies edits by variant (the Edit union's animation variants
   are a known set), so a keyframe move is a document mutation, a history
   record and a viewport redraw — nothing else. Only control edits go through
@@ -227,35 +229,31 @@ same-frame pose is a pure function.
 
 ## 11. Animated GLB export (upstream geometry, then vendor bump)
 
-The canonical `scoundrill-geometry` repo gains a deliberate profile extension:
+Stick Man exports through the vendored Scoundrill Geometry codec. The codec
+owns clip-local samplers and accessors, combines shape tracks on a shared
+time grid, and reads the animation back into the imported asset.
 
-- `Asset.animations`: sampler/channel arrays. Channels target joint nodes
-  (rotation, matching `pose_delta` sampling) and morph weights. Times in
-  seconds float, values rotation quaternions or weight floats — the standard
-  `KHR_animation_stack` subset, in the file's stated closed profile.
-- Decode accepts and validates animations structurally (accessor bounds,
-  channel target sanity) without applying them to nodes; a document with
-  animations passes roundtrip. The profile README/`docs/` in geometry states
-  the extension.
-- Stick Man then refreshes `vendor/scoundrill-geometry` at the recorded commit
-  and records the bump in `licenses/` and `PROVENANCE`.
+Stick Man composes the joint's local rest rotation with each authored bend.
+It uses a synthetic skin root with a joint tree for each connected object.
+An object with position keys gets a local translation channel above its
+branches. Mixed-axis linear bends are sampled between authored keys for
+quaternion playback. The orange export range defaults to frames 1–40 and trims and rebases the
+clip. The playback loop controls the editor transport. See the [interchange gate](animation-studio.md#phase-2--animated-glb-interchange)
+for the export subset and Blender verification.
 
-Alternative rejected: writing animation JSON post-hoc against Stick Man's
-encoded buffer. It forks knowledge of the private profile into a second place
-and drifts the vendored library; the upstream change is smaller than the fork.
+## 12. Project file compatibility
 
-Export composition per figure: base mesh + `object-color` attribute (as today)
-+ skin + morph targets + animation samplers derived from the same tracks as
-playback (bends as quaternion samplers on joint nodes, shape weights as float
-samplers). The exporter shares the sampling code in section 10; no second
-interpretation of a track exists.
+The [native project format](project-format.md) stores the same JSON
+schema inside a compressed `.stick` file. Choose `.stick.json` for
+plain JSON or for an older reader. Both use these schema rules.
 
-## 12. File format: `Disk` version 7
-
-- `version: 7`. The optional key `animation` carries everything; a file with
-  no `animation` key (all v6 files) decodes to a static document with default
-  clock and no tracks, exactly as today.
-- Shape of the new key:
+- Projects with default animation state, at most 128 points and at most
+  256 branches save as v6 for Stick Man 0.3.0. Larger projects use v7,
+  even with no animation. The editor reads both versions.
+- Projects with tracks, captured shapes, a root override, a loop, or a
+  nondefault frame rate save as v7. An export range preference also needs v7.
+  Removing this state returns a project to v6 once its geometry fits.
+- The v7 animation block:
 
 ```json
 "animation": {
@@ -297,9 +295,8 @@ interpretation of a track exists.
 - Migration ladder: versions 1–5 unchanged, version 6 parses as today plus an
   empty animation, version 7 is the new maximum. The existing test that
   asserts `{"version":7}` is `UnsupportedVersion` moves to `{"version":8}`.
-- Undo: `History` records whole documents, so animation edits ride existing
-  snapshot history unchanged; keyframe commits are single records (the
-  timeline commits on release, per its contract).
+- Undo and redo share a 128 MiB budget for independent document
+  snapshots. A keyframe drag commits one record on release.
 
 ## 13. UI (`src/animation_ui.zig`)
 
@@ -314,8 +311,15 @@ As built for the playback slices:
   new) through the shared `commit` path, so history and the two clocks stay
   honest. Dragging the ruler scrubs the playhead; playing keeps the playhead
   in sync and repaints the strip each tick.
-- The Loop checkbox from the original plan is superseded by the strip's
-  range handles — the range is the loop.
+- The Loop checkbox explicitly creates or clears a loop. Range handles edit
+  its inclusive bounds. The frame field can seek beyond the deepest key to
+  author new keys; with a loop enabled it seeks inside the loop.
+- Key selected branch creates a track using the selected viewport branch
+  and the XYZ degree fields, unless the branch is outside the derived
+  skeleton. Key row creates or replaces a key using the selected row's
+  bend or weight fields. Row selection samples the current value into
+  the fields. The key editor is an early numeric FK workflow, not a
+  viewport bone manipulator.
 - Transport row: Play / Pause, Stop (pauses, clears the pose and resets the
   playhead), Add key (keys the selected row's current sampled value at the
   playhead; a lone bend row is auto-selected), Delete key (exact frame at
@@ -326,13 +330,59 @@ As built for the playback slices:
 
 ## 14. MCP / live co-editing
 
-v1 keeps live editing at the document level exactly as it is; animation state
-is document state, so it is shared, but the wire contract gains no animation
-verbs this slice. Playback is a local-UI concept. A follow-up can add
-clip-level MCP verbs (author a swim cycle, read track lists) once the format
-has settled across a release. The long-term direction: an agent constructs a
-creature, derives its rig, choreographs its clips and exports an animated game
-asset — over the document seam, without touching a single vertex.
+Enable **File → Share Live with MCP** and use the `live:` path returned by
+`list_live_models`. Read the revision and point IDs with `inspect_model`.
+An `edit_model` batch is one undo step. The timeline shows new keys and the
+viewport resamples the current frame, including after a surface rebuild.
+**Edit rest** keeps the base figure visible. Playback controls stay local.
+
+For example, this operation moves the object containing point 1 half a
+meter up at frame 9. A new position track starts at rest on frame 1.
+
+```json
+{"op":"set_position_key","point":1,"frame":9,"position":[0,0.5,0]}
+```
+
+Position keys are XYZ offsets from rest. Bend keys take an edge and XYZ
+radians. Weight keys take a zero-based shape index and a weight from 0 to 1.
+All three support setting and removing keys. The same operations work on
+saved projects. Use `set_loop` for playback and `set_export_range` for export.
+Both ranges include the first and last frames.
+
+Use `rename_layer` in an edit batch with exactly one target. For example,
+the following operations label an object, a bend track and a shape-weight
+track. An empty name restores the default label.
+
+```json
+[
+  {"op":"rename_layer","point":1,"name":"Bell"},
+  {"op":"rename_layer","edge":[20,21],"name":"Left tentacle"},
+  {"op":"rename_layer","shape":1,"name":"Wink"}
+]
+```
+
+Object names live in `animation.object_names` under the oldest point ID of
+each object. Bend and weight tracks store their own optional `label`.
+The underlying shape name stays available to animation and export.
+
+### Live projects
+
+Use **File → Share Live with MCP** or start the editor with `--share-live`.
+Each command takes the `live:` path and the latest `revision`. It returns
+the same session ID, an updated revision, the model, its workspace-relative
+`file_path` when saved, and a `dirty` flag for unsaved work.
+
+| Tool | Behavior |
+| --- | --- |
+| `save_project_as` | Write a new `.stick` or `.stick.json` at `file_path` and make it the current file. |
+| `save_project` | Save the current file. If it changed on disk, save a copy with a new name. |
+| `new_project` | Start a blank untitled project in the shared window. |
+| `open_project` | Load an existing project from `file_path` in the shared window. |
+
+Save changes before switching projects. Use paths inside the MCP workspace
+with existing parent directories. MCP project switches reset history and the
+playhead while keeping the live connection. Using New or Open from the File
+menu ends document sharing.
 
 ## 15. Tests (`zig build test`)
 
@@ -361,12 +411,13 @@ asset — over the document seam, without touching a single vertex.
 - `playback`: rest frame equals the generated mesh exactly; single-bone bend
   equals a rigid rotation of that bone's assigned surface; mid-document-edit
   pause preserves playhead and state.
-- Format: v7 roundtrip with and without `animation`, v6 decode unchanged,
-  version 8 now the unsupported sentinel (updated from the existing v7 test),
-  `History` roundtrip with animation edits.
-- GLB (after the geometry bump): animated GLB encode/decode roundtrip in
-  geometry's own test suite, plus a Stick Man golden-file export checked with
-  accessor-level assertions (not byte equality).
+- Format: static v7 projects that fit the legacy limits save as v6.
+  Animated v7 projects retain their settings and tracks through save/reopen
+  and history. MCP integration inspects, edits, renders and exports both
+  versions.
+- GLB: animated encode/decode roundtrip in geometry's test suite, independent
+  Khronos validation of generated demos, and analytic playback checks in Blender
+  for a two-joint rig and two staggered morph tracks.
 - UI smoke: extend `--ui-smoke DIR` to open the animation panel, scrub to a
   fixed frame, and capture the window; existing smoke runner already exercises
   native editor and window capture.

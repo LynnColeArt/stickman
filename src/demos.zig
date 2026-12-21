@@ -23,12 +23,14 @@ fn loopKeys(doc: *d.Document, a: std.mem.Allocator, edge: [2]u32, frames: u32, a
 fn clock(doc: *d.Document, frames: u32) void {
     doc.anim.data.clock.fps = 24;
     doc.anim.data.clock.loop = .{ .first = 1, .last = frames };
+    doc.anim.data.export_full = true;
     doc.anim.data.fixup();
 }
 
 /// A stick figure swinging its legs and arms in a loop.
 pub fn walking(a: std.mem.Allocator) !d.Document {
     var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 8 };
+    errdefer doc.deinit();
     const frames = 12;
 
     const pelvis = try doc.add(.{ 0, 0, 0 }, 0.09);
@@ -70,6 +72,7 @@ pub fn walking(a: std.mem.Allocator) !d.Document {
 /// A fish whose spine chain sways in a traveling wave.
 pub fn swimming(a: std.mem.Allocator) !d.Document {
     var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 8 };
+    errdefer doc.deinit();
     const frames = 10;
 
     const nose = try doc.add(.{ -0.35, 0, 0 }, 0.12);
@@ -93,6 +96,7 @@ pub fn swimming(a: std.mem.Allocator) !d.Document {
 /// A tree with a trunk and two branches bending in the wind.
 pub fn swaying(a: std.mem.Allocator) !d.Document {
     var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 8 };
+    errdefer doc.deinit();
     const frames = 20;
 
     const root = try doc.add(.{ 0, -1.0, 0 }, 0.14);

@@ -5,15 +5,19 @@ const viewport = @import("viewport.zig");
 const live = @import("live.zig");
 const edits = @import("edits.zig");
 const anim_ui = @import("animation_ui.zig");
+const recovery = @import("recovery.zig");
 const D = core.document.Document;
 const Slider = @import("slider.zig").Slider;
 const Property = @import("slider.zig").Property;
 const is_macos = @import("builtin").os.tag == .macos;
 const Tab = enum(c_int) { point, branch, surface };
+const inspector_min_width = 340;
 pub var app: *App = undefined;
 pub const App = struct {
     a: std.mem.Allocator,
     io: std.Io,
+    point_color: core.color.RGB = core.color.default_srgb,
+    recovery: ?recovery.Slot = null,
     doc: D = .{},
     history: core.document.History = undefined,
     history_initialized: bool = false,
@@ -44,6 +48,7 @@ pub const App = struct {
     refine: ?*c.GtkWidget = null,
     branch_negative: ?*c.GtkWidget = null,
     symmetry: ?*c.GtkWidget = null,
+    create_point: ?*c.GtkWidget = null,
     copy_x: ?*c.GtkWidget = null,
     copy_y: ?*c.GtkWidget = null,
     object_color: ?*c.GtkWidget = null,
@@ -51,7 +56,11 @@ pub const App = struct {
     camera: viewport.Camera = .{},
     guides: bool = true,
     updating: bool = false,
-    drag: enum { none, move, branch, object, resize, orbit, pan, slider } = .none,
+    drag: enum { none, move, branch, object, resize, orbit, pan, slider, group_key, position_key, bend_key } = .none,
+    motion_anchor: u32 = 0,
+    bend_inverse: core.geometry.math.Mat4 = core.geometry.math.identity,
+    bend_tip: core.surface.V = .{ 0, 0, 0 },
+    bend_twist: f32 = 0,
     before: ?D = null,
     drag_branch: usize = 0,
     drag_moved: bool = false,
@@ -64,6 +73,7 @@ pub const App = struct {
     resize_sign: f32 = 1,
     path: ?[]u8 = null,
     saved: ?[]u8 = null,
+    disk_digest: ?[32]u8 = null,
     live_server: ?live.Server = null,
     live_source: c_uint = 0,
     live_menu: ?*c.GtkWidget = null,
@@ -79,6 +89,7 @@ pub const App = struct {
     player_last_us: i64 = 0,
     job: ?*Job = null,
     queued: ?core.generation.Request = null,
+    displayed_points: std.ArrayList(core.document.Point) = .empty,
 };
 const Job = struct {
     request: core.generation.Request,
@@ -95,8 +106,12 @@ fn runJob(job: *Job) void {
     };
     job.done.store(true, .release);
 }
+fn discardQueued() void {
+    if (app.queued) |*queued| queued.document.deinit();
+    app.queued = null;
+}
 fn launchQueued() !void {
-    errdefer app.queued = null;
+    errdefer discardQueued();
     const request = app.queued orelse return;
     const job = try std.heap.page_allocator.create(Job);
     errdefer std.heap.page_allocator.destroy(job);
@@ -105,10 +120,11 @@ fn launchQueued() !void {
     job.thread = try std.Thread.spawn(.{}, runJob, .{job});
     app.job = job;
     app.queued = null;
+    anim_ui.refreshPanel();
 }
 fn invalidateJobs() void {
     app.revision += 1;
-    app.queued = null;
+    discardQueued();
     if (app.job) |job| job.cancelled.store(true, .release);
 }
 fn collectJob(_: ?*anyopaque) callconv(.c) c.gboolean {
@@ -120,18 +136,20 @@ fn collectJob(_: ?*anyopaque) callconv(.c) c.gboolean {
             if (job.request.revision == app.revision) {
                 // Move the worker-owned buffers onto the UI allocator only after completion.
                 if (copyPreview(mesh.*)) |_| {
-                    refresh();
                     var text_buffer: [96]u8 = undefined;
                     const text = std.fmt.bufPrintZ(&text_buffer, "{s} surface · {d} triangles", .{ if (app.mesh.mode == .ordinary) "Regular" else "Fused", app.mesh.indices.len / 3 }) catch "Surface ready";
                     status(text);
+                    refreshPose();
                 } else |err| report(err);
             }
         } else if (job.request.revision == app.revision) {
             if (job.failure) |failure| if (failure != error.Cancelled) report(failure);
         }
         // Release only after the optional mesh's deferred cleanup above has run.
+        job.request.document.deinit();
         std.heap.page_allocator.destroy(job);
         app.job = null;
+        anim_ui.refreshPanel();
     }
     launchQueued() catch |err| {
         app.queued = null;
@@ -164,11 +182,12 @@ fn waitSurface() !void {
     return error.PreviewTimeout;
 }
 fn shutdownJobs() void {
-    app.queued = null;
+    discardQueued();
     if (app.job) |job| {
         job.cancelled.store(true, .release);
         job.thread.?.join();
         if (job.mesh) |*mesh| mesh.deinit(std.heap.page_allocator);
+        job.request.document.deinit();
         std.heap.page_allocator.destroy(job);
         app.job = null;
     }
@@ -196,6 +215,12 @@ pub fn status(text: [*:0]const u8) void {
 }
 pub fn report(err: anyerror) void {
     const message: ?[*:0]const u8 = switch (err) {
+        error.ProjectTooLarge => "Project exceeds 64 MiB of JSON or 32 MiB compressed. Reduce geometry or captured shapes.",
+        error.InvalidStickFile => "The compressed project is incomplete or corrupt.",
+        error.UnsupportedStickFormat => "This project uses an unsupported Stick Man format.",
+        error.GroupLocked => "Unlock the group before editing its members",
+        error.UseEditRest => "Turn on Edit rest to change this point's size",
+        error.ConflictingObjectAnimation => "These objects already have separate position keys",
         error.AmbiguousMirrorPoint => "Several points match this X reflection. Turn off Mirror edits X to split only this branch.",
         error.GridBudgetExceeded, error.WorkBudgetExceeded => "Surface exceeds the generation limit. Increase cell size or simplify the form.",
         error.MeshBudgetExceeded => if (app.doc.generation.mode == .ordinary) "Regular surface has too many triangles. Use Smooth or simplify the structure." else "Surface has too many triangles. Increase cell size.",
@@ -230,7 +255,7 @@ fn showTab(tab: Tab) void {
 }
 fn updateHistoryMenu() void {
     const undo_enabled = @intFromBool(app.history.undo_count > 0);
-    const redo_enabled = @intFromBool(app.history.redo_count > 0);
+    const redo_enabled = @intFromBool(app.history.redoCount() > 0);
     if (is_macos) {
         c.g_simple_action_set_enabled(app.undo_action, undo_enabled);
         c.g_simple_action_set_enabled(app.redo_action, redo_enabled);
@@ -257,8 +282,12 @@ pub fn refresh() void {
     c.gtk_widget_set_sensitive(app.structure_actions, @intFromBool(selection != null));
     c.gtk_widget_set_sensitive(app.point_actions, @intFromBool(selection != null));
     for ([_]Property{ .x, .y, .z, .width, .height, .depth }, 0..) |prop, k| {
-        const value: ?f64 = if (selection) |i| (if (k < 3) app.doc.points[i].position[k] else app.doc.points[i].size()[k - 3]) else null;
-        slider(prop).display(value, selection != null, app.drag == .slider);
+        const value: ?f64 = if (selection) |i| blk: {
+            if (k >= 3) break :blk app.doc.points[i].size()[k - 3];
+            if (app.player.posed) |*pose| break :blk pose.controls[i][k];
+            break :blk app.doc.points[i].position[k];
+        } else null;
+        slider(prop).display(value, selection != null and (k < 3 or !poseEditing()), app.drag == .slider);
     }
     const fused = app.doc.generation.mode == .fused;
     const can_blend = selection != null and fused;
@@ -284,17 +313,19 @@ pub fn refresh() void {
     c.gtk_widget_set_sensitive(app.copy_x, @intFromBool(app.doc.point_count != 0));
     c.gtk_widget_set_sensitive(app.copy_y, @intFromBool(app.doc.point_count != 0));
     c.gtk_toggle_button_set_active(@ptrCast(app.symmetry), @intFromBool(app.doc.symmetry));
-    const title = std.fmt.allocPrintSentinel(app.a, "{s}Stick Man — {s}", .{ if (equalSaved()) "" else "• ", if (app.path) |p| std.fs.path.basename(p) else "Untitled" }, 0) catch return;
+    const title = std.fmt.allocPrintSentinel(app.a, "{s}Stick Man — {s}", .{ if (equalSaved()) "" else "• ", if (app.path) |p| std.fs.path.basename(p) else if (app.saved == null) "Recovered project" else "Untitled" }, 0) catch return;
     defer app.a.free(title);
     c.gtk_window_set_title(@ptrCast(app.window), title);
+    anim_ui.refreshPanel();
     c.gtk_widget_queue_draw(app.area);
 }
 fn rebuild() !void {
     try app.doc.validate();
+    stopPlayback();
     app.player.invalidateControl();
     invalidateJobs();
     if (app.doc.point_count > 0) {
-        app.queued = .{ .document = app.doc, .revision = app.revision };
+        app.queued = .{ .document = try app.doc.clone(), .revision = app.revision };
         if (app.job == null) try launchQueued();
         refresh();
         status("Generating surface…");
@@ -306,97 +337,156 @@ fn rebuild() !void {
     app.mesh = mesh;
     refresh();
 }
-pub fn commit(before: D) void {
-    if (app.doc.eql(&before)) {
-        refresh();
-        return;
+fn refreshAnimationEdit() void {
+    app.animation_revision += 1;
+    refreshPose();
+}
+
+fn refreshPose() void {
+    // The first live key may arrive before the first seek, or while a new
+    // surface is being built. Sample only against the matching mesh.
+    const panel = &app.panel.?;
+    if (!panel.rest_edit and app.mesh.revision == app.revision) {
+        const updated = if (app.player.playing)
+            app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds)
+        else
+            app.player.poseFrame(&app.doc, &app.mesh, app.revision, app.animation_revision, @floatFromInt(panel.playhead));
+        _ = updated catch |err| {
+            app.player.clearPose();
+            report(err);
+        };
     }
-    app.doc.validate() catch |err| {
-        app.doc = before;
+    anim_ui.refreshSelectedSample();
+    refresh();
+}
+
+pub fn commit(before: *D) void {
+    _ = commitChecked(before);
+}
+
+/// On rejection swap the failed edit back to the caller for disposal.
+fn commitChecked(before: *D) bool {
+    if (app.doc.eql(before)) {
+        refresh();
+        return false;
+    }
+    edits.checkLocks(before, &app.doc) catch |err| {
+        std.mem.swap(D, &app.doc, before);
+        refreshPose();
+        report(err);
+        return false;
+    };
+    // Every committed edit must fit both the saved file and recovery copy.
+    const encoded = app.doc.encode(app.a) catch |err| {
+        std.mem.swap(D, &app.doc, before);
         refresh();
         report(err);
-        return;
+        return false;
     };
-    const control_changed = !app.doc.controlEql(&before);
+    defer app.a.free(encoded);
+    core.document.format.checkFits(app.a, encoded) catch |err| {
+        std.mem.swap(D, &app.doc, before);
+        refresh();
+        report(err);
+        return false;
+    };
+    const control_changed = !app.doc.controlEql(before);
     if (control_changed) {
         rebuild() catch |err| {
-            app.doc = before;
+            std.mem.swap(D, &app.doc, before);
             refresh();
             report(err);
-            return;
+            return false;
         };
     } else {
-        // Animation-only commit: no generation queue, no weight invalidation.
-        app.animation_revision += 1;
-        if (app.player.playing or app.player.posed != null) {
-            _ = app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds) catch null;
-        }
-        refresh();
+        refreshAnimationEdit();
     }
+    defer if (app.drag != .slider) recovery.checkpoint();
     if (app.drag != .slider) {
-        app.history.record(&before);
+        app.history.record(before);
         updateHistoryMenu();
     }
-    const text = std.fmt.allocPrintSentinel(app.a, "{d} points  ·  {d} edges  ·  {d} triangles", .{ app.doc.point_count, app.doc.edge_count, app.mesh.indices.len / 3 }, 0) catch return;
+    const text = std.fmt.allocPrintSentinel(app.a, "{d} points  ·  {d} edges  ·  {d} triangles", .{ app.doc.point_count, app.doc.edge_count, app.mesh.indices.len / 3 }, 0) catch return true;
     defer app.a.free(text);
     if (app.job != null or app.queued != null) status("Generating surface…") else status(text);
+    return true;
 }
 fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request) !live.Response {
-    var file_path: ?[]const u8 = null;
     if (server.project_path) |path| {
-        const root = request.workspace;
-        if (std.mem.eql(u8, root, "/")) {
-            file_path = path[1..];
-        } else if (root.len > 0 and path.len > root.len and path[root.len] == '/' and std.mem.startsWith(u8, path, root)) {
-            file_path = path[root.len + 1 ..];
-        } else return .{ .status = .unavailable };
+        if (live.relativePath(request.workspace, path) == null) return .{ .status = .unavailable };
     }
     const revision = server.revision();
     const matches = std.mem.eql(u8, request.revision orelse "", &revision);
-    var result: live.Response = .{ .status = .ok, .file_path = file_path };
-    switch (request.action) {
-        .inspect => if (matches) return .{ .status = .unchanged },
-        .edit => {
-            if (!matches) {
-                result.status = .conflict;
-            } else if (app.before != null or app.file_dialog) {
-                return .{ .status = .busy, .message = "The editor is in a gesture or dialog. Try again when it finishes." };
-            } else {
-                if (request.operations.len > 512) return error.TooManyEdits;
-                var candidate = app.doc;
-                if (edits.apply(&candidate, request.operations)) |failure| {
-                    return .{ .status = .invalid, .message = try std.fmt.allocPrint(a, "Edit {d} ({s}): {s}", .{ failure.index, failure.name, @errorName(failure.cause) }) };
-                }
-                if (!candidate.eql(&app.doc)) {
-                    const before = app.doc;
-                    const previous_branch = app.branch;
-                    const previous_selection = app.selected;
-                    app.doc = candidate;
-                    app.branch = null;
-                    if (app.selected) |id| if (app.doc.index(id) == null) {
-                        app.selected = null;
-                    };
-                    commit(before);
-                    if (!candidate.eql(&app.doc)) {
-                        app.branch = previous_branch;
-                        app.selected = previous_selection;
-                        refresh();
-                        return error.LiveEditFailed;
-                    }
-                    server.observe(&app.doc);
-                }
-            }
-        },
+    if (request.action == .inspect) {
+        if (matches) return .{ .status = .unchanged };
+    } else {
+        if (!matches) return .{ .status = .conflict, .revision = try a.dupe(u8, &revision) };
+        if (app.before != null or app.drag != .none or app.panel.?.drag != null or app.panel.?.renaming != null or app.file_dialog)
+            return .{ .status = .busy, .message = "The editor is in a gesture or dialog. Try again when it finishes." };
+        switch (request.action) {
+            .inspect => unreachable,
+            .edit => if (try applyLiveEdits(a, request.operations)) |message| {
+                return .{ .status = .invalid, .message = message };
+            },
+            .save_project => {
+                const path = server.project_path orelse return error.UntitledProject;
+                const canonical = try std.Io.Dir.cwd().realPathFileAlloc(app.io, path, a);
+                if (!std.mem.eql(u8, path, canonical) or !core.document.format.isProject(path)) return error.InvalidProjectPath;
+                if ((try std.Io.Dir.cwd().statFile(app.io, path, .{})).kind != .file) return error.InvalidProjectPath;
+                try writeProject(path, .live_save);
+            },
+            .save_project_as => try writeProject(try live.projectPath(a, app.io, request), .live_create),
+            .new_project, .open_project => {
+                if (!equalSaved()) return error.UnsavedChanges;
+                const path = if (request.action == .open_project) try live.projectPath(a, app.io, request) else null;
+                try replaceProject(path, server);
+            },
+        }
+        try server.observe(&app.doc);
     }
     const current = server.revision();
-    result.revision = try a.dupe(u8, &current);
-    result.model = try server.snapshot.?.encode(a);
-    return result;
+    const model = try server.snapshot.?.encode(a);
+    return .{
+        .status = .ok,
+        .file_path = if (server.project_path) |path| live.relativePath(request.workspace, path) else null,
+        .revision = try a.dupe(u8, &current),
+        .model = model,
+        .dirty = app.saved == null or !std.mem.eql(u8, app.saved.?, model),
+    };
+}
+
+fn applyLiveEdits(a: std.mem.Allocator, operations: []const edits.Edit) !?[]const u8 {
+    const candidate = try a.create(D);
+    defer a.destroy(candidate);
+    candidate.* = try app.doc.clone();
+    defer candidate.deinit();
+    if (edits.apply(candidate, operations)) |failure| {
+        return try std.fmt.allocPrint(a, "Edit {d} ({s}): {s}", .{ failure.index, failure.name, @errorName(failure.cause) });
+    }
+    if (candidate.eql(&app.doc)) return null;
+    const previous_branch = app.branch;
+    const previous_selection = app.selected;
+    std.mem.swap(D, &app.doc, candidate);
+    app.branch = null;
+    if (app.selected) |id| if (app.doc.index(id) == null) {
+        app.selected = null;
+    };
+    if (!commitChecked(candidate)) {
+        app.branch = previous_branch;
+        app.selected = previous_selection;
+        refresh();
+        return error.LiveEditFailed;
+    }
+    return null;
 }
 fn pollLive(_: ?*anyopaque) callconv(.c) c.gboolean {
+    if (app.panel == null) return 1;
     const server = &app.live_server.?;
     // While a drag is in progress the editor can still cancel back to this document.
-    server.observe(if (app.before) |*before| before else &app.doc);
+    server.observe(if (app.before) |*before| before else &app.doc) catch |err| {
+        report(err);
+        return 1;
+    };
     server.poll(&liveRequest);
     return 1;
 }
@@ -440,15 +530,31 @@ fn shareLive(active: bool) void {
 fn shareLiveClicked(widget: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     shareLive(c.gtk_check_menu_item_get_active(widget) != 0);
 }
-fn draw(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboolean {
-    var view = app.mesh;
-    if (app.player.posed) |*p| {
-        // Lend posed positions and normals; the rest of the mesh is borrowed.
-        if (p.positions.len == app.mesh.positions.len and p.normals.len == app.mesh.normals.len) {
-            view = .{ .positions = p.positions, .normals = p.normals, .indices = app.mesh.indices, .colors = app.mesh.colors, .sources = app.mesh.sources, .revision = app.mesh.revision, .mode = app.mesh.mode };
+fn displayedMesh() core.surface.Mesh {
+    var mesh = app.mesh;
+    if (app.player.posed) |*pose| {
+        if (pose.positions.len == mesh.positions.len and pose.normals.len == mesh.normals.len) {
+            mesh.positions = pose.positions;
+            mesh.normals = pose.normals;
         }
     }
-    viewport.draw(app.a, cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), app.doc, view, app.camera, app.selected, app.branch, app.guides) catch |err| report(err);
+    return mesh;
+}
+
+fn displayedDocument() D {
+    var doc = app.doc;
+    if (app.player.posed) |*pose| {
+        if (pose.controls.len != doc.point_count) return doc;
+        app.displayed_points.resize(app.a, doc.point_count) catch return doc;
+        @memcpy(app.displayed_points.items, doc.pointSlice());
+        doc.points = app.displayed_points.items;
+        for (doc.points, pose.controls) |*point, position| point.position = position;
+    }
+    return doc;
+}
+
+fn draw(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboolean {
+    viewport.draw(app.a, cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), displayedDocument(), displayedMesh(), app.camera, app.selected, app.branch, app.guides) catch |err| report(err);
     return 1;
 }
 pub fn togglePlayClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
@@ -459,19 +565,29 @@ fn startPlayback() void {
         status("Add points first — animation deforms the generated surface");
         return;
     }
-    if (app.doc.anim.data.track_count == 0) {
-        status("Key a bend first: the playback tick only runs when tracks exist");
+    if (app.doc.anim.data.track_count == 0 and app.doc.anim.data.scene.key_count == 0) {
+        status("Add a keyframe to play the timeline");
         return;
     }
+    anim_ui.exitRestEdit();
+    const clock = app.doc.anim.data.clock;
+    if (clock.loop == null and app.panel.?.playhead >= clock.end) {
+        anim_ui.setPlayheadFrame(1);
+        anim_ui.revealPlayhead();
+    }
     app.player.playing = true;
+    app.player_last_us = c.g_get_monotonic_time();
     if (app.player_source == 0) {
         const interval: c_uint = @intCast(@max(1, 1000 / @as(u32, @max(1, app.doc.anim.data.clock.fps))));
         app.player_source = c.g_timeout_add(interval, &playbackTick, null);
     }
+    anim_ui.updateTransport();
     status("Playing animation");
 }
 pub fn stopPlayback() void {
     app.player.playing = false;
+    anim_ui.updateTransport();
+    app.player_last_us = 0;
     if (app.player_source != 0) {
         _ = c.g_source_remove(app.player_source);
         app.player_source = 0;
@@ -479,10 +595,9 @@ pub fn stopPlayback() void {
     c.gtk_widget_queue_draw(app.area);
 }
 pub fn resetPlaybackClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
-    stopPlayback();
-    app.player.seconds = 0;
-    app.player.clearPose();
-    c.gtk_widget_queue_draw(app.area);
+    const clock = app.doc.anim.data.clock;
+    anim_ui.setPlayheadFrame(if (clock.loop) |range| range.first else 1);
+    anim_ui.revealPlayhead();
     status("Playback stopped");
 }
 fn playbackTick(_: ?*anyopaque) callconv(.c) c.gboolean {
@@ -498,10 +613,15 @@ fn playbackTick(_: ?*anyopaque) callconv(.c) c.gboolean {
     app.player_last_us = now_us;
     const clock = app.doc.anim.data.clock;
     if (clock.loop == null) {
-        const end_seconds = @as(f64, @floatFromInt(clock.end)) / @as(f64, @floatFromInt(@max(1, clock.fps)));
+        const end_seconds = @as(f64, @floatFromInt(clock.end - 1)) / @as(f64, @floatFromInt(@max(1, clock.fps)));
         if (app.player.seconds >= end_seconds) {
             app.player.seconds = end_seconds;
             _ = app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds) catch null;
+            if (app.panel) |*panel| {
+                panel.playhead = clock.end;
+                anim_ui.updateFrameLabel();
+                c.gtk_widget_queue_draw(panel.strip);
+            }
             stopPlayback();
             return 0;
         }
@@ -512,7 +632,13 @@ fn playbackTick(_: ?*anyopaque) callconv(.c) c.gboolean {
         return 0;
     };
     if (app.panel) |*panel| {
-        panel.playhead = clock.displayFrame(app.player.seconds) catch 1;
+        const frame = clock.displayFrame(app.player.seconds) catch 1;
+        if (panel.playhead != frame) {
+            panel.playhead = frame;
+            anim_ui.updateFrameLabel();
+            anim_ui.revealPlayhead();
+        }
+        if (panel.selection.active != null) anim_ui.refreshSelectedSample();
         if (panel.strip) |strip| c.gtk_widget_queue_draw(strip);
     }
     c.gtk_widget_queue_draw(app.area);
@@ -524,13 +650,14 @@ fn editProperty(property: Property, number: f64) void {
         refresh();
         return;
     }
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     applyProperty(property, @floatCast(number)) catch |err| {
         refresh();
         report(err);
         return;
     };
-    commit(before);
+    commit(&before);
 }
 fn applyProperty(property: Property, value: f32) !void {
     switch (property) {
@@ -539,10 +666,27 @@ fn applyProperty(property: Property, value: f32) !void {
             const p = app.doc.points[app.doc.index(id).?];
             if (property == .point_blend) return app.doc.setPointBlend(id, value);
             if (property.isPosition()) {
+                if (poseEditing()) {
+                    const frame = app.panel.?.playhead;
+                    const anchor = app.doc.motionAnchor(id) orelse return error.InvalidSelection;
+                    const data = &app.doc.anim.data;
+                    var offset: core.surface.V = if (data.positionTrackIndex(anchor)) |i|
+                        try data.tracks[i].samplePosition(&app.doc.anim.data, @floatFromInt(frame))
+                    else
+                        .{ 0, 0, 0 };
+                    const index = app.doc.index(id).?;
+                    const posed = if (app.player.posed) |*pose| pose.controls[index] else p.position;
+                    const axis = @intFromEnum(property);
+                    var delta: core.surface.V = @splat(0);
+                    delta[axis] = value - posed[axis];
+                    offset = core.surface.add(offset, try data.scene.localDelta(data.scene.links[index], frame, delta));
+                    return data.setPositionKey(anchor, frame, offset);
+                }
                 var position = p.position;
                 position[@intFromEnum(property)] = value;
                 return app.doc.move(id, position);
             }
+            if (poseEditing()) return error.UseEditRest;
             var dims = p.size();
             dims[@intFromEnum(property) - @intFromEnum(Property.width)] = value;
             return app.doc.dimensions(id, dims);
@@ -609,57 +753,62 @@ fn nextBranch(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
 fn branchBlendChanged(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     if (app.updating) return;
     const edge = app.branch orelse return;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     const value: ?f32 = if (c.gtk_toggle_button_get_active(@ptrCast(app.branch_blend_inherit)) != 0) null else app.doc.generation.blend;
     app.doc.branchBlend(edge, value) catch |err| {
         refresh();
         report(err);
         return;
     };
-    commit(before);
+    commit(&before);
 }
 fn pointBlendChanged(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     if (app.updating) return;
     const id = app.selected orelse return;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     const value: ?f32 = if (c.gtk_toggle_button_get_active(@ptrCast(app.point_blend_global)) != 0) null else app.doc.generation.blend;
     app.doc.setPointBlend(id, value) catch |err| {
         refresh();
         report(err);
         return;
     };
-    commit(before);
+    commit(&before);
 }
 fn negativeChanged(_: ?*c.GtkToggleButton, _: ?*anyopaque) callconv(.c) void {
     if (app.updating) return;
     const id = app.selected orelse return;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     app.doc.setNegative(id, c.gtk_toggle_button_get_active(@ptrCast(app.negative)) != 0, false) catch |err| {
         refresh();
         report(err);
         return;
     };
-    commit(before);
+    commit(&before);
 }
 fn branchNegativeChanged(_: ?*c.GtkToggleButton, _: ?*anyopaque) callconv(.c) void {
     if (app.updating) return;
     const index = app.branch orelse return;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     app.doc.branchNegative(index, c.gtk_toggle_button_get_active(@ptrCast(app.branch_negative)) != 0) catch |err| {
         refresh();
         report(err);
         return;
     };
-    commit(before);
+    commit(&before);
 }
 fn structureNegative(negative: bool) void {
     const id = app.selected orelse return;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     app.doc.setNegative(id, negative, true) catch |err| {
         report(err);
         return;
     };
-    commit(before);
+    commit(&before);
 }
 fn cutStructure(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     structureNegative(true);
@@ -669,9 +818,10 @@ fn addStructure(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
 }
 fn setQuality(fine: bool) void {
     finishDrag();
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     app.doc.setQuality(fine);
-    commit(before);
+    commit(&before);
 }
 fn smoothQuality(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     setQuality(false);
@@ -681,20 +831,23 @@ fn fineQuality(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
 }
 fn modeChanged(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     if (app.updating) return;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     app.doc.generation.mode = if (c.gtk_combo_box_get_active(app.surface_mode) == 1) .fused else .ordinary;
-    commit(before);
+    commit(&before);
 }
 fn refinementChanged(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     if (app.updating) return;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     app.doc.generation.refine = c.gtk_toggle_button_get_active(@ptrCast(app.refine)) != 0;
-    commit(before);
+    commit(&before);
 }
 fn objectColorChanged(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     if (app.updating) return;
     const id = app.selected orelse return;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     var rgba: c.GdkRGBA = undefined;
     c.gtk_color_chooser_get_rgba(@ptrCast(app.object_color), &rgba);
     app.doc.setObjectColor(id, .{ @floatCast(rgba.red), @floatCast(rgba.green), @floatCast(rgba.blue) }) catch |err| {
@@ -702,22 +855,23 @@ fn objectColorChanged(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
         report(err);
         return;
     };
-    commit(before);
+    commit(&before);
 }
 fn symmetryChanged(_: ?*c.GtkToggleButton, _: ?*anyopaque) callconv(.c) void {
     if (app.updating) return;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     app.doc.symmetry = c.gtk_toggle_button_get_active(@ptrCast(app.symmetry)) != 0;
-    commit(before);
+    commit(&before);
 }
 fn mirrorCopyClicked(widget: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
     const axis: core.document.MirrorAxis = if (widget == app.copy_x) .x else .y;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     app.doc.mirrorCopy(axis) catch |err| {
         switch (err) {
-            error.PointLimit => status("Mirror copy exceeds the available control points."),
-            error.EdgeLimit => status("Mirror copy exceeds the 256-branch limit."),
+            error.PointLimit => status("No more point IDs are available."),
             else => report(err),
         }
         return;
@@ -726,12 +880,21 @@ fn mirrorCopyClicked(widget: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
         status(if (axis == .x) "All control points lie on X = 0." else "All control points lie on Y = 0.");
         return;
     }
-    commit(before);
+    commit(&before);
 }
+fn beginSnapshot() bool {
+    app.before = app.doc.clone() catch |err| {
+        app.drag = .none;
+        report(err);
+        return false;
+    };
+    return true;
+}
+
 fn sliderPress(_: ?*c.GtkWidget, event: *c.GdkEventButton, _: ?*anyopaque) callconv(.c) c.gboolean {
     if (event.button == 1 and app.drag == .none) {
         app.drag = .slider;
-        app.before = app.doc;
+        if (!beginSnapshot()) return 0;
     }
     return 0;
 }
@@ -753,33 +916,120 @@ fn finishDrag() void {
         field.applyEntry();
         break;
     };
+    defer {
+        if (app.before) |*before| before.deinit();
+        app.before = null;
+    }
     if (app.drag == .slider) {
         if (app.before) |before| if (!before.eql(&app.doc)) app.history.record(&before);
-        app.before = null;
+        recovery.checkpoint();
         app.drag = .none;
         refresh();
         return;
     }
-    if (app.drag == .move or app.drag == .branch or app.drag == .object or app.drag == .resize) if (app.before) |before| commit(before);
+    switch (app.drag) {
+        .move, .branch, .object, .resize, .group_key, .position_key, .bend_key => if (app.before) |*before| commit(before),
+        else => {},
+    }
     app.drag = .none;
-    app.before = null;
 }
 fn cancelDrag() void {
     if (app.drag == .orbit or app.drag == .pan) app.camera = app.start_camera;
     if (app.before) |before| {
-        app.doc = before;
-        rebuild() catch |err| report(err);
+        app.doc.replace(before);
+        switch (app.drag) {
+            .group_key, .position_key, .bend_key => refreshAnimationEdit(),
+            else => rebuild() catch |err| report(err),
+        }
     }
     app.drag = .none;
     app.before = null;
     c.gtk_widget_queue_draw(app.area);
     status("Edit cancelled");
 }
+fn poseEditing() bool {
+    const panel = app.panel orelse return false;
+    return !panel.rest_edit and (panel.playhead > 1 or app.doc.anim.data.track_count != 0 or app.doc.anim.data.scene.active());
+}
+
+fn beginPositionKey(id: u32) void {
+    const frame = app.panel.?.playhead;
+    anim_ui.setPlayheadFrame(frame);
+    const anchor = app.doc.motionAnchor(id) orelse return;
+    const data = &app.doc.anim.data;
+    const start_offset = if (data.positionTrackIndex(anchor)) |i|
+        data.tracks[i].samplePosition(&app.doc.anim.data, @floatFromInt(frame)) catch return
+    else
+        .{ 0, 0, 0 };
+    app.selected = id;
+    app.motion_anchor = anchor;
+    app.start_position = start_offset;
+    app.drag = .position_key;
+    if (!beginSnapshot()) return;
+    app.drag_moved = false;
+    refresh();
+    status("Drag to key this object's position");
+}
+
+fn beginBendKey(id: u32, edge: ?usize) !bool {
+    const frame = app.panel.?.playhead;
+    anim_ui.setPlayheadFrame(frame);
+    var derived = try core.rig.derive(app.a, &app.doc);
+    defer derived.deinit();
+    const index = for (derived.bones, 0..) |bone, i| {
+        if (bone.edge == null) continue;
+        if (if (edge) |branch| bone.edge == branch else bone.to == id) break i;
+    } else return false;
+    const bone = derived.bones[index];
+    const geometry = core.geometry.math;
+    const track = app.doc.anim.data.bendTrackConst(.{ bone.from, bone.to });
+    const bend = if (track) |t| try t.sampleBend(&app.doc.anim.data, @floatFromInt(frame)) else .{ 0, 0, 0 };
+    const world = if (app.player.posed) |*pose| pose.bone_world[index] else derived.rest_world[index];
+    app.bend_inverse = try geometry.inverse(geometry.mul(world, try geometry.inverse(try core.playback.eulerDelta(.{ bend[0], bend[1], bend[2] }))));
+    const offset = core.surface.sub(bone.to_pos, bone.from_pos);
+    app.bend_tip = try geometry.point(world, .{ @sqrt(core.surface.dot(offset, offset)), 0, 0 });
+    app.bend_twist = bend[0];
+    app.selected = bone.to;
+    app.branch = bone.edge;
+    app.drag_branch = bone.edge.?;
+    app.drag = .bend_key;
+    if (!beginSnapshot()) return false;
+    app.drag_moved = false;
+    refresh();
+    status("Drag to key this branch's pose");
+    return true;
+}
+
+fn groupDrag(id: u32) bool {
+    const panel = &app.panel.?;
+    const scene = &app.doc.anim.data.scene;
+    var at = scene.links[app.doc.index(id).?].parent;
+    if (scene.flag(at, "locked")) {
+        status("Group locked");
+        return true;
+    }
+    if (scene.flag(at, "hidden")) return true;
+    if (!panel.rest_edit) while (at) |parent| {
+        const group = scene.get(parent).?;
+        if (panel.selection.active == parent) {
+            anim_ui.setPlayheadFrame(panel.playhead);
+            app.drag = .group_key;
+            if (!beginSnapshot()) return true;
+            app.motion_anchor = parent;
+            app.drag_moved = false;
+            return true;
+        }
+        at = group.link.parent;
+    };
+    panel.selection.clear();
+    return false;
+}
 fn beginObjectDrag(id: u32) void {
+    if (poseEditing()) return beginPositionKey(id);
     app.selected = id;
     app.drag = .object;
     app.drag_moved = false;
-    app.before = app.doc;
+    if (!beginSnapshot()) return;
     showTab(.point);
     refresh();
     status("Drag to move the whole object · Esc cancels");
@@ -799,11 +1049,11 @@ fn press(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.
     const w: f32 = @floatFromInt(c.gtk_widget_get_allocated_width(app.area));
     const h: f32 = @floatFromInt(c.gtk_widget_get_allocated_height(app.area));
     const whole_object = e.state & c.GDK_SHIFT_MASK != 0;
-    if (app.guides and !whole_object) if (app.selected) |id| {
+    if (app.guides and !whole_object and !poseEditing()) if (app.selected) |id| {
         const point = app.doc.points[app.doc.index(id).?];
         if (viewport.pickResizeHandle(point, app.camera, w, h, e.x, e.y)) |handle| {
             app.drag = .resize;
-            app.before = app.doc;
+            if (!beginSnapshot()) return 1;
             app.start_dimensions = point.size();
             app.resize_axis = handle.axis;
             app.resize_sign = handle.sign;
@@ -813,8 +1063,10 @@ fn press(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.
     var nearest: f64 = 16 * 16;
     var front = -std.math.inf(f32);
     var hit: ?u32 = null;
-    if (app.guides) for (app.doc.pointSlice()) |p| {
-        const q = app.camera.project(p.position, w, h);
+    if (app.guides) for (app.doc.pointSlice(), 0..) |p, i| {
+        if (app.doc.hidden(p.id)) continue;
+        const position = if (app.player.posed) |*pose| pose.controls[i] else p.position;
+        const q = app.camera.project(position, w, h);
         const distance = (q[0] - e.x) * (q[0] - e.x) + (q[1] - e.y) * (q[1] - e.y);
         if (distance < nearest or (hit != null and distance == nearest and (q[2] > front or (q[2] == front and app.selected == p.id)))) {
             nearest = distance;
@@ -823,6 +1075,14 @@ fn press(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.
         }
     };
     if (hit) |id| {
+        if (groupDrag(id)) return 1;
+        if (poseEditing() and !whole_object) {
+            if (!(beginBendKey(id, null) catch |err| {
+                report(err);
+                return 1;
+            })) beginPositionKey(id);
+            return 1;
+        }
         if (whole_object) {
             beginObjectDrag(id);
             return 1;
@@ -831,13 +1091,21 @@ fn press(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.
         showTab(.point);
         refresh();
         app.drag = .move;
-        app.before = app.doc;
+        if (!beginSnapshot()) return 1;
         app.start_position = app.doc.points[app.doc.index(id).?].position;
         status("Drag point to reshape · Shift-drag to move the whole object");
-    } else if (if (app.guides) viewport.pickBranch(app.doc, app.camera, @floatCast(e.x), @floatCast(e.y), w, h) else null) |branch_hit| {
+    } else if (if (app.guides) viewport.pickBranch(displayedDocument(), app.camera, @floatCast(e.x), @floatCast(e.y), w, h) else null) |branch_hit| {
         const branch = app.doc.edges[branch_hit.index];
+        if (groupDrag(branch.a)) return 1;
         if (whole_object) {
             beginObjectDrag(if (branch_hit.along <= 0.5) branch.a else branch.b);
+            return 1;
+        }
+        if (poseEditing()) {
+            if (!(beginBendKey(branch.b, branch_hit.index) catch |err| {
+                report(err);
+                return 1;
+            })) status("Drag a joint to pose a branch in the object rig");
             return 1;
         }
         // Keep a selected endpoint when possible; otherwise choose the nearer one.
@@ -846,13 +1114,15 @@ fn press(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.
         showTab(.branch);
         refresh();
         app.drag = .branch;
-        app.before = app.doc;
+        if (!beginSnapshot()) return 1;
         app.drag_branch = branch_hit.index;
         app.drag_moved = false;
         status("Drag branch to move both endpoints · Esc cancels");
-    } else if (viewport.pickSurface(app.mesh, app.camera, @floatCast(e.x), @floatCast(e.y), w, h)) |surface| {
+    } else if (viewport.pickSurface(&displayedDocument(), displayedMesh(), app.camera, @floatCast(e.x), @floatCast(e.y), w, h)) |surface| {
         if (app.mesh.revision == app.revision) {
-            if (viewport.surfacePoint(app.doc, app.mesh, surface)) |id| beginObjectDrag(id);
+            if (viewport.surfacePoint(displayedDocument(), app.mesh, surface)) |id| {
+                if (!groupDrag(id)) beginObjectDrag(id);
+            }
         } else status("Preview updating · Shift-drag a point to move its object");
     } else {
         app.drag = .orbit;
@@ -894,13 +1164,66 @@ fn motion(_: ?*c.GtkWidget, event: ?*c.GdkEventMotion, _: ?*anyopaque) callconv(
         rebuild() catch |err| report(err);
         return 1;
     }
+    if (app.drag == .group_key or app.drag == .position_key or app.drag == .bend_key) {
+        if (!app.drag_moved and dx * dx + dy * dy <= 9) return 1;
+        const camera = app.start_camera;
+        const f = camera.factor(@floatFromInt(c.gtk_widget_get_allocated_width(app.area)), @floatFromInt(c.gtk_widget_get_allocated_height(app.area)));
+        const delta = core.surface.add(core.surface.scale(camera.right(), dx / f), core.surface.scale(camera.up(), -dy / f));
+        const base = if (app.before) |*b| b else return 1;
+        var candidate = base.clone() catch return 1;
+        defer candidate.deinit();
+        const frame = app.panel.?.playhead;
+        const data = &candidate.anim.data;
+        if (app.drag == .group_key) {
+            const g = data.scene.get(app.motion_anchor) orelse return 1;
+            var value = data.scene.sample(g.id, @floatFromInt(frame));
+            value.position = core.surface.add(value.position, data.scene.localDelta(g.link, frame, delta) catch return 1);
+            data.scene.set(.{ .group = g.id, .frame = frame, .value = value }) catch |err| {
+                report(err);
+                return 1;
+            };
+            data.fixup();
+        } else if (app.drag == .position_key) {
+            const relative = data.scene.localDelta(data.scene.links[candidate.index(app.motion_anchor).?], frame, delta) catch return 1;
+            data.setPositionKey(app.motion_anchor, frame, core.surface.add(app.start_position, relative)) catch |err| {
+                report(err);
+                return 1;
+            };
+        } else {
+            const local = core.geometry.math.point(app.bend_inverse, core.surface.add(app.bend_tip, delta)) catch return 1;
+            const length = @sqrt(core.surface.dot(local, local));
+            if (length <= 1e-6) return 1;
+            const edge = candidate.edges[app.drag_branch];
+            const endpoints = [2]u32{ edge.a, edge.b };
+            if (frame > 1 and data.bendTrackIndex(endpoints) == null) {
+                _ = data.setBendKey(endpoints, 1, .{ 0, 0, 0 }) catch |err| {
+                    report(err);
+                    return 1;
+                };
+            }
+            const bend = [3]f32{
+                app.bend_twist,
+                -std.math.asin(std.math.clamp(local[2] / length, -1, 1)),
+                std.math.atan2(local[1], local[0]),
+            };
+            _ = data.setBendKey(endpoints, frame, bend) catch |err| {
+                report(err);
+                return 1;
+            };
+        }
+        app.drag_moved = true;
+        std.mem.swap(D, &app.doc, &candidate);
+        refreshAnimationEdit();
+        return 1;
+    }
     if (app.drag == .branch or app.drag == .object) {
         if (!app.drag_moved and dx * dx + dy * dy <= 9) return 1;
         const before = app.before orelse return 1;
         const camera = app.start_camera;
         const f = camera.factor(@floatFromInt(c.gtk_widget_get_allocated_width(app.area)), @floatFromInt(c.gtk_widget_get_allocated_height(app.area)));
         const delta = core.surface.add(core.surface.scale(camera.right(), dx / f), core.surface.scale(camera.up(), -dy / f));
-        var candidate = before;
+        var candidate = before.clone() catch return 1;
+        defer candidate.deinit();
         if (app.drag == .object) {
             candidate.translateObject(app.selected.?, delta) catch |err| {
                 report(err);
@@ -913,7 +1236,7 @@ fn motion(_: ?*c.GtkWidget, event: ?*c.GdkEventMotion, _: ?*anyopaque) callconv(
                 moveRegularPreview(&candidate);
                 return 1;
             }
-            app.doc = candidate;
+            std.mem.swap(D, &app.doc, &candidate);
             rebuild() catch |err| report(err);
         }
         return 1;
@@ -922,16 +1245,13 @@ fn motion(_: ?*c.GtkWidget, event: ?*c.GdkEventMotion, _: ?*anyopaque) callconv(
     const id = app.selected orelse return 0;
     const f = app.camera.factor(@floatFromInt(c.gtk_widget_get_allocated_width(app.area)), @floatFromInt(c.gtk_widget_get_allocated_height(app.area)));
     const p = core.surface.add(app.start_position, core.surface.add(core.surface.scale(app.camera.right(), dx / f), core.surface.scale(app.camera.up(), -dy / f)));
-    var candidate = app.doc;
-    candidate.move(id, p) catch return 1;
-    candidate.validate() catch return 1;
-    app.doc = candidate;
+    app.doc.move(id, p) catch return 1;
     rebuild() catch |err| report(err);
     return 1;
 }
 // A rigid translation preserves Regular tessellation and normals. Move the
 // affected vertex runs immediately so the surface follows every pointer event.
-fn moveRegularPreview(candidate: *const D) void {
+fn moveRegularPreview(candidate: *D) void {
     for (app.mesh.sources, 0..) |source, i| {
         const index = app.doc.index(source.point).?;
         const delta = core.surface.sub(candidate.points[index].position, app.doc.points[index].position);
@@ -939,7 +1259,7 @@ fn moveRegularPreview(candidate: *const D) void {
         const end = if (i + 1 < app.mesh.sources.len) app.mesh.sources[i + 1].first_vertex else app.mesh.positions.len;
         for (app.mesh.positions[source.first_vertex..end]) |*p| p.* = core.surface.add(p.*, delta);
     }
-    app.doc = candidate.*;
+    std.mem.swap(D, &app.doc, candidate);
     invalidateJobs();
     app.mesh.revision = app.revision;
     refresh();
@@ -960,24 +1280,71 @@ fn extend(branch: bool) void {
         status("Select a point first");
         return;
     };
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     const p = app.doc.points[app.doc.index(id).?];
     app.selected = app.doc.extend(id, if (branch) .{ if (p.position[0] < 0) -0.45 else 0.45, 0.18, 0 } else .{ 0, 0.45, 0 }) catch |err| {
         report(err);
         return;
     };
     showTab(.point);
-    commit(before);
+    commit(&before);
 }
-fn addClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+fn addSessionPoint(position: core.surface.V) !u32 {
+    return app.doc.addSized(position, @splat(0.4), app.point_color);
+}
+
+fn startupPointColor(io: std.Io) core.color.RGB {
+    var sample: u16 = undefined;
+    io.random(std.mem.asBytes(&sample));
+    const hue = @as(f32, @floatFromInt(sample)) * (6.0 / 65536.0);
+    const sector: u8 = @intFromFloat(@floor(hue));
+    const blend = hue - @as(f32, @floatFromInt(sector));
+    const low = 0.32;
+    const high = 0.94;
+    const rising = low + (high - low) * blend;
+    const falling = high - (high - low) * blend;
+    return switch (sector) {
+        0 => .{ high, rising, low },
+        1 => .{ falling, high, low },
+        2 => .{ low, high, rising },
+        3 => .{ low, falling, high },
+        4 => .{ rising, low, high },
+        else => .{ high, low, falling },
+    };
+}
+
+// Search outward in square rings, within the document's coordinate range.
+fn freePointPosition() ?core.surface.V {
+    var radius: i32 = 0;
+    while (@as(f32, @floatFromInt(radius)) * 0.6 <= 100) : (radius += 1) {
+        var x = -radius;
+        while (x <= radius) : (x += 1) {
+            var z = -radius;
+            while (z <= radius) : (z += if (@abs(x) == radius) @as(i32, 1) else 2 * radius) {
+                const position: core.surface.V = .{ @as(f32, @floatFromInt(x)) * 0.6, 0, @as(f32, @floatFromInt(z)) * 0.6 };
+                for (app.doc.pointSlice()) |point| {
+                    const offset = core.surface.sub(point.position, position);
+                    const separation = point.radius + 0.22;
+                    if (core.surface.dot(offset, offset) < separation * separation) break;
+                } else return position;
+            }
+        }
+    }
+    return null;
+}
+
+pub fn addClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
-    const before = app.doc;
-    app.selected = app.doc.add(.{ 0, 0, 0 }, 0.2) catch |err| {
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
+    const position = freePointPosition() orelse return status("No free position on the ground plane");
+    app.selected = addSessionPoint(position) catch |err| {
         report(err);
         return;
     };
     showTab(.point);
-    commit(before);
+    commit(&before);
 }
 fn extendClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     extend(false);
@@ -985,13 +1352,14 @@ fn extendClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
 fn splitClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
     const i = app.branch orelse return;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     app.selected = app.doc.splitBranch(i) catch |err| {
         report(err);
         return;
     };
     showTab(.point);
-    commit(before);
+    commit(&before);
 }
 fn branchClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     extend(true);
@@ -999,36 +1367,39 @@ fn branchClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
 fn deleteClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
     const id = app.selected orelse return;
-    const before = app.doc;
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
     app.doc.delete(id) catch |err| {
         report(err);
         return;
     };
     app.selected = null;
-    commit(before);
+    commit(&before);
 }
 fn undoClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     cancelActive();
-    const before = app.doc;
-    if (app.history.undo(&app.doc)) {
-        if (app.doc.controlEql(&before)) {
-            app.animation_revision += 1;
-            refresh();
-        } else rebuild() catch |err| report(err);
-    }
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
+    if (app.history.undo(&app.doc)) refreshHistoryEdit(&before);
 }
 fn redoClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     cancelActive();
-    const before = app.doc;
-    if (app.history.redo(&app.doc)) {
-        if (app.doc.controlEql(&before)) {
-            app.animation_revision += 1;
-            refresh();
-        } else rebuild() catch |err| report(err);
+    var before = app.doc.clone() catch |err| return report(err);
+    defer before.deinit();
+    if (app.history.redo(&app.doc)) refreshHistoryEdit(&before);
+}
+fn refreshHistoryEdit(before: *const D) void {
+    defer recovery.checkpoint();
+    if (!app.doc.controlEql(before)) {
+        rebuild() catch |err| report(err);
+        return;
     }
+    refreshAnimationEdit();
 }
 fn cancelActive() void {
+    anim_ui.cancelRename();
     if (app.drag != .none) cancelDrag();
+    anim_ui.cancelDrag();
 }
 fn resetCamera(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     app.camera = .{};
@@ -1067,12 +1438,13 @@ fn choose(save: bool, glb: bool) ?[]u8 {
     defer c.g_object_unref(dialog);
     const chooser: ?*c.GtkFileChooser = @ptrCast(dialog);
     const filter = c.gtk_file_filter_new();
-    c.gtk_file_filter_set_name(filter, if (glb) "GLB mesh (*.glb)" else "Stick Man project (*.stick.json)");
+    c.gtk_file_filter_set_name(filter, if (glb) "GLB mesh (*.glb)" else "Stick Man project (*.stick, *.stick.json)");
     c.gtk_file_filter_add_pattern(filter, if (glb) "*.glb" else "*.stick.json");
+    if (!glb) c.gtk_file_filter_add_pattern(filter, "*.stick");
     c.gtk_file_chooser_add_filter(chooser, filter);
     if (save) {
         c.gtk_file_chooser_set_do_overwrite_confirmation(chooser, 1);
-        c.gtk_file_chooser_set_current_name(chooser, if (glb) "figure.glb" else "figure.stick.json");
+        c.gtk_file_chooser_set_current_name(chooser, if (glb) "figure.glb" else "figure.stick");
     }
     app.file_dialog = true;
     defer app.file_dialog = false;
@@ -1083,33 +1455,78 @@ fn choose(save: bool, glb: bool) ?[]u8 {
     // Keep the chosen filename literal so overwrite confirmation covers it.
     return app.a.dupe(u8, path) catch null;
 }
+fn fileDigest(bytes: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
 fn saveAt(path: []const u8) !void {
+    try writeProject(path, .desktop);
+}
+
+fn writeProject(path: []const u8, mode: enum { desktop, live_save, live_create }) !void {
     const bytes = try app.doc.encode(app.a);
     errdefer app.a.free(bytes);
+    // Keep the dirty-state baseline in canonical JSON, and detect external
+    // writes against the actual bytes published to disk.
+    const compressed = if (core.document.format.compressedPath(path)) try core.document.format.pack(app.a, bytes) else null;
+    defer if (compressed) |buf| app.a.free(buf);
+    const on_disk = compressed orelse bytes;
     const owned_path = try app.a.dupe(u8, path);
     errdefer app.a.free(owned_path);
-    try atomicWrite(app.a, app.io, path, bytes);
+    const dir = std.Io.Dir.cwd();
+    if (mode == .live_create) {
+        // Allocate the server path before publishing. The socket servicing
+        // this request must survive even if the destination already exists.
+        const canonical = try app.a.dupeZ(u8, path);
+        errdefer app.a.free(canonical);
+        var file = try dir.createFileAtomic(app.io, path, .{});
+        defer file.deinit(app.io);
+        try file.file.writeStreamingAll(app.io, on_disk);
+        try file.link(app.io);
+        app.live_server.?.takePath(canonical);
+    } else {
+        if (mode == .live_save) {
+            const previous = try dir.readFileAlloc(app.io, path, app.a, .limited(core.document.file_limit));
+            defer app.a.free(previous);
+            if (app.disk_digest == null or !std.meta.eql(fileDigest(previous), app.disk_digest.?)) return error.ProjectChangedOnDisk;
+        }
+        try atomicWrite(app.a, app.io, path, on_disk);
+        if (mode == .desktop) {
+            if (app.live_server) |*server| server.setPath(owned_path) catch closeLive();
+        }
+    }
+    if (app.live_server) |*server| server.generation += 1;
     if (app.path) |old| app.a.free(old);
     if (app.saved) |old| app.a.free(old);
     app.path = owned_path;
     app.saved = bytes;
-    if (app.live_server) |*server| server.setPath(owned_path) catch closeLive();
+    recovery.clear();
+    app.disk_digest = fileDigest(on_disk);
     refresh();
     status("Project saved");
 }
+/// False means the user dismissed the filename dialog.
+fn saveProject(save_as: bool) !bool {
+    if (!save_as) {
+        if (app.path) |path| {
+            try saveAt(path);
+            return true;
+        }
+    }
+    const path = choose(true, false) orelse return false;
+    defer app.a.free(path);
+    try saveAt(path);
+    return true;
+}
 fn saveClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
-    if (app.path) |path| {
-        saveAt(path) catch |err| report(err);
-        return;
-    }
-    saveAsClicked(null, null);
+    _ = saveProject(false) catch |err| report(err);
 }
 fn saveAsClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
-    const path = choose(true, false) orelse return;
-    defer app.a.free(path);
-    saveAt(path) catch |err| report(err);
+    _ = saveProject(true) catch |err| report(err);
 }
 fn confirmDiscard() bool {
     if (equalSaved()) return true;
@@ -1123,37 +1540,58 @@ fn confirmDiscard() bool {
     return response == c.GTK_RESPONSE_ACCEPT;
 }
 fn loadAt(path: []const u8) !void {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(app.io, path, app.a, .limited(1024 * 1024));
-    defer app.a.free(bytes);
-    const doc = try D.decode(app.a, bytes);
+    try replaceProject(path, null);
+}
+
+fn replaceProject(path: ?[]const u8, session: ?*live.Server) !void {
+    const bytes = if (path) |p| try std.Io.Dir.cwd().readFileAlloc(app.io, p, app.a, .limited(core.document.file_limit)) else null;
+    defer if (bytes) |data| app.a.free(data);
+    const doc = if (bytes) |data| try D.decode(app.a, data) else D{};
+    errdefer doc.deinit();
+    const queued = if (doc.point_count > 0) try doc.clone() else D{};
+    errdefer queued.deinit();
     const saved = try doc.encode(app.a);
     errdefer app.a.free(saved);
-    const filename = try app.a.dupe(u8, path);
-    errdefer app.a.free(filename);
-    const mesh = try core.generation.generate(app.a, .{ .document = .{} });
-    closeLive();
+    const filename = if (path) |p| try app.a.dupe(u8, p) else null;
+    errdefer if (filename) |p| app.a.free(p);
+    var mesh = try core.generation.generate(app.a, .{ .document = .{} });
+    errdefer mesh.deinit(app.a);
+    if (session) |server| {
+        try server.setPath(path);
+        // Even identical documents start a new history and invalidate old edits.
+        server.generation += 1;
+    } else closeLive();
+    stopPlayback();
+    app.player.invalidateControl();
+    app.player.seconds = 0;
+    anim_ui.resetDocument();
     invalidateJobs();
     app.mesh.deinit(app.a);
     app.mesh = mesh;
     if (doc.point_count == 0) app.mesh.revision = app.revision;
-    app.doc = doc;
+    app.doc.replace(doc);
     app.history.deinit();
     app.history = core.document.History.init(app.a);
     if (app.saved) |old| app.a.free(old);
     if (app.path) |old| app.a.free(old);
     app.saved = saved;
+    recovery.clear();
     app.path = filename;
+    app.disk_digest = if (bytes) |data| fileDigest(data) else null;
     app.branch = null;
     showTab(.point);
     app.selected = if (doc.point_count > 0) doc.points[0].id else null;
+    if (path == null) app.camera = .{};
     refresh();
     if (doc.point_count > 0) {
-        app.queued = .{ .document = doc, .revision = app.revision };
+        app.queued = .{ .document = queued, .revision = app.revision };
         if (app.job == null) launchQueued() catch |err| {
             report(err);
             return;
         };
         status("Project opened — generating surface…");
+    } else if (path == null) {
+        status("Blank canvas — Create an isolated point to begin");
     } else status("Project opened");
 }
 fn openClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
@@ -1166,33 +1604,7 @@ fn openClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
 fn newClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
     if (!confirmDiscard()) return;
-    const doc: D = .{};
-    const saved = doc.encode(app.a) catch |err| {
-        report(err);
-        return;
-    };
-    const mesh = core.generation.generate(app.a, .{ .document = doc }) catch |err| {
-        app.a.free(saved);
-        report(err);
-        return;
-    };
-    closeLive();
-    invalidateJobs();
-    app.mesh.deinit(app.a);
-    app.mesh = mesh;
-    app.mesh.revision = app.revision;
-    app.doc = doc;
-    app.history.deinit();
-    app.history = core.document.History.init(app.a);
-    app.selected = null;
-    showTab(.point);
-    app.camera = .{};
-    if (app.path) |p| app.a.free(p);
-    app.path = null;
-    if (app.saved) |p| app.a.free(p);
-    app.saved = saved;
-    refresh();
-    status("Blank canvas — Add isolated point to begin");
+    replaceProject(null, null) catch |err| report(err);
 }
 fn exportClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
@@ -1209,9 +1621,33 @@ fn exportClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     };
     status("GLB exported");
 }
+fn confirmClose() bool {
+    if (equalSaved()) return true;
+    const close_without_saving = 1;
+    const dialog = c.gtk_message_dialog_new(@ptrCast(app.window), c.GTK_DIALOG_MODAL, c.GTK_MESSAGE_QUESTION, c.GTK_BUTTONS_NONE, "%s", @as([*:0]const u8, "Save changes before closing?"));
+    _ = c.gtk_dialog_add_button(@ptrCast(dialog), "Save project", c.GTK_RESPONSE_ACCEPT);
+    const keep_editing = c.gtk_dialog_add_button(@ptrCast(dialog), "Keep editing", c.GTK_RESPONSE_CANCEL);
+    const discard = c.gtk_dialog_add_button(@ptrCast(dialog), "Close App", close_without_saving);
+    style(discard, "destructive-action");
+    c.gtk_dialog_set_default_response(@ptrCast(dialog), c.GTK_RESPONSE_CANCEL);
+    _ = c.gtk_widget_grab_focus(keep_editing);
+    app.file_dialog = true;
+    const response = c.gtk_dialog_run(@ptrCast(dialog));
+    c.gtk_widget_destroy(dialog);
+    app.file_dialog = false;
+    return switch (response) {
+        close_without_saving => true,
+        c.GTK_RESPONSE_ACCEPT => saveProject(false) catch |err| {
+            report(err);
+            return false;
+        },
+        else => false,
+    };
+}
 fn close(_: ?*c.GtkWidget, _: ?*c.GdkEvent, _: ?*anyopaque) callconv(.c) c.gboolean {
+    if (app.file_dialog) return 1;
     finishDrag();
-    return @intFromBool(!confirmDiscard());
+    return @intFromBool(!confirmClose());
 }
 fn destroy(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     c.gtk_main_quit();
@@ -1226,7 +1662,12 @@ fn key(_: ?*c.GtkWidget, event: ?*c.GdkEventKey, _: ?*anyopaque) callconv(.c) c.
         return 1;
     }
     if (e.state & menu_modifier != 0) return 0; // GTK dispatches the menu shortcuts.
-    if (c.gtk_window_get_focus(@ptrCast(app.window)) != app.area) return 0;
+    const focus = c.gtk_window_get_focus(@ptrCast(app.window));
+    if (e.keyval == ' ' and (focus == app.area or focus == app.panel.?.strip)) {
+        togglePlayClicked(null, null);
+        return 1;
+    }
+    if (focus != app.area) return 0;
     switch (e.keyval) {
         c.GDK_KEY_e => extend(false),
         c.GDK_KEY_b => extend(true),
@@ -1349,6 +1790,10 @@ fn createMacMenus(night: bool) void {
     defer c.g_object_unref(edit);
     app.undo_action = macAction(edit, "Undo", "undo", &undoClicked, &.{ "<Primary>z", null });
     app.redo_action = macAction(edit, "Redo", "redo", &redoClicked, &.{ "<Primary><Shift>z", "<Primary>y", null });
+    _ = macAction(edit, "Group", "group", &anim_ui.groupClicked, &.{ "<Primary>g", null });
+    _ = macAction(edit, "Ungroup", "ungroup", &anim_ui.ungroupClicked, &.{ "<Primary><Shift>g", null });
+    _ = macAction(edit, "Move into Selected Group", "move-into", &anim_ui.moveInto, &.{null});
+    _ = macAction(edit, "Move out of Group", "move-out", &anim_ui.moveOut, &.{null});
     c.g_menu_append_submenu(menus, "Edit", edit);
     const view = c.g_menu_new();
     defer c.g_object_unref(view);
@@ -1384,6 +1829,11 @@ fn createWindowMenus(bar: ?*c.GtkWidget, night: bool) void {
     app.redo_item = menuAction(edit, "_Redo", &redoClicked);
     shortcut(app.redo_item, group, 'z', true);
     c.gtk_widget_add_accelerator(app.redo_item, "activate", group, 'y', c.GDK_CONTROL_MASK, 0);
+    c.gtk_menu_shell_append(edit, c.gtk_separator_menu_item_new());
+    shortcut(menuAction(edit, "_Group", &anim_ui.groupClicked), group, 'g', false);
+    shortcut(menuAction(edit, "Ungroup", &anim_ui.ungroupClicked), group, 'g', true);
+    _ = menuAction(edit, "Move into selected group", &anim_ui.moveInto);
+    _ = menuAction(edit, "Move out of group", &anim_ui.moveOut);
     const view = submenu(menus, "_View");
     app.night_mode = checkMenu(view, "Night mode", night, &nightChanged);
     _ = checkMenu(view, "Show control structure", true, &guidesChanged);
@@ -1412,7 +1862,8 @@ fn createCommands(root: ?*c.GtkWidget, night: bool) void {
     c.gtk_widget_set_tooltip_text(app.symmetry, "Mirror edits across X");
     signal(app.symmetry, "toggled", &symmetryChanged);
     pack(bar, app.symmetry, false);
-    style(button(bar, "Add isolated point", &addClicked), "suggested-action");
+    app.create_point = button(bar, "Create isolated point", &addClicked);
+    style(app.create_point, "suggested-action");
 }
 pub fn page(name: [*:0]const u8) ?*c.GtkWidget {
     const content = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 9);
@@ -1468,7 +1919,7 @@ fn pointInspector() void {
     const color_row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 12);
     pack(point, color_row, false);
     pack(color_row, label("Object color"), true);
-    const rgba: c.GdkRGBA = .{ .red = 0.91, .green = 0.58, .blue = 0.35, .alpha = 1 };
+    const rgba: c.GdkRGBA = .{ .red = app.point_color[0], .green = app.point_color[1], .blue = app.point_color[2], .alpha = 1 };
     app.object_color = c.gtk_color_button_new_with_rgba(&rgba);
     c.gtk_color_chooser_set_use_alpha(app.object_color, 0);
     c.gtk_widget_set_tooltip_text(app.object_color, "Color of the connected structure");
@@ -1556,7 +2007,7 @@ fn create(window: ?*c.GtkWidget) void {
     const panel = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
     c.gtk_widget_set_name(panel, "inspector");
     c.gtk_widget_set_hexpand(panel, 0);
-    c.gtk_widget_set_size_request(panel, 340, -1);
+    c.gtk_widget_set_size_request(panel, inspector_min_width, -1);
     pack(body, panel, false);
     const title = label("Inspector");
     c.gtk_widget_set_name(title, "inspector-title");
@@ -1569,14 +2020,24 @@ fn create(window: ?*c.GtkWidget) void {
     pointInspector();
     branchInspector();
     surfaceInspector();
-    anim_ui.createPanel();
-    app.status = label("Blank canvas — Add isolated point to begin");
+    anim_ui.createPanel(root);
+    app.status = label("Extend the point to start a figure, or create an isolated point");
     c.gtk_widget_set_name(app.status, "status-bar");
     pack(root, app.status, false);
     refresh();
     anim_ui.refreshPanel();
     c.gtk_widget_show_all(app.window);
+    if (app.live_server != null) {
+        syncLiveMenu();
+        status("Live MCP sharing enabled for this document");
+    }
     c.gtk_widget_grab_focus(app.area);
+    if (app.recovery) |slot| {
+        if (slot.recovered) {
+            refreshPose();
+            status("Recovered unsaved work — use Save As to keep this copy");
+        }
+    } else if (app.smoke_dir == null) status("Crash recovery unavailable — save frequently");
     _ = c.g_timeout_add(25, &collectJob, null);
     if (app.smoke_dir != null) _ = c.g_timeout_add(400, &smokeTick, null);
 }
@@ -1584,13 +2045,23 @@ fn macActivate(application: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) voi
     if (app.window == null) create(c.gtk_application_window_new(application));
     c.gtk_window_present(app.window);
 }
-pub fn run(a: std.mem.Allocator, io: std.Io) !void {
-    try start(a, io, null);
+pub fn run(a: std.mem.Allocator, io: std.Io, share_live: bool) !void {
+    try start(a, io, null, share_live);
 }
-fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8) !void {
+fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8, share_live: bool) !void {
     app = try a.create(App);
     defer a.destroy(app);
-    app.* = .{ .a = a, .io = io, .smoke_dir = smoke_dir };
+    app.* = .{ .a = a, .io = io, .smoke_dir = smoke_dir, .point_color = startupPointColor(io) };
+    defer app.doc.deinit();
+    defer app.displayed_points.deinit(a);
+    defer if (app.before) |*before| before.deinit();
+    defer if (app.panel) |*panel| panel.deinit();
+    app.selected = try addSessionPoint(.{ 0, 0, 0 });
+    if (smoke_dir == null) app.recovery = recovery.Slot.init(std.mem.span(c.g_get_user_config_dir())) catch |err| blk: {
+        std.log.warn("Recovery unavailable: {s}", .{@errorName(err)});
+        break :blk null;
+    };
+    defer if (app.recovery) |slot| slot.close();
     app.history = core.document.History.init(a);
     app.player = core.playback.Player.init(a);
     defer app.player.deinit();
@@ -1601,9 +2072,10 @@ fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8) !void {
         if (app.path) |p| a.free(p);
         if (app.saved) |p| a.free(p);
     }
-    app.saved = try app.doc.encode(a);
+    if (app.recovery == null or !app.recovery.?.recovered) app.saved = try app.doc.encode(a);
     defer shutdownJobs();
     defer stopLive();
+    if (share_live) try startLive();
     if (is_macos) {
         app.application = c.gtk_application_new("com.lynncoleart.stickman", c.G_APPLICATION_NON_UNIQUE);
         defer c.g_object_unref(app.application);
@@ -1616,13 +2088,14 @@ fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8) !void {
         c.gtk_main();
     }
     if (app.smoke_failed) return error.UiSmokeFailed;
+    recovery.clear();
 }
 pub fn smoke(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, dir);
-    try start(a, io, dir);
+    try start(a, io, dir, false);
 }
 fn smokeTick(_: ?*anyopaque) callconv(.c) c.gboolean {
-    smokeActions() catch |err| {
+    smokeSuite() catch |err| {
         app.smoke_failed = true;
         report(err);
         std.debug.print("UI smoke failed: {s}\n", .{@errorName(err)});
@@ -1630,11 +2103,146 @@ fn smokeTick(_: ?*anyopaque) callconv(.c) c.gboolean {
     _ = c.g_timeout_add(400, &captureTick, null);
     return 0;
 }
-fn smokeActions() !void {
+fn smokeSuite() !void {
+    try smokeStartup();
+    try smokeGrowingTimeline();
+    try smokeActions();
+    try profileSmoke();
+    try playbackSmoke();
+}
+
+noinline fn smokeGrowingTimeline() !void {
+    // Load a legacy-sized drawing, then grow it with the actual GTK button.
+    var fixture: D = .{ .segments = 6, .rings = 4, .symmetry = false };
+    defer fixture.deinit();
+    for (0..128) |i| _ = try fixture.add(.{ @floatFromInt(i % 16), @floatFromInt(i / 16), 0 }, 0.1);
+    const bytes = try fixture.encode(app.a);
+    defer app.a.free(bytes);
+    const path = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "growing.stick" });
+    defer app.a.free(path);
+    const legacy = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "growing.stick.json" });
+    defer app.a.free(legacy);
+    try atomicWrite(app.a, app.io, legacy, bytes);
+    try loadAt(legacy);
+    c.gtk_button_clicked(app.create_point);
+    try waitSurface();
+    if (app.doc.point_count != 129 or app.selected != 129 or app.mesh.sources.len != 129) return error.PointGrowthFailed;
+    c.gtk_adjustment_set_value(app.panel.?.row_adjustment, 124);
+    try anim_ui.smokeRename(4, "Last point");
+    try std.testing.expectEqualStrings("Last point", app.doc.anim.object_names[128].text());
+    undoClicked(null, null);
+    undoClicked(null, null);
+    if (!app.doc.eql(&fixture)) return error.PointGrowthUndoFailed;
+    redoClicked(null, null);
+    redoClicked(null, null);
+    try waitSurface();
+    try std.testing.expectEqualStrings("Last point", app.doc.anim.object_names[128].text());
+    try saveAt(path);
+    if (!equalSaved()) return error.CompressedSaveDirty;
+    try loadAt(path);
+    try waitSurface();
+    try std.testing.expectEqualStrings("Last point", app.doc.anim.object_names[128].text());
+    newClicked(null, null);
+}
+
+noinline fn smokeStartup() !void {
+    if (app.doc.point_count != 1 or app.doc.edge_count != 0 or app.selected != 1 or app.mesh.positions.len == 0 or !equalSaved()) return error.SeedPointMissing;
+    if (!std.meta.eql(app.doc.points[0].color, app.point_color)) return error.SeedPointWrongColor;
+    const path = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "startup.stick.json" });
+    defer app.a.free(path);
+    try atomicWrite(app.a, app.io, path, app.saved.?);
+    c.gtk_button_clicked(app.create_point);
+    if (app.doc.point_count != 2 or app.doc.edge_count != 0 or !std.meta.eql(app.doc.points[1].color, app.doc.points[0].color)) return error.IsolatedPointDefaultMismatch;
+    try waitSurface();
+    try anim_ui.smokeGroups();
+    while (app.history.undo_count > 1) undoClicked(null, null);
+    anim_ui.resetDocument();
+    undoClicked(null, null);
+    if (!equalSaved()) return error.StartupUndoFailed;
+    try smokeLiveProjects();
+    newClicked(null, null);
+}
+
+pub noinline fn smokeGroupDrag() !void {
+    const old = try app.doc.clone();
+    defer old.deinit();
+    const screen = app.camera.project(app.player.posed.?.controls[0], @floatFromInt(c.gtk_widget_get_allocated_width(app.area)), @floatFromInt(c.gtk_widget_get_allocated_height(app.area)));
+    var event = std.mem.zeroes(c.GdkEventButton);
+    event.button = 1;
+    event.x = screen[0];
+    event.y = screen[1];
+    _ = press(app.area, &event, null);
+    if (app.drag != .group_key) return error.SmokeGroupDragMissing;
+    var move = std.mem.zeroes(c.GdkEventMotion);
+    move.x = event.x + 35;
+    move.y = event.y;
+    _ = motion(app.area, &move, null);
+    _ = release(app.area, &event, null);
+    const scene = &app.doc.anim.data.scene;
+    if (scene.find(1, 5) == null or app.doc.anim.data.track_count != 0) return error.SmokeGroupDragFailed;
+    undoClicked(null, null);
+    if (!old.anim.data.scene.eql(scene, app.doc.point_count)) return error.SmokeGroupDragUndoFailed;
+}
+
+noinline fn smokeLiveProjects() !void {
+    try startLive();
+    defer stopLive();
+    var arena = std.heap.ArenaAllocator.init(app.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const workspace = try std.Io.Dir.cwd().realPathFileAlloc(app.io, app.smoke_dir.?, a);
+    const server = &app.live_server.?;
+    try server.observe(&app.doc);
+    const initial = server.revision();
+    var req = live.Request{ .workspace = workspace, .action = .save_project, .revision = &initial };
+    try std.testing.expectError(error.UntitledProject, liveRequest(server, a, req));
+    try anim_ui.smokeRename(0, "Bell");
+    undoClicked(null, null);
+    if (!equalSaved()) return error.RenameUndoFailed;
+    redoClicked(null, null);
+    try server.observe(&app.doc);
+    req.action = .new_project;
+    if ((try liveRequest(server, a, req)).status != .conflict) return error.StaleNewAccepted;
+    const renamed = server.revision();
+    req.revision = &renamed;
+    try std.testing.expectError(error.UnsavedChanges, liveRequest(server, a, req));
+    req.action = .save_project_as;
+    req.file_path = "../escaped.stick.json";
+    try std.testing.expectError(error.InvalidProjectPath, liveRequest(server, a, req));
+    req.file_path = "startup.stick.json";
+    try std.testing.expectError(error.PathAlreadyExists, liveRequest(server, a, req));
+    req.file_path = try std.fmt.allocPrint(a, "layers-{s}.stick.json", .{initial[0..10]});
+    const saved = try liveRequest(server, a, req);
+    if (saved.dirty.? or !equalSaved()) return error.LiveSaveFailed;
+    try std.testing.expectEqualStrings(req.file_path.?, saved.file_path.?);
+    req.action = .edit;
+    req.operations = &.{.{ .rename_layer = .{ .point = 1, .name = "Jellyfish" } }};
+    req.revision = saved.revision;
+    const edited = try liveRequest(server, a, req);
+    if (!edited.dirty.?) return error.LiveRenameFailed;
+    req.revision = edited.revision;
+    req.action = .open_project;
+    try std.testing.expectError(error.UnsavedChanges, liveRequest(server, a, req));
+    req.action = .save_project;
+    req.revision = (try liveRequest(server, a, req)).revision;
+    req.action = .new_project;
+    const blank = try liveRequest(server, a, req);
+    if (blank.file_path != null or blank.dirty.? or app.doc.point_count != 0 or app.history.undo_count != 0) return error.LiveNewFailed;
+    req.action = .open_project;
+    req.revision = blank.revision;
+    const opened = try liveRequest(server, a, req);
+    if (opened.dirty.? or app.doc.point_count != 1 or app.history.undo_count != 0) return error.LiveOpenFailed;
+    try std.testing.expectEqualStrings("Jellyfish", app.doc.anim.object_names[0].text());
+    try waitSurface();
+}
+noinline fn smokeActions() !void {
     if (c.gtk_widget_get_sensitive(app.copy_x) != 0 or c.gtk_widget_get_sensitive(app.copy_y) != 0) return error.EmptyMirrorCopyEnabled;
     if (c.gtk_widget_get_sensitive(app.split_button) != 0 or c.gtk_widget_get_sensitive(slider(.width).scale) != 0) return error.EmptyInspectorEnabled;
     if (app.doc.generation.mode != .ordinary or c.gtk_combo_box_get_active(app.surface_mode) != 0) return error.BlankSurfaceMode;
     try smokeLiveEdits();
+    try smokeControls();
+}
+noinline fn smokeControls() !void {
     const night = nightPreference();
     if (is_macos) {
         c.g_action_group_activate_action(app.application, "night-mode", null);
@@ -1654,7 +2262,7 @@ fn smokeActions() !void {
         c.g_action_group_activate_action(app.application, "guides", null);
         if (!app.guides) return error.ShowGuidesMenuFailed;
     }
-    if (app.doc.point_count != 0 or app.doc.edge_count != 0 or app.mesh.positions.len != 0 or app.selected != null or !equalSaved()) return error.BlankStartupSmokeFailed;
+    if (app.doc.point_count != 0 or app.doc.edge_count != 0 or app.mesh.positions.len != 0 or app.selected != null or !equalSaved()) return error.BlankProjectSmokeFailed;
     try objectDragSmoke();
     try mirroredSplitSmoke();
     // A pristine blank project can be reset without an unsaved-work prompt.
@@ -1682,6 +2290,7 @@ fn smokeActions() !void {
     if (app.doc.point_count != 0 or app.mesh.positions.len != 0 or app.selected != null) return error.BlankRoundtripSmokeFailed;
     // Load an explicit fixture for the existing branching and navigation checks.
     var fixture = D.figure();
+    defer fixture.deinit();
     fixture.generation.mode = .ordinary; // A project saved with the old surface checkbox off.
     fixture.generation.cell_size = 0.12;
     const fixture_bytes = try fixture.encode(app.a);
@@ -1731,8 +2340,8 @@ fn smokeActions() !void {
     _ = press(app.area, &event, null);
     _ = motion(app.area, &move, null);
     _ = release(app.area, &event, null);
-    if (app.history.undo_count == 0 or app.history.undo_items[app.history.undo_count - 1] == null) return error.DragCommitSmokeFailed;
-    if (app.doc.eql(&app.history.undo_items[app.history.undo_count - 1].?.*)) return error.DragCommitSmokeFailed;
+    if (app.history.undo_count == 0) return error.DragCommitSmokeFailed;
+    if (app.doc.eql(app.history.snapshots.at(app.history.undo_count - 1))) return error.DragCommitSmokeFailed;
     undoClicked(null, null);
     app.selected = 17;
     deleteClicked(null, null);
@@ -1740,7 +2349,8 @@ fn smokeActions() !void {
     undoClicked(null, null);
     try waitSurface();
     // Navigation changes only the camera, preserving selection and undo history.
-    const navigation_doc = app.doc;
+    const navigation_doc = try app.doc.clone();
+    defer navigation_doc.deinit();
     const navigation_selection = app.selected;
     const navigation_undo_count = app.history.undo_count;
     const start_camera = app.camera;
@@ -1749,7 +2359,7 @@ fn smokeActions() !void {
     event.y = 20;
     move.x = 70;
     move.y = 45;
-    if (viewport.pickSurface(app.mesh, app.camera, 20, 20, @floatFromInt(c.gtk_widget_get_allocated_width(app.area)), @floatFromInt(c.gtk_widget_get_allocated_height(app.area))) != null) return error.BackgroundPickSmokeFailed;
+    if (viewport.pickSurface(&app.doc, app.mesh, app.camera, 20, 20, @floatFromInt(c.gtk_widget_get_allocated_width(app.area)), @floatFromInt(c.gtk_widget_get_allocated_height(app.area))) != null) return error.BackgroundPickSmokeFailed;
     _ = press(app.area, &event, null);
     if (app.drag != .orbit) return error.OrbitGestureSmokeFailed;
     _ = motion(app.area, &move, null);
@@ -1796,22 +2406,87 @@ fn smokeActions() !void {
     try atomicWrite(app.a, app.io, target, glb);
     newClicked(null, null);
     if (app.doc.point_count != 0 or !equalSaved()) return error.FinalBlankSmokeFailed;
-    try profileSmoke();
-    try playbackSmoke();
 }
-/// Drives the transport synchronously: the smoke runs inside one main-loop
-/// callback, so g_timeout events would not fire on their own.
-fn playbackSmoke() !void {
+noinline fn loadPlaybackFixture(project: []const u8) !void {
+    var figure: D = .{ .symmetry = false, .segments = 12, .rings = 8 };
+    defer figure.deinit();
+    const base = try figure.add(.{ 0, 0, 0 }, 0.2);
+    const tip = try figure.add(.{ 0, 0.75, 0 }, 0.16);
+    try figure.connect(base, tip);
+    const bytes = try figure.encode(app.a);
+    defer app.a.free(bytes);
+    try atomicWrite(app.a, app.io, project, bytes);
+    try loadAt(project);
+    try waitSurface();
+}
+/// Drive the transport synchronously because GTK timers cannot fire inside the smoke callback.
+noinline fn playbackSmoke() !void {
     if (app.panel == null) return error.AnimPanelMissing;
-    const edge = app.doc.edges[0];
-    const ops = [_]edits.Edit{
-        .{ .set_bend_key = .{ .edge = .{ edge.a, edge.b }, .frame = 1, .radians = .{ 0, 0, 0 } } },
-        .{ .set_bend_key = .{ .edge = .{ edge.a, edge.b }, .frame = 12, .radians = .{ 0, 0.3, 0 } } },
-        .{ .set_frame_rate = .{ .fps = 30 } },
-    };
-    if (!edits.animationOnly(&ops)) return error.AnimSmokeOpsMisclassified;
-    if (edits.apply(&app.doc, &ops) != null) return error.AnimSmokeApplyFailed;
-    app.animation_revision += 1;
+    const project = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "animation-authoring.stick.json" });
+    defer app.a.free(project);
+    try loadPlaybackFixture(project);
+    try anim_ui.smokeAuthoring();
+    try anim_ui.smokeRename(1, "Elbow");
+    try anim_ui.smokeRename(2, "Stretch");
+    try anim_ui.smokeExportRange();
+    undoClicked(null, null);
+    if (app.doc.anim.data.export_range != null) return error.ExportRangeUndoFailed;
+    try playbackHistorySmoke(project);
+}
+noinline fn playbackHistorySmoke(project: []const u8) !void {
+    const authored = try app.doc.clone();
+    defer authored.deinit();
+    try saveAt(project);
+    const animation_revision = app.animation_revision;
+    const undo_count = app.history.undo_count;
+    try anim_ui.smokeDragKey(0, 1, 12);
+    try anim_ui.smokeDragKey(1, 1, 6);
+    if (!app.doc.eql(&authored) or !equalSaved() or app.animation_revision != animation_revision or
+        app.history.undo_count != undo_count) return error.AnimCollisionChangedProject;
+
+    try anim_ui.smokeDragKey(0, 12, 13);
+    const moved = app.doc.anim.data.track(0) orelse return error.SmokeTrackMissing;
+    if (moved.findKey(&app.doc.anim.data, 12) != null or moved.findKey(&app.doc.anim.data, 13) == null or app.doc.anim.data.clock.end != 13) return error.AnimUnoccupiedDropFailed;
+    undoClicked(null, null);
+    if (!app.doc.eql(&authored) or !equalSaved()) return error.AnimMoveUndoFailed;
+
+    const geometry_revision = app.revision;
+    const sample_frame = 6;
+    anim_ui.setPlayheadFrame(sample_frame);
+    const original_pose = try app.a.dupe(core.surface.V, try animationSmokePositions());
+    defer app.a.free(original_pose);
+
+    try anim_ui.smokeEditKey(0, 12, "60");
+    const bent = try app.doc.clone();
+    defer bent.deinit();
+    const bend = bent.anim.data.tracks[0].keys(&bent.anim.data)[1];
+    try std.testing.expectApproxEqAbs(@as(f32, std.math.pi / 3.0), bend.value.bend[2], 1e-5);
+    anim_ui.setPlayheadFrame(sample_frame);
+    const bent_pose = try app.a.dupe(core.surface.V, try animationSmokePositions());
+    defer app.a.free(bent_pose);
+    if (std.mem.eql(u8, std.mem.sliceAsBytes(original_pose), std.mem.sliceAsBytes(bent_pose))) return error.AnimBendPoseUnchanged;
+
+    try anim_ui.smokeEditKey(1, sample_frame, "0.25");
+    const edited = try app.doc.clone();
+    defer edited.deinit();
+    const weight = edited.anim.data.tracks[1].keys(&edited.anim.data)[1];
+    try std.testing.expectEqual(@as(f32, 0.25), weight.value.weight);
+    const edited_pose = try app.a.dupe(core.surface.V, try animationSmokePositions());
+    defer app.a.free(edited_pose);
+    if (std.mem.eql(u8, std.mem.sliceAsBytes(bent_pose), std.mem.sliceAsBytes(edited_pose))) return error.AnimShapePoseUnchanged;
+
+    undoClicked(null, null);
+    try expectAnimationSmokeState(&bent, bent_pose);
+    undoClicked(null, null);
+    try expectAnimationSmokeState(&authored, original_pose);
+    if (!equalSaved()) return error.AnimUndoDirtyProject;
+    redoClicked(null, null);
+    try expectAnimationSmokeState(&bent, bent_pose);
+    redoClicked(null, null);
+    try expectAnimationSmokeState(&edited, edited_pose);
+    if (equalSaved() or app.revision != geometry_revision or app.job != null or app.queued != null) return error.AnimEditChangedSurface;
+
+    resetPlaybackClicked(null, null);
     togglePlayClicked(null, null);
     if (app.player_source == 0) return error.AnimSmokeNoTick;
     var ticks: usize = 0;
@@ -1820,25 +2495,26 @@ fn playbackSmoke() !void {
     if (!app.player.playing) return error.AnimSmokeStoppedEarly;
     resetPlaybackClicked(null, null);
     if (app.player.playing or app.player_source != 0) return error.AnimSmokeSourceLeak;
-    const shape_ops = [_]edits.Edit{
-        .{ .capture_shape = .{ .name = "smoke-shape" } },
-        .{ .set_weight_key = .{ .shape = 0, .frame = 6, .weight = 1 } },
-    };
-    if (!edits.animationOnly(&shape_ops)) return error.AnimShapeSmokeMisclassified;
-    if (edits.apply(&app.doc, &shape_ops) != null) return error.AnimShapeSmokeApplyFailed;
-    app.animation_revision += 1;
-    togglePlayClicked(null, null);
-    _ = playbackTick(null);
-    if (app.player.posed == null) return error.AnimShapeSmokeNoPose;
-    if (app.doc.anim.shape_count != 1) return error.AnimShapeSmokeCount;
-    resetPlaybackClicked(null, null);
+    try saveAt(project);
+    try loadAt(project);
+    try waitSurface();
+    anim_ui.setPlayheadFrame(sample_frame);
+    try expectAnimationSmokeState(&edited, edited_pose);
+    if (!equalSaved()) return error.AnimReopenDirtyProject;
     status("Playback smoke passed");
+}
+fn animationSmokePositions() ![]const core.surface.V {
+    return if (app.player.posed) |pose| pose.positions else error.AnimSmokeNoPose;
+}
+fn expectAnimationSmokeState(doc: *const D, positions: []const core.surface.V) !void {
+    if (!app.doc.eql(doc)) return error.AnimSmokeWrongDocument;
+    try std.testing.expectEqualSlices(core.surface.V, positions, try animationSmokePositions());
 }
 fn smokeLiveEdits() !void {
     try startLive();
     defer stopLive();
     const server = &app.live_server.?;
-    server.observe(&app.doc);
+    try server.observe(&app.doc);
     var arena = std.heap.ArenaAllocator.init(app.a);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1847,25 +2523,40 @@ fn smokeLiveEdits() !void {
         .{ .add_point = .{ .position = .{ -0.5, 0, 0 }, .size = .{ 0.3, 0.3, 0.3 } } },
         .{ .add_point = .{ .position = .{ 0.5, 0, 0 }, .size = .{ 0.4, 0.4, 0.4 } } },
         .{ .connect = .{ .endpoints = .{ 1, 2 } } },
+        .{ .set_position_key = .{ .point = 1, .frame = 1, .position = .{ 0, 0.5, 0 } } },
     };
     var request: live.Request = .{ .workspace = "/", .action = .edit, .revision = &initial, .operations = &operations };
     const result = try liveRequest(server, a, request);
     if (result.status != .ok or app.doc.edge_count != 1 or app.history.undo_count != 1 or equalSaved()) return error.LiveBatchNotApplied;
+    try waitSurface();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), displayedDocument().points[1].position[1], 1e-5);
     if ((try liveRequest(server, a, request)).status != .conflict) return error.LiveRevisionNotChecked;
     undoClicked(null, null);
-    server.observe(&app.doc);
+    try server.observe(&app.doc);
     const undone = server.revision();
     if (!equalSaved() or std.mem.eql(u8, &undone, &initial)) return error.LiveUndoFailed;
 
     addClicked(null, null);
-    server.observe(&app.doc);
+    try server.observe(&app.doc);
     request.revision = &undone;
     if ((try liveRequest(server, a, request)).status != .conflict or app.doc.point_count != 1) return error.LiveDesktopEditLost;
     const authored = server.revision();
     request.revision = &authored;
-    app.before = app.doc;
+    app.before = try app.doc.clone();
     if ((try liveRequest(server, a, request)).status != .busy) return error.LiveEditInterruptedGesture;
+    app.before.?.deinit();
     app.before = null;
+    try waitSurface();
+    anim_ui.setPlayheadFrame(5);
+    request.operations = &.{.{ .set_position_key = .{ .point = 1, .frame = 9, .position = .{ 1, 0, 0 } } }};
+    if ((try liveRequest(server, a, request)).status != .ok) return error.LiveKeyFailed;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), displayedDocument().points[0].position[0], 1e-5);
+    try std.testing.expectApproxEqAbs(app.mesh.positions[0][0] + 0.5, displayedMesh().positions[0][0], 1e-5);
+    undoClicked(null, null);
+    if (app.player.posed != null or app.doc.anim.data.track_count != 0) return error.LiveKeyUndoFailed;
+    redoClicked(null, null);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), displayedDocument().points[0].position[0], 1e-5);
+    undoClicked(null, null);
     undoClicked(null, null);
     if (!equalSaved()) return error.LiveDesktopUndoFailed;
 
@@ -1890,6 +2581,7 @@ fn objectDragSmoke() !void {
     const h: f32 = @floatFromInt(c.gtk_widget_get_allocated_height(app.area));
     const factor = camera.factor(w, h);
     var scene: D = .{ .generation = .{ .cell_size = 0.1 } };
+    defer scene.deinit();
     // Same colors and overlapping silhouettes. The foreground chain owns the hit.
     const sphere = try scene.add(.{ 0, 0, -1.2 }, 0.8);
     const left = try scene.add(.{ -0.65, 0, 0.4 }, 0.36);
@@ -1902,7 +2594,7 @@ fn objectDragSmoke() !void {
     var move = std.mem.zeroes(c.GdkEventMotion);
     for ([_]core.document.Mode{ .ordinary, .fused }) |mode| {
         scene.generation.mode = mode;
-        app.doc = scene;
+        app.doc.replace(try scene.clone());
         app.selected = sphere;
         try rebuild();
         try waitSurface();
@@ -1921,7 +2613,8 @@ fn objectDragSmoke() !void {
         _ = motion(app.area, &move, null);
         move.x = event.x + 36;
         _ = motion(app.area, &move, null);
-        var expected = scene;
+        var expected = try scene.clone();
+        defer expected.deinit();
         try expected.translateObject(left, .{ 36 / factor, 12 / factor, 0 });
         if (!app.doc.eql(&expected) or !std.meta.eql(camera, app.camera)) return error.WholeObjectDragFailed;
         if (mode == .ordinary) {
@@ -1978,10 +2671,12 @@ fn mirroredSplitSmoke() !void {
     c.gtk_button_clicked(app.copy_x);
     if (app.doc.point_count != 5 or app.doc.edge_count != 4) return error.OneSidedMirrorCopyFailed;
     c.gtk_toggle_button_set_active(@ptrCast(app.symmetry), 1);
-    const before = app.doc;
+    const before = try app.doc.clone();
+    defer before.deinit();
     const history_count = app.history.undo_count;
     c.gtk_button_clicked(app.split_button);
-    const split = app.doc;
+    const split = try app.doc.clone();
+    defer split.deinit();
     const joint = split.points[split.index(app.selected.?).?];
     if (split.point_count != 7 or split.edge_count != 6 or joint.mirror == null or app.history.undo_count != history_count + 1) return error.MirrorCopySplitFailed;
     const other = split.points[split.index(joint.mirror.?).?];
@@ -1998,16 +2693,19 @@ fn mirroredSplitSmoke() !void {
     newClicked(null, null);
 }
 fn mirrorCopySmoke() !void {
-    const original = app.doc;
+    const original = try app.doc.clone();
+    defer original.deinit();
     const history_count = app.history.undo_count;
     app.selected = null;
     refresh();
     for ([_]?*c.GtkWidget{ app.copy_x, app.copy_y }, 0..) |command, axis| {
         if (c.gtk_widget_get_sensitive(command) == 0) return error.GlobalMirrorNeedsSelection;
         c.gtk_button_clicked(command);
-        const copy = app.doc;
+        const copy = try app.doc.clone();
+        defer copy.deinit();
         if (copy.point_count <= original.point_count or copy.edge_count <= original.edge_count or app.history.undo_count != history_count + 1) return error.MirrorCopyCommandFailed;
-        var expected = original;
+        var expected = try original.clone();
+        defer expected.deinit();
         try expected.mirrorCopy(if (axis == 0) .x else .y);
         try waitSurface();
         if (!copy.eql(&expected) or app.selected != null or app.mesh.revision != app.revision) return error.WrongMirrorAxis;
@@ -2023,11 +2721,13 @@ fn inspectorSmoke() !void {
     app.branch = 3;
     showTab(.branch);
     refresh();
-    const before = app.doc;
+    const before = try app.doc.clone();
+    defer before.deinit();
     const count = app.history.undo_count;
     c.gtk_button_clicked(app.split_button);
     if (app.doc.point_count != before.point_count + 2 or app.selected != before.next_id or c.gtk_notebook_get_current_page(app.inspector) != @intFromEnum(Tab.point)) return error.SplitSelectionFailed;
-    const split = app.doc;
+    const split = try app.doc.clone();
+    defer split.deinit();
     if (is_macos) c.g_action_group_activate_action(app.application, "undo", null) else _ = c.gtk_widget_activate(app.undo_item);
     if (!app.doc.eql(&before)) return error.SplitUndoFailed;
     if (is_macos) c.g_action_group_activate_action(app.application, "redo", null) else _ = c.gtk_widget_activate(app.redo_item);
@@ -2070,7 +2770,8 @@ fn inspectorSmoke() !void {
 }
 fn heightHandleSmoke() !void {
     app.selected = 5; // A mirrored pair with width and depth inherited from the radius.
-    const before = app.doc;
+    const before = try app.doc.clone();
+    defer before.deinit();
     const count = app.history.undo_count;
     const camera = app.camera;
     defer app.camera = camera;
@@ -2097,7 +2798,8 @@ fn heightHandleSmoke() !void {
         move.x = event.x + 15;
         move.y = event.y - 8 * handle.sign;
         _ = motion(app.area, &move, null);
-        const edited = app.doc;
+        const edited = try app.doc.clone();
+        defer edited.deinit();
         const result = edited.points[edited.index(5).?].size();
         const expected = size[1] + 16 / (app.camera.factor(w, h) * @cos(app.camera.pitch));
         if (@abs(result[1] - expected) > 0.0001 or result[0] != size[0] or result[2] != size[2]) return error.HeightDragDimensionsFailed;
@@ -2121,12 +2823,22 @@ fn heightHandleSmoke() !void {
     }
     if (tested != 2) return error.MissingHeightHandles;
 }
-fn profileSmoke() !void {
-    const demo = D.carvedDemo();
-    const bytes = try demo.encode(app.a);
-    defer app.a.free(bytes);
+noinline fn profileSmoke() !void {
     const project = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "carved.stick.json" });
     defer app.a.free(project);
+    // Release the edit and quality snapshots before the nested export calls.
+    try profileEditSmoke(project);
+    try qualitySmoke();
+    try profileExportSmoke(project);
+    try colorSmoke();
+    try pointBlendSmoke();
+    try branchBlendSmoke();
+}
+noinline fn profileEditSmoke(project: []const u8) !void {
+    const demo = D.carvedDemo();
+    defer demo.deinit();
+    const bytes = try demo.encode(app.a);
+    defer app.a.free(bytes);
     try atomicWrite(app.a, app.io, project, bytes);
     try loadAt(project);
     c.gtk_combo_box_set_active(app.surface_mode, 0);
@@ -2140,7 +2852,8 @@ fn profileSmoke() !void {
     c.gtk_range_set_value(slider(.branch_depth).scale, 80);
     if (@abs(app.doc.edges[app.branch.?].width_scale - 1.2) > 0.00001 or @abs(app.doc.edges[app.branch.?].depth_scale - 0.8) > 0.00001) return error.BranchProfileSmokeFailed;
     // Exercise a real projected width handle and its transaction cancellation.
-    const before = app.doc;
+    const before = try app.doc.clone();
+    defer before.deinit();
     const width: f32 = @floatFromInt(c.gtk_widget_get_allocated_width(app.area));
     const height: f32 = @floatFromInt(c.gtk_widget_get_allocated_height(app.area));
     var width_tip = app.doc.points[0].position;
@@ -2183,7 +2896,10 @@ fn profileSmoke() !void {
     if (app.camera.zoom == zoom_before) return error.BackgroundNavigationSmokeFailed;
     try waitSurface();
     if (app.mesh.revision != app.revision or app.mesh.mode != .fused or app.mesh.indices.len == 0) return error.LatestPreviewSmokeFailed;
-    const before_quality = app.doc;
+}
+noinline fn qualitySmoke() !void {
+    const before_quality = try app.doc.clone();
+    defer before_quality.deinit();
     smoothQuality(null, null);
     try waitSurface();
     if (app.doc.generation.cell_size != 0.05 or app.doc.segments != 32) return error.SmoothQualitySmokeFailed;
@@ -2202,9 +2918,10 @@ fn profileSmoke() !void {
     try waitSurface();
     if (!app.doc.eql(&before_quality)) return error.QualityUndoSmokeFailed;
     const good_mesh_revision = app.mesh.revision;
-    const prior = app.doc;
+    var prior = try app.doc.clone();
+    defer prior.deinit();
     app.doc.generation.cell_size = 0.005;
-    commit(prior);
+    commit(&prior);
     if (waitSurface()) |_| {
         return error.ExpectedBudgetFailure;
     } else |err| {
@@ -2221,14 +2938,18 @@ fn profileSmoke() !void {
     } else |err| {
         if (err != error.PreviewFailed) return err;
     }
-    const repaired = app.doc;
+    var repaired = try app.doc.clone();
+    defer repaired.deinit();
     app.doc.generation.cell_size = 0.06;
-    commit(repaired);
+    commit(&repaired);
     try waitSurface();
     undoClicked(null, null); // The invalid quality setting is itself undoable.
     redoClicked(null, null);
     try waitSurface();
-    const saved = app.doc;
+}
+noinline fn profileExportSmoke(project: []const u8) !void {
+    const saved = try app.doc.clone();
+    defer saved.deinit();
     try saveAt(project);
     try loadAt(project);
     if (!app.doc.eql(&saved)) return error.ProfileRoundtripSmokeFailed;
@@ -2249,13 +2970,11 @@ fn profileSmoke() !void {
     app.selected = 1;
     refresh();
     resetCamera(null, null);
-    try colorSmoke();
-    try pointBlendSmoke();
-    try branchBlendSmoke();
 }
 fn colorSmoke() !void {
     // The existing example is one object plus a separate negative structure.
-    const before = app.doc;
+    const before = try app.doc.clone();
+    defer before.deinit();
     app.selected = 1;
     refresh();
     const blue: c.GdkRGBA = .{ .red = 0.15, .green = 0.55, .blue = 0.95, .alpha = 1 };
@@ -2271,14 +2990,16 @@ fn colorSmoke() !void {
     const project = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "colored.stick.json" });
     defer app.a.free(project);
     try saveAt(project);
-    const colored = app.doc;
+    const colored = try app.doc.clone();
+    defer colored.deinit();
     try loadAt(project);
     try waitSurface();
     if (!app.doc.eql(&colored)) return error.ColorRoundtripSmokeFailed;
-    const extra_before = app.doc;
+    var extra_before = try app.doc.clone();
+    defer extra_before.deinit();
     const extra = try app.doc.add(.{ 1.9, -0.2, 0 }, 0.45);
     try app.doc.setObjectColor(extra, .{ 0.95, 0.25, 0.18 });
-    commit(extra_before);
+    commit(&extra_before);
     try waitSurface();
     app.selected = 1;
     refresh();
@@ -2302,7 +3023,8 @@ fn pointBlendSmoke() !void {
     const project = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "local-blend.stick.json" });
     defer app.a.free(project);
     try saveAt(project);
-    const local_doc = app.doc;
+    const local_doc = try app.doc.clone();
+    defer local_doc.deinit();
     try loadAt(project);
     try waitSurface();
     if (!app.doc.eql(&local_doc)) return error.LocalBlendRoundtripSmokeFailed;
@@ -2328,7 +3050,8 @@ fn pointBlendSmoke() !void {
 fn branchPickSmoke() !void {
     const width: f32 = @floatFromInt(c.gtk_widget_get_allocated_width(app.area));
     const height: f32 = @floatFromInt(c.gtk_widget_get_allocated_height(app.area));
-    const before = app.doc;
+    const before = try app.doc.clone();
+    defer before.deinit();
     const undo_count = app.history.undo_count;
     const camera = app.camera;
     // Select both positive and subtractive branches through the actual handlers.
@@ -2375,6 +3098,7 @@ fn branchPickSmoke() !void {
     }
     // Crossing guides choose front depth, including after orbit, pan and zoom.
     var crossing: D = .{ .symmetry = false };
+    defer crossing.deinit();
     for ([_][3]f32{ .{ -1, 0, -0.5 }, .{ 1, 0, -0.5 }, .{ 0, -1, 0.5 }, .{ 0, 1, 0.5 } }) |p| _ = try crossing.add(p, 0.1);
     try crossing.connect(1, 2);
     try crossing.connect(3, 4);
@@ -2392,7 +3116,8 @@ fn branchDragSmoke() !void {
     const h: f32 = @floatFromInt(c.gtk_widget_get_allocated_height(app.area));
     const camera = app.camera;
     for ([_]usize{ 1, 2 }) |index| {
-        const before = app.doc;
+        const before = try app.doc.clone();
+        defer before.deinit();
         const undo_count = app.history.undo_count;
         app.selected = null;
         app.branch = null;
@@ -2416,7 +3141,8 @@ fn branchDragSmoke() !void {
         move.y = event.y - 12;
         _ = motion(app.area, &move, null);
         const delta = core.surface.add(core.surface.scale(camera.right(), 20 / camera.factor(w, h)), core.surface.scale(camera.up(), 12 / camera.factor(w, h)));
-        var expected = before;
+        var expected = try before.clone();
+        defer expected.deinit();
         try expected.translateBranch(index, delta);
         if (!app.doc.eql(&expected) or app.doc.eql(&before) or app.history.undo_count != undo_count or !std.meta.eql(camera, app.camera)) return error.BranchDragMovementSmokeFailed;
         _ = release(app.area, &event, null);
@@ -2453,7 +3179,8 @@ fn branchBlendSmoke() !void {
     const project = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "branch-blend.stick.json" });
     defer app.a.free(project);
     try saveAt(project);
-    const local_doc = app.doc;
+    const local_doc = try app.doc.clone();
+    defer local_doc.deinit();
     try loadAt(project);
     try waitSurface();
     if (!app.doc.eql(&local_doc)) return error.BranchBlendRoundtripSmokeFailed;

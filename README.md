@@ -59,7 +59,7 @@ Launch Stick Man from the extracted directory.
 
 ### Build from source
 
-Install Zig **0.16.0**, `pkg-config`, and the GTK 3 development headers. On Debian and Ubuntu, the development packages are `pkg-config` and `libgtk-3-dev`. The source archive includes the geometry library. Once the toolchain and system packages are installed, you can build offline from this directory.
+Install Zig **0.16.0**, `pkg-config`, and the GTK 3 and Zstandard development headers. On Debian and Ubuntu, install `pkg-config`, `libgtk-3-dev` and `libzstd-dev`. The source archive includes the geometry library. Once the toolchain and system packages are installed, you can build offline from this directory.
 
 ```sh
 zig build -Doptimize=ReleaseSafe

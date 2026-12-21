@@ -5,6 +5,8 @@ pub fn build(b: *std.Build) void {
     const geometry = b.createModule(.{ .root_source_file = b.path("vendor/scoundrill-geometry/src/root.zig"), .target = target, .optimize = optimize });
     const gtk = b.createModule(.{ .root_source_file = b.path("src/gtk.zig"), .target = target, .optimize = optimize });
     const core = b.createModule(.{ .root_source_file = b.path("src/core.zig"), .target = target, .optimize = optimize, .imports = &.{ .{ .name = "geometry", .module = geometry }, .{ .name = "gtk", .module = gtk } } });
+    core.link_libc = true;
+    core.linkSystemLibrary("zstd", .{});
     const app = b.addExecutable(.{ .name = "stick-man", .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "gtk", .module = gtk } } }) });
     app.root_module.linkSystemLibrary("gtk+-3.0", .{});
     b.installArtifact(app);

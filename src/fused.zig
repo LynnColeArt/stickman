@@ -92,18 +92,25 @@ const Primitive = struct {
     }
 };
 const Field = struct {
-    primitives: [d.max_points + d.max_edges]Primitive = undefined,
+    primitives: []Primitive,
     count: usize = 0,
     blend: f32,
     has_overrides: bool = false,
-    fn init(doc: d.Document) Field {
-        var out: Field = .{ .blend = doc.generation.blend };
+    fn deinit(self: *const Field) void {
+        @import("storage.zig").allocator.free(self.primitives);
+    }
+
+    fn init(doc: d.Document) !Field {
+        const heap = @import("storage.zig").allocator;
+        const degree = try heap.alloc(usize, doc.point_count);
+        defer heap.free(degree);
+        @memset(degree, 0);
+        var out: Field = .{ .blend = doc.generation.blend, .primitives = try heap.alloc(Primitive, doc.point_count + doc.edge_count) };
         for (doc.pointSlice()) |p| {
             out.primitives[out.count] = .{ .center = p.position, .radii = s.scale(p.size(), 0.5), .negative = p.negative, .tint = colors.linear(p.color), .blend = p.blend orelse doc.generation.blend };
             out.has_overrides = out.has_overrides or p.blend != null;
             out.count += 1;
         }
-        var degree = [_]usize{0} ** d.max_points;
         for (doc.edgeSlice()) |e| {
             const a = doc.index(e.a).?;
             const b = doc.index(e.b).?;
@@ -231,7 +238,8 @@ const Field = struct {
 // visible hit in the same field used to generate the mesh. A cut face
 // belongs to its remaining solid. Cutters can be grabbed by their guides.
 pub fn sourcePoint(doc: d.Document, position: V) ?u32 {
-    const field = Field.init(doc);
+    const field = Field.init(doc) catch return null;
+    defer field.deinit();
     var nearest = std.math.inf(f32);
     var point: ?u32 = null;
     for (field.primitives[0..field.count], 0..) |primitive, i| {
@@ -360,7 +368,8 @@ const Builder = struct {
 };
 pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
     const doc = request.document;
-    const field = Field.init(doc);
+    const field = try Field.init(doc);
+    defer field.deinit();
     const cell = doc.generation.cell_size;
     var low: V = .{ std.math.inf(f32), std.math.inf(f32), std.math.inf(f32) };
     var high: V = .{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
@@ -456,20 +465,24 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
 
 test "subtractive ellipsoid and negative branch carve positive volume" {
     var doc: d.Document = .{ .generation = .{ .mode = .fused, .blend = 0 } };
+    defer doc.deinit();
     const p = try doc.add(.{ 0, 0, 0 }, 0.8);
     try doc.dimensions(p, .{ 2, 1.6, 1.2 });
     const cut = try doc.add(.{ 0.5, 0, 0 }, 0.4);
     try doc.setNegative(cut, true, false);
-    var field = Field.init(doc);
-    try std.testing.expect(field.sample(.{ 0.5, 0, 0 }) > 0);
-    try std.testing.expect(field.sample(.{ -0.5, 0, 0 }) < 0);
+    const initial = try Field.init(doc);
+    defer initial.deinit();
+    try std.testing.expect(initial.sample(.{ 0.5, 0, 0 }) > 0);
+    try std.testing.expect(initial.sample(.{ -0.5, 0, 0 }) < 0);
     const next = try doc.extend(cut, .{ 0, 0, 0.6 });
     _ = next;
-    field = Field.init(doc);
+    const field = try Field.init(doc);
+    defer field.deinit();
     try std.testing.expect(field.sample(.{ 0.5, 0, 0.3 }) > 0);
 }
 test "fusion limits and cancellation fail explicitly" {
     var doc = d.Document.figure();
+    defer doc.deinit();
     doc.generation.mode = .fused;
     try std.testing.expectError(error.GridBudgetExceeded, generate(std.testing.allocator, .{ .document = doc, .limits = .{ .max_grid_points = 8 } }));
     var cancel = std.atomic.Value(bool).init(true);
@@ -479,6 +492,7 @@ test "fusion limits and cancellation fail explicitly" {
 test "fused cavity mesh is closed and consistently wound" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false, .generation = .{ .mode = .fused, .cell_size = 0.14, .blend = 0 } };
+    defer doc.deinit();
     _ = try doc.add(.{ 0, 0, 0 }, 0.8);
     const cut = try doc.add(.{ 0.6, 0, 0 }, 0.45);
     try doc.setNegative(cut, true, false);
@@ -512,6 +526,7 @@ test "fused cavity mesh is closed and consistently wound" {
 
 fn allocationProbe(a: std.mem.Allocator) !void {
     var doc: d.Document = .{ .generation = .{ .mode = .fused, .cell_size = 0.25, .blend = 0 } };
+    defer doc.deinit();
     _ = try doc.add(.{ 0, 0, 0 }, 0.3);
     var mesh = try generate(a, .{ .document = doc });
     defer mesh.deinit(a);
@@ -522,19 +537,23 @@ test "fused allocation failures release grid, cache, mesh and validation buffers
 
 test "blend rounds cut rims while zero blend keeps a sharp intersection" {
     var doc: d.Document = .{ .symmetry = false, .generation = .{ .mode = .fused, .blend = 0 } };
+    defer doc.deinit();
     _ = try doc.add(.{ 0, 0, 0 }, 1);
     const cut = try doc.add(.{ 0.8, 0, 0 }, 0.6);
     try doc.setNegative(cut, true, false);
     const crease: V = .{ 0.8, 0.6, 0 };
-    var hard = Field.init(doc);
+    var hard = try Field.init(doc);
+    defer hard.deinit();
     try std.testing.expectApproxEqAbs(@as(f32, 0), hard.sample(crease), 1e-6);
     doc.generation.blend = 0.2;
-    var soft = Field.init(doc);
+    var soft = try Field.init(doc);
+    defer soft.deinit();
     try std.testing.expectApproxEqAbs(@as(f32, 0.05), soft.sample(crease), 1e-6);
 }
 test "refined sphere vertices closely follow the implicit zero surface" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false, .generation = .{ .mode = .fused, .cell_size = 0.17, .blend = 0, .refine = false } };
+    defer doc.deinit();
     _ = try doc.add(.{ 0, 0, 0 }, 0.8);
     var mesh = try generate(a, .{ .document = doc });
     defer mesh.deinit(a);
@@ -543,7 +562,9 @@ test "refined sphere vertices closely follow the implicit zero surface" {
 
 test "cut faces retain positive object color rather than cutter color" {
     const doc = d.Document.coloredDemo();
-    const field = Field.init(doc);
+    defer doc.deinit();
+    const field = try Field.init(doc);
+    defer field.deinit();
     const tint = field.sampleColor(.{ -0.72, 0.1, 0 });
     const blue = colors.linear(.{ 0.15, 0.55, 0.95 });
     for (tint, blue) |actual, expected| try std.testing.expectApproxEqAbs(expected, actual, 1e-6);
@@ -562,6 +583,7 @@ fn sphereFaceError(mesh: s.Mesh, radius: f32) f32 {
 test "projected refinement reduces actual surface faceting and keeps shared topology" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false, .generation = .{ .mode = .fused, .cell_size = 0.2, .blend = 0, .refine = false } };
+    defer doc.deinit();
     _ = try doc.add(.{ 0, 0, 0 }, 0.8);
     var coarse = try generate(a, .{ .document = doc });
     defer coarse.deinit(a);
@@ -574,6 +596,7 @@ test "projected refinement reduces actual surface faceting and keeps shared topo
 
 test "point override changes one hole while a distant hole keeps global blending" {
     var doc: d.Document = .{ .symmetry = false, .generation = .{ .mode = .fused, .blend = 0.04, .refine = false } };
+    defer doc.deinit();
     const body = try doc.add(.{ 0, 0, 0 }, 1);
     try doc.dimensions(body, .{ 3.4, 2, 1 });
     const left = try doc.add(.{ -0.75, 0, 0 }, 0.24);
@@ -582,9 +605,11 @@ test "point override changes one hole while a distant hole keeps global blending
     const right = try doc.add(.{ 0.75, 0, 0 }, 0.24);
     try doc.dimensions(right, .{ 0.48, 0.48, 2.2 });
     try doc.setNegative(right, true, false);
-    const original = Field.init(doc);
+    const original = try Field.init(doc);
+    defer original.deinit();
     try doc.setPointBlend(left, 0.3);
-    const local = Field.init(doc);
+    const local = try Field.init(doc);
+    defer local.deinit();
     try std.testing.expect(@abs(original.sample(.{ -0.75, 0.24, 0.42 }) - local.sample(.{ -0.75, 0.24, 0.42 })) > 0.01);
     for ([_]f32{ 0.5, 0.75, 1.0 }) |x| for ([_]f32{ 0, 0.18, 0.24, 0.3 }) |y| for ([_]f32{ 0.3, 0.42, 0.5, 0.6 }) |z| {
         const p: V = .{ x, y, z };
@@ -592,19 +617,23 @@ test "point override changes one hole while a distant hole keeps global blending
     };
     try std.testing.expectEqual(@as(f32, 0.04), doc.generation.blend);
     try doc.setPointBlend(left, null);
-    const restored = Field.init(doc);
+    const restored = try Field.init(doc);
+    defer restored.deinit();
     try std.testing.expectEqual(original.sample(.{ -0.75, 0.24, 0.42 }), restored.sample(.{ -0.75, 0.24, 0.42 }));
 }
 test "junction blend fades locally on edges without changing the far connection" {
     var doc: d.Document = .{ .symmetry = false, .generation = .{ .mode = .fused, .blend = 0.04, .refine = false } };
+    defer doc.deinit();
     const left = try doc.add(.{ -1.5, 0, 0 }, 0.3);
     const right = try doc.add(.{ 1.5, 0, 0 }, 0.3);
     try doc.connect(left, right);
     _ = try doc.extend(left, .{ 0, 0.8, 0 });
     _ = try doc.extend(right, .{ 0, 0.8, 0 });
-    const original = Field.init(doc);
+    const original = try Field.init(doc);
+    defer original.deinit();
     try doc.setPointBlend(left, 0.3);
-    const local = Field.init(doc);
+    const local = try Field.init(doc);
+    defer local.deinit();
     try std.testing.expect(@abs(original.sample(.{ -1.5, 0, 0.3 }) - local.sample(.{ -1.5, 0, 0.3 })) > 0.01);
     for ([_]f32{ 1.2, 1.5, 1.8 }) |x| for ([_]f32{ -0.3, 0, 0.3 }) |y| for ([_]f32{ 0, 0.2, 0.3 }) |z| {
         const p: V = .{ x, y, z };
@@ -613,9 +642,12 @@ test "junction blend fades locally on edges without changing the far connection"
 }
 test "explicit overrides equal to global preserve the existing field and color" {
     var doc = d.Document.coloredDemo();
-    const original = Field.init(doc);
+    defer doc.deinit();
+    const original = try Field.init(doc);
+    defer original.deinit();
     for (doc.points[0..doc.point_count]) |*p| p.blend = doc.generation.blend;
-    const explicit = Field.init(doc);
+    const explicit = try Field.init(doc);
+    defer explicit.deinit();
     for ([_]V{ .{ 0, 0, 0 }, .{ -0.8, 0.3, 0.2 }, .{ 0.9, 0.1, 0.4 }, .{ -0.9, 0.1, 0.18 } }) |p| {
         try std.testing.expectEqual(original.sample(p), explicit.sample(p));
         try std.testing.expectEqual(original.sampleColor(p), explicit.sampleColor(p));
@@ -624,6 +656,7 @@ test "explicit overrides equal to global preserve the existing field and color" 
 
 test "branch cut blend overrides endpoint fades and leaves a distant cut unchanged" {
     var doc: d.Document = .{ .symmetry = false, .generation = .{ .mode = .fused, .blend = 0.04 } };
+    defer doc.deinit();
     const body = try doc.add(.{ 0, 0, 0 }, 1);
     try doc.dimensions(body, .{ 3.4, 2, 1 });
     for ([_]f32{ -0.75, 0.75 }) |x| {
@@ -635,9 +668,11 @@ test "branch cut blend overrides endpoint fades and leaves a distant cut unchang
         try doc.branchNegative(doc.edge_count - 1, true);
     }
     try doc.setPointBlend(2, 0.12);
-    const original = Field.init(doc);
+    const original = try Field.init(doc);
+    defer original.deinit();
     try doc.branchBlend(0, 0.3);
-    const local = Field.init(doc);
+    const local = try Field.init(doc);
+    defer local.deinit();
     const branch = local.primitives[doc.point_count];
     for ([_]f32{ -1, 0, 1 }) |z| try std.testing.expectEqual(@as(f32, 0.3), branch.blendAt(.{ -0.75, 0.24, z }));
     try std.testing.expect(@abs(original.sample(.{ -0.75, 0.24, 0.42 }) - local.sample(.{ -0.75, 0.24, 0.42 })) > 0.01);
@@ -646,36 +681,44 @@ test "branch cut blend overrides endpoint fades and leaves a distant cut unchang
         try std.testing.expectApproxEqAbs(original.sample(p), local.sample(p), 1e-6);
     };
     try doc.branchBlend(0, 0);
-    const sharp = Field.init(doc);
+    const sharp = try Field.init(doc);
+    defer sharp.deinit();
     try std.testing.expectEqual(@as(f32, 0), sharp.primitives[doc.point_count].blendAt(.{ -0.75, 0.24, 0 }));
     try doc.branchBlend(0, null);
-    const reset = Field.init(doc);
+    const reset = try Field.init(doc);
+    defer reset.deinit();
     try std.testing.expectEqual(original.sample(.{ -0.75, 0.24, 0.42 }), reset.sample(.{ -0.75, 0.24, 0.42 }));
 }
 test "positive branch blend affects its join and preserves distant positive features" {
     var doc: d.Document = .{ .symmetry = false, .generation = .{ .mode = .fused, .blend = 0.04 } };
+    defer doc.deinit();
     for ([_]f32{ -1.5, 1.5 }) |x| {
         const first = try doc.add(.{ x, 0, 0 }, 0.3);
         _ = try doc.extend(first, .{ 0, 0.8, 0 });
     }
-    const original = Field.init(doc);
+    const original = try Field.init(doc);
+    defer original.deinit();
     try doc.branchBlend(0, doc.generation.blend);
-    const explicit = Field.init(doc);
+    const explicit = try Field.init(doc);
+    defer explicit.deinit();
     try std.testing.expectEqual(original.sample(.{ -1.5, 0, 0.3 }), explicit.sample(.{ -1.5, 0, 0.3 }));
     try std.testing.expectEqual(original.sampleColor(.{ -1.5, 0, 0.3 }), explicit.sampleColor(.{ -1.5, 0, 0.3 }));
     try doc.branchBlend(0, 0.3);
-    const local = Field.init(doc);
+    const local = try Field.init(doc);
+    defer local.deinit();
     try std.testing.expect(@abs(original.sample(.{ -1.5, 0, 0.3 }) - local.sample(.{ -1.5, 0, 0.3 })) > 0.01);
     for ([_]f32{ 0, 0.4, 0.8 }) |y| try std.testing.expectEqual(original.sample(.{ 1.5, y, 0.3 }), local.sample(.{ 1.5, y, 0.3 }));
 }
 
 test "a tapered branch eases through its profiles and the default blend preserves its tip" {
     var doc: d.Document = .{ .symmetry = false };
+    defer doc.deinit();
     const base = try doc.add(.{ -1, 0, 0 }, 0.36);
     const tip = try doc.add(.{ 1, 0, 0 }, 0.025);
     try doc.connect(base, tip);
     for (0..2) |_| {
-        const field = Field.init(doc);
+        const field = try Field.init(doc);
+        defer field.deinit();
         // Hermite interpolation reaches 5/32 and 27/32 of the size
         // change at the two quarter stations, and is tangent at each end.
         for ([_]f32{ 0, 0.25, 0.5, 0.75, 1 }, [_]f32{ 0, 5.0 / 32.0, 0.5, 27.0 / 32.0, 1 }) |t, h| {
@@ -692,11 +735,13 @@ test "a tapered branch eases through its profiles and the default blend preserve
 
 test "a diagonal branch carries the flattened world-space ellipsoid into a bend" {
     var doc: d.Document = .{ .symmetry = false };
+    defer doc.deinit();
     const first = try doc.add(.{ -1, -1, 0 }, 0.1);
     try doc.dimensions(first, .{ 1, 0.2, 0.4 });
     const joint = try doc.extend(first, .{ 2, 2, 0 });
     _ = try doc.extend(joint, .{ 1, -1, 0 });
-    const field = Field.init(doc);
+    const field = try Field.init(doc);
+    defer field.deinit();
     const branch = field.primitives[doc.point_count];
     // The support point of this ellipsoid along the (-1,1,0) normal
     // lies on the sweep at every interior station of the diagonal.
@@ -715,7 +760,9 @@ test "a diagonal branch carries the flattened world-space ellipsoid into a bend"
     try std.testing.expect(field.sample(outer) < 0);
 
     try doc.branchScale(0, 1.5, 0.6);
-    const scaled = Field.init(doc).primitives[doc.point_count];
+    const scaled_field = try Field.init(doc);
+    defer scaled_field.deinit();
+    const scaled = scaled_field.primitives[doc.point_count];
     try std.testing.expectApproxEqAbs(@as(f32, 0), scaled.distance(.{ 0, 0, 0.3 }), 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0), scaled.distance(s.add(support, s.scale(normal, -0.4 * s.dot(normal, support)))), 1e-6);
 }

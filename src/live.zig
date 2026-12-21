@@ -7,13 +7,15 @@ const c = @import("c.zig").api;
 const edits = @import("edits.zig");
 const Document = @import("core").document.Document;
 
+const format = @import("core").document.format;
 const request_limit = 256 * 1024;
 const max_clients = 8;
 const timeout_us = 5 * std.time.us_per_s;
 
 pub const Request = struct {
     workspace: []const u8,
-    action: enum { inspect, edit },
+    action: enum { inspect, edit, save_project, save_project_as, new_project, open_project },
+    file_path: ?[]const u8 = null,
     revision: ?[]const u8 = null,
     operations: []const edits.Edit = &.{},
 };
@@ -21,14 +23,41 @@ pub const Request = struct {
 pub const Response = struct {
     status: enum { ok, unchanged, conflict, busy, unavailable, invalid },
     file_path: ?[]const u8 = null,
+    dirty: ?bool = null,
     revision: ?[]const u8 = null,
     model: ?[]const u8 = null,
     message: ?[]const u8 = null,
 };
 
+pub fn relativePath(root: []const u8, path: []const u8) ?[]const u8 {
+    if (root.len == 0 or root[0] != '/' or !std.mem.startsWith(u8, path, root)) return null;
+    if (root.len == 1) return path[1..];
+    if (path.len <= root.len or path[root.len] != '/') return null;
+    return path[root.len + 1 ..];
+}
+
+/// The MCP client sends a relative name. Resolve it again at the editor,
+/// including the parent of a destination that does not exist yet.
+pub fn projectPath(a: std.mem.Allocator, io: std.Io, request: Request) ![]const u8 {
+    const name = request.file_path orelse return error.MissingProjectPath;
+    if (std.fs.path.isAbsolute(name) or !format.isProject(name) or
+        std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidProjectPath;
+    var parts = std.mem.splitScalar(u8, name, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return error.InvalidProjectPath;
+    const full = try std.fs.path.join(a, &.{ request.workspace, name });
+    const dir = std.Io.Dir.cwd();
+    const path = if (request.action == .save_project_as) blk: {
+        const parent = try dir.realPathFileAlloc(io, std.fs.path.dirname(full) orelse return error.InvalidProjectPath, a);
+        break :blk try std.fs.path.join(a, &.{ parent, std.fs.path.basename(full) });
+    } else try dir.realPathFileAlloc(io, full, a);
+    if (relativePath(request.workspace, path) == null or !format.isProject(path)) return error.InvalidProjectPath;
+    if (request.action == .open_project and (try dir.statFile(io, path, .{})).kind != .file) return error.InvalidProjectPath;
+    return path;
+}
+
 const Client = struct {
     socket: *c.GSocket,
-    accepted: i64,
+    last_activity: i64,
     input: std.ArrayList(u8) = .empty,
     output: ?[]u8 = null,
     sent: usize = 0,
@@ -71,6 +100,7 @@ pub const Server = struct {
     }
 
     pub fn deinit(server: *Server) void {
+        if (server.snapshot) |*snapshot| snapshot.deinit();
         for (server.clients.items) |*client| client.deinit(server.a);
         server.clients.deinit(server.a);
         c.g_object_unref(server.listener);
@@ -86,6 +116,10 @@ pub const Server = struct {
             try std.Io.Dir.cwd().realPathFileAlloc(server.io, value, server.a)
         else
             null;
+        server.takePath(canonical);
+    }
+
+    pub fn takePath(server: *Server, canonical: ?[:0]u8) void {
         const old_path = server.project_path orelse "";
         if (std.mem.eql(u8, old_path, canonical orelse "")) {
             if (canonical) |value| server.a.free(value);
@@ -96,9 +130,11 @@ pub const Server = struct {
         server.generation += 1;
     }
 
-    pub fn observe(server: *Server, document: *const Document) void {
+    pub fn observe(server: *Server, document: *const Document) !void {
         if (server.snapshot) |*before| if (before.eql(document)) return;
-        server.snapshot = document.*;
+        const next = try document.clone();
+        if (server.snapshot) |*old| old.deinit();
+        server.snapshot = next;
         server.generation += 1;
     }
 
@@ -117,7 +153,7 @@ pub const Server = struct {
             if (c.g_socket_condition_check(server.listener, c.G_IO_IN) == 0) break;
             const socket = c.g_socket_accept(server.listener, null, null) orelse break;
             c.g_socket_set_blocking(socket, 0);
-            server.clients.append(server.a, .{ .socket = socket, .accepted = now }) catch {
+            server.clients.append(server.a, .{ .socket = socket, .last_activity = now }) catch {
                 c.g_object_unref(socket);
                 break;
             };
@@ -125,7 +161,7 @@ pub const Server = struct {
         var i: usize = 0;
         while (i < server.clients.items.len) {
             const client = &server.clients.items[i];
-            if (now - client.accepted < timeout_us and server.service(client, handle)) {
+            if (now - client.last_activity < timeout_us and server.service(client, handle)) {
                 i += 1;
             } else {
                 var closed = server.clients.swapRemove(i);
@@ -154,7 +190,11 @@ pub const Server = struct {
         }
         const pending = client.output.?[client.sent..];
         const count = c.g_socket_send(client.socket, pending.ptr, pending.len, null, null);
-        if (count > 0) client.sent += @intCast(count);
+        if (count > 0) {
+            client.sent += @intCast(count);
+            // A large response can take many ticks. Expire stalled peers only.
+            client.last_activity = c.g_get_monotonic_time();
+        }
         return client.sent < client.output.?.len;
     }
 

@@ -24,8 +24,9 @@ from mcp.server.stdio import stdio_server
 from mcp.types import ImageContent, TextContent
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field
 
-PROJECT_SUFFIX = ".stick.json"
-PROJECT_LIMIT = 1024 * 1024
+PROJECT_SUFFIX = (".stick", ".stick.json")
+PROJECT_LIMIT = 64 * 1024 * 1024
+COMPRESSED_LIMIT = 32 * 1024 * 1024
 PointId = Annotated[int, Field(strict=True, ge=1, le=2**32 - 1)]
 Coordinate = Annotated[float, Field(strict=True, ge=-100, le=100)]
 Dimension = Annotated[float, Field(strict=True, ge=0.04, le=6)]
@@ -34,6 +35,10 @@ Position = Annotated[tuple[Coordinate, Coordinate, Coordinate], Field(descriptio
 Endpoints = Annotated[tuple[PointId, PointId], Field(description="The two point IDs, in either order")]
 ColorChannel = Annotated[float, Field(strict=True, ge=0, le=1)]
 Scale = Annotated[float, Field(strict=True, ge=0.1, le=3)]
+Frame = Annotated[int, Field(strict=True, ge=1, le=2**32 - 1)]
+Angle = Annotated[float, Field(strict=True, ge=-16, le=16)]
+Offset = Annotated[float, Field(strict=True, allow_inf_nan=False)]
+ShapeIndex = Annotated[int, Field(strict=True, ge=0, description="Zero-based index in animation.shapes")]
 
 
 class Edit(BaseModel):
@@ -96,12 +101,150 @@ class SetSurface(Edit):
     refine: bool | None = None
 
 
+class FrameRange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    first: Frame
+    last: Frame
+
+
+class CreateGroup(Edit):
+    """Group whole connected objects or groups. Use hierarchy.next_id for the next ID."""
+    op: Literal["create_group"]
+    name: str
+    points: list[PointId] = Field(default_factory=list)
+    groups: list[PointId] = Field(default_factory=list)
+    parent: PointId | None = None
+    pivot: Position | None = None
+    frame: Frame = 1
+
+
+class UpdateGroup(Edit):
+    op: Literal["update_group"]
+    group: PointId
+    name: str | None = None
+    pivot: Position | None = None
+    hidden: bool | None = None
+    locked: bool | None = None
+
+
+class Reparent(Edit):
+    """Move objects/groups under parent (null for root), preserving the specified frame."""
+    op: Literal["reparent"]
+    points: list[PointId] = Field(default_factory=list)
+    groups: list[PointId] = Field(default_factory=list)
+    parent: PointId | None = None
+    frame: Frame = 1
+
+
+class Ungroup(Edit):
+    """Dissolve one group at frame, keeping its children's own animation."""
+    op: Literal["ungroup"]
+    group: PointId
+    frame: Frame = 1
+
+
+class SetGroupKey(Edit):
+    """One local transform key. XYZ Euler radians, uniform scale, relative translation."""
+    op: Literal["set_group_key"]
+    group: PointId
+    frame: Frame
+    position: tuple[Offset, Offset, Offset] | None = None
+    radians: tuple[Offset, Offset, Offset] | None = None
+    scale: float | None = Field(default=None, ge=0.001, le=1000)
+
+
+class RemoveGroupKey(Edit):
+    op: Literal["remove_group_key"]
+    group: PointId
+    frame: Frame
+
+
+class RenameLayer(Edit):
+    op: Literal["rename_layer"]
+    name: str = Field(description="Timeline label, up to 64 UTF-8 bytes. Empty restores the default.")
+    point: PointId | None = Field(default=None, description="Any point in the object to name")
+    edge: Endpoints | None = Field(default=None, description="Existing bend row")
+    shape: ShapeIndex | None = None
+
+
+class SetFrameRate(Edit):
+    op: Literal["set_frame_rate"]
+    fps: int = Field(strict=True, ge=1, le=240)
+
+
+class SetLoop(Edit):
+    op: Literal["set_loop"]
+    loop: FrameRange | None = Field(description="Inclusive playback range, or null to disable looping")
+
+
+class SetExportRange(Edit):
+    op: Literal["set_export_range"]
+    range: FrameRange | None = Field(description="Inclusive export range, or null for the whole clip")
+
+
+class SetPositionKey(Edit):
+    op: Literal["set_position_key"]
+    point: PointId
+    frame: Frame
+    position: tuple[Offset, Offset, Offset] = Field(description="Object offset from its rest position in meters, XYZ")
+
+
+class RemovePositionKey(Edit):
+    op: Literal["remove_position_key"]
+    point: PointId
+    frame: Frame
+
+
+class SetAnimationRoot(Edit):
+    op: Literal["set_animation_root"]
+    root: PointId | None = Field(description="Root point ID, or null for automatic selection")
+
+
+class SetBendKey(Edit):
+    op: Literal["set_bend_key"]
+    edge: Endpoints
+    frame: Frame
+    radians: tuple[Angle, Angle, Angle]
+
+
+class RemoveBendKey(Edit):
+    op: Literal["remove_bend_key"]
+    edge: Endpoints
+    frame: Frame
+
+
+class CaptureShape(Edit):
+    op: Literal["capture_shape"]
+    name: str = Field(min_length=1, max_length=48)
+
+
+class DeleteShape(Edit):
+    op: Literal["delete_shape"]
+    index: ShapeIndex
+
+
+class SetWeightKey(Edit):
+    op: Literal["set_weight_key"]
+    shape: ShapeIndex
+    frame: Frame
+    weight: float = Field(strict=True, ge=0, le=1)
+
+
+class RemoveWeightKey(Edit):
+    op: Literal["remove_weight_key"]
+    shape: ShapeIndex
+    frame: Frame
+
+
 Operation = Annotated[
     AddPoint | UpdatePoint | DeletePoint | Connect | SplitBranch | UpdateBranch
-    | Disconnect | SetObjectColor | SetSurface,
+    | Disconnect | SetObjectColor | SetSurface | RenameLayer | SetFrameRate | SetLoop | SetExportRange
+    | CreateGroup | UpdateGroup | Reparent | Ungroup | SetGroupKey | RemoveGroupKey
+    | SetPositionKey | RemovePositionKey | SetAnimationRoot | SetBendKey | RemoveBendKey
+    | CaptureShape | DeleteShape | SetWeightKey | RemoveWeightKey,
     Field(discriminator="op"),
 ]
-Operations = Annotated[list[Operation], Field(max_length=512)]
+Operations = list[Operation]
 Revision = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 SESSION_ID = r"[0-9A-Za-z]{6}"
 LIVE_PATH = re.compile(rf"live:({SESSION_ID})")
@@ -116,10 +259,13 @@ class SavedFile(BaseModel):
 class ModelResult(SavedFile):
     revision: Revision
     model: dict[str, Any]
+    file_path: str | None = None
+    dirty: bool | None = None
 
 
 class LiveModel(SavedFile):
     file_path: str | None = None
+    dirty: bool | None = None
     revision: Revision
     resource_uri: str
 
@@ -159,7 +305,7 @@ def live_socket(session_id: str) -> Path:
 
 def native_operations(operations: list[Edit]) -> list[dict]:
     return [
-        {operation.op: operation.model_dump(mode="json", exclude={"op"}, exclude_none=True)}
+        {operation.op: operation.model_dump(mode="json", exclude={"op"})}
         for operation in operations
     ]
 
@@ -186,7 +332,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         "Stick Man",
         lifespan=lifespan,
         instructions=(
-            "Create and edit native .stick.json projects. All paths are relative to the server workspace. "
+            "Create and edit compressed .stick and legacy .stick.json projects. All paths are relative to the server workspace. "
             "For unsaved edits in the desktop editor, use list_live_models and pass its live: ID as path. "
             "Use inspect_model to read point IDs and the current revision before editing. "
             "Use render_preview to see the model and export_glb to save a mesh."
@@ -199,8 +345,10 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         async def exchange() -> dict:
             reader, writer = await asyncio.open_unix_connection(socket)
             try:
-                message = json.dumps({"action": action, "workspace": str(root), **params})
-                writer.write(message.encode() + b"\n")
+                message = json.dumps({"action": action, "workspace": str(root), **params}, separators=(",", ":")).encode() + b"\n"
+                if len(message) > 256 * 1024:
+                    raise ValueError("Live requests must fit in 256 KiB. Split the edits into smaller batches.")
+                writer.write(message)
                 await writer.drain()
                 # The editor closes the connection after the response.
                 data = bytearray()
@@ -215,7 +363,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
                     await writer.wait_closed()
 
         try:
-            result = await asyncio.wait_for(exchange(), timeout=3)
+            result = await asyncio.wait_for(exchange(), timeout=30)
         except asyncio.TimeoutError as error:
             raise ValueError("The editor did not answer. Try again when it is responsive.") from error
         except (OSError, json.JSONDecodeError) as error:
@@ -226,11 +374,18 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         if status == "conflict":
             raise ValueError(f"The live model changed to revision {result['revision']}. Inspect it again before editing.")
         if status in {"invalid", "busy"}:
-            raise ValueError(result["message"])
+            message = result["message"]
+            raise ValueError({
+                "UntitledProject": "Use save_project_as to give this project a filename.",
+                "UnsavedChanges": "Save the current project's unsaved changes before switching projects.",
+                "PathAlreadyExists": "That project already exists. Choose a new filename.",
+                "ProjectChangedOnDisk": "The file changed on disk. Save a copy with save_project_as.",
+            }.get(message, message))
         return result
 
     def live_model_result(path: str, result: dict) -> ModelResult:
-        return ModelResult(path=path, revision=result["revision"], model=json.loads(result["model"]))
+        return ModelResult(path=path, revision=result["revision"], model=json.loads(result["model"]),
+                           file_path=result.get("file_path"), dirty=result.get("dirty"))
 
     @server.tool()
     async def list_live_models() -> LiveModels:
@@ -246,7 +401,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
                 return None
             return LiveModel(
                 path=f"live:{session_id}", file_path=result.get("file_path"),
-                revision=result["revision"], resource_uri=f"stickman://live/{session_id}",
+                revision=result["revision"], resource_uri=f"stickman://live/{session_id}", dirty=result.get("dirty"),
             )
 
         candidates = [
@@ -324,10 +479,11 @@ def create_server(root: Path, binary: Path) -> FastMCP:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    def workspace_path(name: str, suffix: str) -> Path:
+    def workspace_path(name: str, suffix: str | tuple[str, ...]) -> Path:
         relative = Path(name)
         if relative.is_absolute() or ".." in relative.parts or not relative.name.endswith(suffix):
-            raise ValueError(f"Expected a workspace-relative path ending in {suffix}.")
+            expected = suffix if isinstance(suffix, str) else " or ".join(suffix)
+            raise ValueError(f"Expected a workspace-relative path ending in {expected}.")
         path = (root / relative).resolve()
         if not path.is_relative_to(root) or not path.name.endswith(suffix):
             raise ValueError("Path resolves outside the workspace or has an unexpected extension.")
@@ -338,18 +494,22 @@ def create_server(root: Path, binary: Path) -> FastMCP:
     def read_project(path: Path) -> bytes:
         if not path.is_file():
             raise ValueError(f"Project file does not exist: {path.relative_to(root)}")
+        limit = COMPRESSED_LIMIT if path.suffix == ".stick" else PROJECT_LIMIT
         with path.open("rb") as source:
-            data = source.read(PROJECT_LIMIT + 1)
-        if len(data) > PROJECT_LIMIT:
-            raise ValueError("Project exceeds the 1 MiB native document limit.")
+            data = source.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError(f"Project exceeds the {limit // (1024 * 1024)} MiB file limit.")
         return data
 
     @contextmanager
-    def workspace_lock():
+    def workspace_lock(*, blocking: bool = True):
         # Lock the directory inode so separate server instances share the publication lock.
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError as error:
+                raise ValueError("Another project write is in progress. Try again.") from error
             yield
         finally:
             os.close(fd)
@@ -379,6 +539,21 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         run_native("--apply-edits", source if original is not None else "-", request, output)
         return output
 
+    def stage_project(output: Path, destination: Path) -> tuple[Path, bytes, bytes]:
+        # The editor owns the file codec. MCP returns JSON and hashes the
+        # exact bytes that will be published for optimistic concurrency.
+        data = output.read_bytes()
+        if destination.suffix != ".stick":
+            return output, data, data
+        compressed = output.with_suffix("")
+        request = output.parent / "pack.json"
+        request.write_text("[]", encoding="utf-8")
+        run_native("--apply-edits", output, request, compressed)
+        saved = compressed.read_bytes()
+        if not saved.startswith(b"STICK"):
+            raise ValueError("This Stick Man executable does not support compressed projects.")
+        return compressed, data, saved
+
     def publish_new(staged: Path, destination: Path) -> None:
         try:
             os.link(staged, destination)
@@ -387,16 +562,16 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
     @server.tool()
     def create_model(path: str, operations: Operations | None = None) -> ModelResult:
-        """Create a new .stick.json project, optionally applying an initial batch of edits.
+        """Create a new .stick or .stick.json project, optionally applying an initial batch of edits.
 
         New point IDs start at 1 and increase in order. New projects start with symmetry off.
         """
         destination = workspace_path(path, PROJECT_SUFFIX)
         with TemporaryDirectory(dir=destination.parent) as directory:
             output = apply_edits(Path(directory), None, operations or [])
-            data = output.read_bytes()
+            output, data, saved = stage_project(output, destination)
             publish_new(output, destination)
-        return model_result(path, data, data)
+        return model_result(path, data, saved)
 
     def inspect_file(path: str) -> ModelResult:
         original = read_project(workspace_path(path, PROJECT_SUFFIX))
@@ -411,27 +586,70 @@ def create_server(root: Path, binary: Path) -> FastMCP:
             raise ValueError("The project has changed. Inspect it again before editing.")
         with TemporaryDirectory(dir=project.parent) as directory:
             output = apply_edits(Path(directory), original, operations)
-            data = output.read_bytes()
+            output, data, saved = stage_project(output, project)
             with workspace_lock():
                 if read_project(project) != original:
                     raise ValueError("The project changed during the edit. Inspect it again before retrying.")
                 output.chmod(project.stat().st_mode & 0o777)
                 output.replace(project)
-        return model_result(path, data, data)
+        return model_result(path, data, saved)
 
     @server.tool()
     async def inspect_model(path: str) -> ModelResult:
-        """Read a .stick.json file or shared live: model, including its current revision."""
+        """Read a .stick or .stick.json file or shared live: model, including its current revision."""
         if match := LIVE_PATH.fullmatch(path):
             return live_model_result(path, await live_request(match[1]))
         return await asyncio.to_thread(inspect_file, path)
 
+    async def project_command(path: str, revision: str, action: str, file_path: str | None = None) -> ModelResult:
+        match = LIVE_PATH.fullmatch(path)
+        if not match:
+            raise ValueError("Use a live: ID returned by list_live_models.")
+        if file_path is not None:
+            target = workspace_path(file_path, PROJECT_SUFFIX)
+            if action == "open_project" and not target.is_file():
+                raise ValueError(f"Project file does not exist: {file_path}")
+            if action == "save_project_as" and os.path.lexists(root / file_path):
+                raise ValueError(f"File already exists: {file_path}")
+            file_path = str(target.relative_to(root))
+        result = await live_request(match[1], action, revision=revision, file_path=file_path)
+        return live_model_result(path, result)
+
+    @server.tool()
+    async def save_project(path: str, revision: Revision) -> ModelResult:
+        """Save a shared editor project to its current file and mark it clean."""
+        with workspace_lock(blocking=False):
+            return await project_command(path, revision, "save_project")
+
+    @server.tool()
+    async def save_project_as(path: str, revision: Revision, file_path: str) -> ModelResult:
+        """Save the shared project under a new workspace-relative .stick or .stick.json filename."""
+        return await project_command(path, revision, "save_project_as", file_path)
+
+    @server.tool()
+    async def new_project(path: str, revision: Revision) -> ModelResult:
+        """Start a blank untitled document in this live session. Save unsaved edits first."""
+        return await project_command(path, revision, "new_project")
+
+    @server.tool()
+    async def open_project(path: str, revision: Revision, file_path: str) -> ModelResult:
+        """Open a workspace-relative .stick or .stick.json in this live session. Save unsaved edits first."""
+        return await project_command(path, revision, "open_project", file_path)
+
     @server.tool()
     async def edit_model(path: str, revision: Revision, operations: Operations) -> ModelResult:
-        """Apply one batch to a .stick.json file or shared live: model at its latest revision.
+        """Apply one batch to a .stick or .stick.json file or shared live: model at its latest revision.
 
         A live batch is one undo step and leaves saving to the editor. New point IDs start at
         model.next_id. Setting a point or branch negative enables Fused mode.
+        Frames start at 1. Position keys translate the connected object relative to rest.
+        Bend keys use XYZ radians. Shape indices start at 0. Playback stays in the editor.
+        For rename_layer specify exactly one of point, edge or shape.
+        Group IDs start at 1 and are separate from point IDs. See animation.hierarchy.
+        Supply any point per connected object to create_group or reparent.
+        update_group changes the label, pivot, lock or visibility. set_group_key stores
+        a relative translation, XYZ rotation in radians and uniform scale. Pass the
+        current frame to reparent or ungroup to preserve that pose.
         """
         if match := LIVE_PATH.fullmatch(path):
             result = await live_request(match[1], "edit", revision=revision, operations=native_operations(operations))
@@ -459,7 +677,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
     @server.tool(structured_output=False)
     async def render_preview(path: str, output: str, overwrite: bool = False) -> list[TextContent | ImageContent]:
-        """Render a .stick.json file or shared live: model as a PNG and return it inline."""
+        """Render a .stick or .stick.json file or shared live: model as a PNG and return it inline."""
         original = await read_model(path)
 
         def render() -> list[TextContent | ImageContent]:
@@ -473,7 +691,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
     @server.tool()
     async def export_glb(path: str, output: str, overwrite: bool = False) -> SavedFile:
-        """Export the surface and vertex colors from a .stick.json file or shared live: model to GLB."""
+        """Export the surface and vertex colors from a .stick or .stick.json file or shared live: model to GLB."""
         original = await read_model(path)
         await asyncio.to_thread(make_artifact, original, output, ".glb", "--export", overwrite)
         return SavedFile(path=output)

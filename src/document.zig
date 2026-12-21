@@ -3,8 +3,10 @@ const color = @import("color.zig");
 pub const anim = @import("anim.zig");
 pub const Vec3 = [3]f32;
 pub const MirrorAxis = enum { x, y };
-pub const max_points = 128;
-pub const max_edges = 256;
+pub const format = @import("project_format.zig");
+pub const file_limit = format.decoded_limit;
+const storage = @import("storage.zig");
+const heap = storage.allocator;
 pub const Mode = enum { ordinary, fused };
 pub const Generation = struct { mode: Mode = .ordinary, cell_size: f32 = 0.05, blend: f32 = 0.08, refine: bool = true };
 pub const Point = struct {
@@ -33,16 +35,26 @@ const V4Point = struct { id: u32, position: Vec3, radius: f32, mirror: ?u32 = nu
 const V3Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: LegacyGeneration, points: []const V4Point, edges: []const V5Edge };
 const V4Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const V4Point, edges: []const V5Edge };
 const V5Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const V5Edge };
-pub const max_shapes: usize = anim.max_shapes;
 pub const max_shape_name: usize = 48;
 
-/// A captured control-structure target for a shape. Value-copyable; only the
+/// A captured control-structure target for a shape. Only the
 /// used prefixes are meaningful and compared.
 pub const ShapeTarget = struct {
     point_count: usize = 0,
     edge_count: usize = 0,
-    points: [max_points]Point = undefined,
-    edges: [max_edges]Edge = undefined,
+    points: []Point = &.{},
+    edges: []Edge = &.{},
+
+    fn init(points: []const Point, edges: []const Edge) !ShapeTarget {
+        const owned = try heap.dupe(Point, points);
+        errdefer heap.free(owned);
+        return .{ .points = owned, .edges = try heap.dupe(Edge, edges), .point_count = points.len, .edge_count = edges.len };
+    }
+
+    fn deinit(self: *const ShapeTarget) void {
+        heap.free(self.points);
+        heap.free(self.edges);
+    }
 
     pub fn eql(self: *const ShapeTarget, other: *const ShapeTarget) bool {
         if (self.point_count != other.point_count or self.edge_count != other.edge_count) return false;
@@ -56,18 +68,22 @@ pub const Shape = struct {
     name_len: usize = 0,
     name: [max_shape_name]u8 = @splat(0),
     digest: u64 = 0,
-    target: ShapeTarget = @as(ShapeTarget, std.mem.zeroes(ShapeTarget)),
+    target: ShapeTarget = .{},
 };
 
 /// Animation lives inside the document so history snapshots and saves carry
-/// it. Fixed capacities throughout; equality only inspects used prefixes.
+/// it. Equality only inspects used prefixes.
 pub const AnimState = struct {
     data: anim.Data = .{},
+    // Object rows exist before the first position key. Keep their labels
+    // alongside point slots and serialize them by stable point ID.
+    object_names: []anim.LayerName = &.{},
     shape_count: usize = 0,
-    shapes: [max_shapes]Shape = undefined,
+    shapes: []Shape = &.{},
 
-    pub fn eql(self: *const AnimState, other: *const AnimState) bool {
-        if (!std.meta.eql(self.data, other.data) or self.shape_count != other.shape_count) return false;
+    pub fn eql(self: *const AnimState, other: *const AnimState, points: usize) bool {
+        if (!storage.equal(anim.LayerName, self.object_names[0..points], other.object_names[0..points])) return false;
+        if (!self.data.eql(&other.data, points) or self.shape_count != other.shape_count) return false;
         for (self.shapes[0..self.shape_count], other.shapes[0..other.shape_count]) |a, b| {
             if (a.name_len != b.name_len or a.digest != b.digest) return false;
             if (!std.mem.eql(u8, a.name[0..a.name_len], b.name[0..b.name_len])) return false;
@@ -91,16 +107,16 @@ pub fn shapeDigest(target: *const ShapeTarget) u64 {
     for (target.points[0..target.point_count]) |p| {
         hasher.update(memBytes(&p.id));
         for (p.position) |v| hasher.update(memBytes(&v));
-        hasher.update(&.{ @intFromBool(p.mirror != null) });
+        hasher.update(&.{@intFromBool(p.mirror != null)});
         if (p.mirror) |value| hasher.update(memBytes(&value));
-        hasher.update(&.{ @intFromBool(p.width != null) });
+        hasher.update(&.{@intFromBool(p.width != null)});
         if (p.width) |value| hasher.update(memBytes(&value));
-        hasher.update(&.{ @intFromBool(p.depth != null) });
+        hasher.update(&.{@intFromBool(p.depth != null)});
         if (p.depth) |value| hasher.update(memBytes(&value));
         hasher.update(memBytes(&p.radius));
         hasher.update(&.{@intFromBool(p.negative)});
         for (p.color) |v| hasher.update(memBytes(&v));
-        hasher.update(&.{ @intFromBool(p.blend != null) });
+        hasher.update(&.{@intFromBool(p.blend != null)});
         if (p.blend) |value| hasher.update(memBytes(&value));
     }
     for (target.edges[0..target.edge_count]) |e| {
@@ -109,7 +125,7 @@ pub fn shapeDigest(target: *const ShapeTarget) u64 {
         hasher.update(memBytes(&e.width_scale));
         hasher.update(memBytes(&e.depth_scale));
         hasher.update(&.{@intFromBool(e.negative)});
-        hasher.update(&.{ @intFromBool(e.blend != null) });
+        hasher.update(&.{@intFromBool(e.blend != null)});
         if (e.blend) |value| hasher.update(memBytes(&value));
     }
     return hasher.final();
@@ -120,13 +136,14 @@ fn memBytes(value: anytype) []const u8 {
 }
 
 const LoopDisk = struct { first: u32 = 1, last: u32 = 1 };
-const TrackKindDisk = enum { bend, weight };
+const TrackKindDisk = enum { bend, weight, position };
 const InterpDisk = enum { step, linear, cubic };
 const TargetDisk = struct { points: []const Point = &.{}, edges: []const Edge = &.{} };
 const ShapeDisk = struct { name: []const u8 = "", digest: []const u8 = "", target: TargetDisk = .{} };
-const KeyDisk = struct { frame: u32 = 0, radians: ?[3]f32 = null, weight: ?f32 = null };
-const TrackDisk = struct { kind: TrackKindDisk = .bend, edge: [2]u32 = .{ 0, 0 }, shape: []const u8 = "", interp: InterpDisk = .linear, keys: []const KeyDisk = &.{} };
-const AnimDisk = struct { fps: u32 = 30, loop: ?LoopDisk = null, root: ?u32 = null, shapes: []const ShapeDisk = &.{}, tracks: []const TrackDisk = &.{} };
+const KeyDisk = struct { frame: u32 = 0, radians: ?[3]f32 = null, weight: ?f32 = null, position: ?Vec3 = null };
+const ObjectNameDisk = struct { point: u32, name: []const u8 };
+const TrackDisk = struct { kind: TrackKindDisk = .bend, label: ?[]const u8 = null, edge: [2]u32 = .{ 0, 0 }, shape: []const u8 = "", point: ?u32 = null, interp: InterpDisk = .linear, keys: []const KeyDisk = &.{} };
+const AnimDisk = struct { hierarchy: ?anim.groups.Disk = null, fps: u32 = 30, loop: ?LoopDisk = null, export_range: ?LoopDisk = null, export_full: ?bool = null, root: ?u32 = null, object_names: ?[]const ObjectNameDisk = null, shapes: []const ShapeDisk = &.{}, tracks: []const TrackDisk = &.{} };
 
 const AnimDiskOwned = struct {
     disk: AnimDisk,
@@ -136,16 +153,18 @@ const AnimDiskOwned = struct {
 };
 
 fn freeAnimDiskOwned(a: std.mem.Allocator, owned: *AnimDiskOwned) void {
+    if (owned.disk.hierarchy) |h| a.free(h.members);
+    if (owned.disk.object_names) |names| a.free(names);
     a.free(owned.shapes);
     a.free(owned.keys);
     a.free(owned.digests);
     a.free(owned.disk.tracks);
 }
 
-pub const Disk = struct { version: u32 = 7, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const Edge, animation: ?AnimDisk = null };
+pub const Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const Edge, animation: ?AnimDisk = null };
 pub const Document = struct {
-    points: [max_points]Point = undefined,
-    edges: [max_edges]Edge = undefined,
+    points: []Point = &.{},
+    edges: []Edge = &.{},
     point_count: usize = 0,
     edge_count: usize = 0,
     next_id: u32 = 1,
@@ -155,6 +174,88 @@ pub const Document = struct {
     generation: Generation = .{},
     anim: AnimState = .{},
 
+    /// A plain assignment borrows the buffers for read-only use. Clone for
+    /// edits, history, and any snapshot that can outlive this owner.
+    pub fn clone(self: *const Document) !Document {
+        var result = self.*;
+        result.points = &.{};
+        result.edges = &.{};
+        result.anim.object_names = &.{};
+        result.anim.data.scene.links = &.{};
+        result.anim.data.tracks = &.{};
+        result.anim.data.pool = &.{};
+        result.anim.data.scene.items = &.{};
+        result.anim.data.scene.keys = &.{};
+        result.anim.shapes = &.{};
+        result.anim.shape_count = 0;
+        errdefer result.deinit();
+        result.points = try heap.dupe(Point, self.pointSlice());
+        result.edges = try heap.dupe(Edge, self.edgeSlice());
+        result.anim.object_names = try heap.dupe(anim.LayerName, self.anim.object_names[0..self.point_count]);
+        result.anim.data.scene.links = try heap.dupe(anim.groups.Link, self.anim.data.scene.links[0..self.point_count]);
+        result.anim.data.tracks = try heap.dupe(anim.Track, self.anim.data.tracks[0..self.anim.data.track_count]);
+        const data = &self.anim.data;
+        result.anim.data.pool = try heap.dupe(anim.Key, data.pool[0..data.used]);
+        result.anim.data.scene.items = try heap.dupe(anim.groups.Group, data.scene.items[0..data.scene.count]);
+        result.anim.data.scene.keys = try heap.dupe(anim.groups.Key, data.scene.keys[0..data.scene.key_count]);
+        result.anim.shapes = try heap.dupe(Shape, self.anim.shapes[0..self.anim.shape_count]);
+        for (self.anim.shapes[0..self.anim.shape_count], 0..) |*shape, i| {
+            const t = &shape.target;
+            result.anim.shapes[i].target = try ShapeTarget.init(t.points[0..t.point_count], t.edges[0..t.edge_count]);
+            result.anim.shape_count += 1;
+        }
+        return result;
+    }
+
+    pub fn deinit(self: *const Document) void {
+        heap.free(self.points);
+        heap.free(self.edges);
+        heap.free(self.anim.object_names);
+        self.anim.data.deinit();
+        for (self.anim.shapes[0..self.anim.shape_count]) |*shape| shape.target.deinit();
+        heap.free(self.anim.shapes);
+    }
+
+    pub fn replace(self: *Document, owned: Document) void {
+        self.deinit();
+        self.* = owned;
+    }
+
+    fn reservePoints(self: *Document, count: usize) !void {
+        try storage.reserve(Point, &self.points, count);
+        const names = self.anim.object_names.len;
+        try storage.reserve(anim.LayerName, &self.anim.object_names, count);
+        @memset(self.anim.object_names[names..], .{});
+        const links = self.anim.data.scene.links.len;
+        try storage.reserve(anim.groups.Link, &self.anim.data.scene.links, count);
+        @memset(self.anim.data.scene.links[links..], .{});
+        for (self.anim.shapes[0..self.anim.shape_count]) |*shape| try storage.reserve(Point, &shape.target.points, count);
+    }
+
+    fn reserveEdges(self: *Document, count: usize) !void {
+        try storage.reserve(Edge, &self.edges, count);
+        for (self.anim.shapes[0..self.anim.shape_count]) |*shape| try storage.reserve(Edge, &shape.target.edges, count);
+    }
+
+    /// Newly added controls are neutral in every captured shape. Composite
+    /// edits call this again after setting sizes, mirrors, and branch scales.
+    fn syncAdded(self: *Document, first_point: usize, first_edge: usize) void {
+        for (self.anim.shapes[0..self.anim.shape_count]) |*shape| {
+            const t = &shape.target;
+            for (t.points[0..first_point]) |*old| old.mirror = self.points[self.index(old.id).?].mirror;
+            @memcpy(t.points[first_point..self.point_count], self.pointSlice()[first_point..]);
+            @memcpy(t.edges[first_edge..self.edge_count], self.edgeSlice()[first_edge..]);
+            t.point_count = self.point_count;
+            t.edge_count = self.edge_count;
+            shape.digest = shapeDigest(t);
+        }
+    }
+
+    pub fn hidden(self: *const Document, id: u32) bool {
+        const scene = &self.anim.data.scene;
+        return scene.flag(scene.links[self.index(id) orelse return false].parent, "hidden");
+    }
+
     pub fn pointSlice(self: *const Document) []const Point {
         return self.points[0..self.point_count];
     }
@@ -162,19 +263,38 @@ pub const Document = struct {
         return self.edges[0..self.edge_count];
     }
     pub fn index(self: *const Document, id: u32) ?usize {
+        // New projects normally use consecutive IDs. Deleted and imported
+        // points can leave holes or arrive in a different order.
+        if (id != 0 and id <= self.point_count and self.points[id - 1].id == id) return id - 1;
         for (self.pointSlice(), 0..) |p, i| if (p.id == id) return i;
         return null;
     }
     pub fn add(self: *Document, position: Vec3, r: f32) !u32 {
-        if (self.point_count == max_points or self.next_id == std.math.maxInt(u32)) return error.PointLimit;
-        for (position) |v| if (!std.math.isFinite(v) or @abs(v) > 100) return error.InvalidPosition;
         if (!std.math.isFinite(r) or r < 0.02 or r > 3) return error.InvalidRadius;
+        return self.addSized(position, @splat(2 * r), color.default_srgb);
+    }
+
+    pub fn addSized(self: *Document, position: Vec3, size: Vec3, rgb: color.RGB) !u32 {
+        if (self.next_id == std.math.maxInt(u32)) return error.PointLimit;
+        for (position) |v| if (!std.math.isFinite(v) or @abs(v) > 100) return error.InvalidPosition;
+        for (size) |v| if (!std.math.isFinite(v) or v < 0.04 or v > 6) return error.InvalidDimensions;
+        for (rgb) |v| if (!std.math.isFinite(v) or v < 0 or v > 1) return error.InvalidColor;
+        try self.reservePoints(self.point_count + 1);
         const id = self.next_id;
         self.next_id += 1;
-        self.points[self.point_count] = .{ .id = id, .position = position, .radius = r };
+        self.points[self.point_count] = .{
+            .id = id,
+            .position = position,
+            .radius = size[1] / 2,
+            .width = if (size[0] == size[1]) null else size[0],
+            .depth = if (size[2] == size[1]) null else size[2],
+            .color = rgb,
+        };
         self.point_count += 1;
+        self.syncAdded(self.point_count - 1, self.edge_count);
         return id;
     }
+
     pub fn edgeBetween(self: *const Document, a: u32, b: u32) ?usize {
         for (self.edgeSlice(), 0..) |e, i| if ((e.a == a and e.b == b) or (e.a == b and e.b == a)) return i;
         return null;
@@ -182,9 +302,20 @@ pub const Document = struct {
     pub fn connect(self: *Document, a: u32, b: u32) !void {
         if (a == b or self.index(a) == null or self.index(b) == null) return error.InvalidEdge;
         if (self.edgeBetween(a, b) != null) return error.DuplicateEdge;
-        if (self.edge_count == max_edges) return error.EdgeLimit;
+        try self.reserveEdges(self.edge_count + 1);
+        const links = self.anim.data.scene.links;
+        const ai = self.index(a).?;
+        const bi = self.index(b).?;
+        if (!std.meta.eql(links[ai], links[bi])) {
+            // A new endpoint inherits its object's attachment. Joining two
+            // independently placed objects requires explicit reparenting.
+            const fresh = if (!links[bi].active()) bi else if (!links[ai].active()) ai else return error.ConflictingGroups;
+            for (self.edgeSlice()) |e| if (e.a == self.points[fresh].id or e.b == self.points[fresh].id) return error.ConflictingGroups;
+            links[fresh] = links[if (fresh == ai) bi else ai];
+        }
         self.edges[self.edge_count] = .{ .a = a, .b = b };
         self.edge_count += 1;
+        self.syncAdded(self.point_count, self.edge_count - 1);
     }
     pub fn figure() Document {
         @setEvalBranchQuota(10000);
@@ -239,16 +370,19 @@ pub const Document = struct {
     pub fn setPointBlend(self: *Document, id: u32, blend: ?f32) !void {
         if (blend) |value| if (!std.math.isFinite(value) or value < 0 or value > 0.5) return error.InvalidPointBlend;
         const index_ = self.index(id) orelse return error.InvalidSelection;
-        var next = self.*;
+        var next = try self.clone();
+        errdefer next.deinit();
         next.points[index_].blend = blend;
         if (next.symmetry) if (next.points[index_].mirror) |m| {
             next.points[next.index(m) orelse return error.InvalidMirror].blend = blend;
         };
         try next.validate();
-        self.* = next;
+        self.replace(next);
     }
-    fn connectedPoints(self: *const Document, id: u32) ![max_points]bool {
-        var selected = [_]bool{false} ** max_points;
+    fn connectedPoints(self: *const Document, id: u32) ![]bool {
+        const selected = try heap.alloc(bool, self.point_count);
+        errdefer heap.free(selected);
+        @memset(selected, false);
         selected[self.index(id) orelse return error.InvalidSelection] = true;
         var changed = true;
         while (changed) {
@@ -265,20 +399,65 @@ pub const Document = struct {
         }
         return selected;
     }
+    /// Assign the oldest point ID to each connected object.
+    pub fn objectRoots(self: *const Document, allocator: std.mem.Allocator) ![]u32 {
+        const roots = try allocator.alloc(u32, self.point_count);
+        errdefer allocator.free(roots);
+        if (self.edge_count == 0) {
+            for (self.pointSlice(), roots) |point, *root| root.* = point.id;
+            return roots;
+        }
+        const parent = try allocator.alloc(usize, self.point_count);
+        defer allocator.free(parent);
+        for (0..self.point_count) |i| parent[i] = i;
+        for (self.edgeSlice()) |edge| {
+            var a = self.index(edge.a) orelse continue;
+            var b = self.index(edge.b) orelse continue;
+            while (parent[a] != a) a = parent[a];
+            while (parent[b] != b) b = parent[b];
+            if (self.points[a].id < self.points[b].id) {
+                parent[b] = a;
+            } else {
+                parent[a] = b;
+            }
+        }
+        for (0..self.point_count) |i| {
+            var root = i;
+            while (parent[root] != root) root = parent[root];
+            roots[i] = self.points[root].id;
+        }
+        return roots;
+    }
+
+    pub fn motionAnchor(self: *const Document, point: u32) ?u32 {
+        const index_of_point = self.index(point) orelse return null;
+        const roots = self.objectRoots(heap) catch return null;
+        defer heap.free(roots);
+        const root = roots[index_of_point];
+        for (self.anim.data.tracks[0..self.anim.data.track_count]) |track| {
+            if (track.kind != .position) continue;
+            if (self.index(track.point)) |i| if (roots[i] == root) return track.point;
+        }
+        return root;
+    }
+
     pub fn translateObject(self: *Document, id: u32, delta: Vec3) !void {
         const selected = try self.connectedPoints(id);
-        var next = self.*;
+        defer heap.free(selected);
+        var next = try self.clone();
+        errdefer next.deinit();
         for (next.points[0..next.point_count], 0..) |*p, i| {
             if (selected[i]) for (0..3) |k| {
                 p.position[k] += delta[k];
             };
         }
         try next.validate();
-        self.* = next;
+        self.replace(next);
     }
     pub fn setObjectColor(self: *Document, id: u32, rgb: color.RGB) !void {
         for (rgb) |v| if (!std.math.isFinite(v) or v < 0 or v > 1) return error.InvalidColor;
         const selected = try self.connectedPoints(id);
+        defer heap.free(selected);
         for (self.points[0..self.point_count], 0..) |*p, i| if (selected[i]) {
             p.color = rgb;
         };
@@ -286,7 +465,8 @@ pub const Document = struct {
     pub fn move(self: *Document, id: u32, position: Vec3) !void {
         for (position) |v| if (!std.math.isFinite(v) or @abs(v) > 100) return error.InvalidPosition;
         const i = self.index(id) orelse return error.InvalidSelection;
-        var next = self.*;
+        var next = try self.clone();
+        errdefer next.deinit();
         var adjusted = position;
         if (next.symmetry and next.points[i].mirror == null and @abs(next.points[i].position[0]) < 0.0001) adjusted[0] = 0;
         next.points[i].position = adjusted;
@@ -295,12 +475,13 @@ pub const Document = struct {
             next.points[j].position = .{ -adjusted[0], adjusted[1], adjusted[2] };
         };
         try next.validate();
-        self.* = next;
+        self.replace(next);
     }
     pub fn translateBranch(self: *Document, edge: usize, delta: Vec3) !void {
         if (edge >= self.edge_count) return error.InvalidEdge;
         for (delta) |v| if (!std.math.isFinite(v)) return error.InvalidPosition;
-        var next = self.*;
+        var next = try self.clone();
+        errdefer next.deinit();
         const e = self.edges[edge];
         const indices = [_]usize{ self.index(e.a) orelse return error.InvalidEdge, self.index(e.b) orelse return error.InvalidEdge };
         var adjusted = delta;
@@ -323,12 +504,13 @@ pub const Document = struct {
         };
         // Validate once after the complete batch, never between endpoint moves.
         try next.validate();
-        self.* = next;
+        self.replace(next);
     }
     pub fn radius(self: *Document, id: u32, r: f32) !void {
         if (!std.math.isFinite(r) or r < 0.02 or r > 3) return error.InvalidRadius;
         const i = self.index(id) orelse return error.InvalidSelection;
-        var next = self.*;
+        var next = try self.clone();
+        errdefer next.deinit();
         const ratio = r / next.points[i].radius;
         if (next.points[i].width) |w| next.points[i].width = w * ratio;
         if (next.points[i].depth) |z| next.points[i].depth = z * ratio;
@@ -340,11 +522,12 @@ pub const Document = struct {
             next.points[j].depth = next.points[i].depth;
         };
         try next.validate();
-        self.* = next;
+        self.replace(next);
     }
     pub fn dimensions(self: *Document, id: u32, size: Vec3) !void {
         for (size) |v| if (!std.math.isFinite(v) or v < 0.04 or v > 6) return error.InvalidDimensions;
-        var next = self.*;
+        var next = try self.clone();
+        errdefer next.deinit();
         const i = next.index(id) orelse return error.InvalidSelection;
         next.points[i].radius = size[1] / 2;
         next.points[i].width = if (size[0] == size[1]) null else size[0];
@@ -356,11 +539,12 @@ pub const Document = struct {
             next.points[j].depth = next.points[i].depth;
         };
         try next.validate();
-        self.* = next;
+        self.replace(next);
     }
     pub fn branchScale(self: *Document, edge: usize, width: f32, depth: f32) !void {
         if (edge >= self.edge_count) return error.InvalidEdge;
-        var next = self.*;
+        var next = try self.clone();
+        errdefer next.deinit();
         next.edges[edge].width_scale = width;
         next.edges[edge].depth_scale = depth;
         const e = next.edges[edge];
@@ -375,12 +559,13 @@ pub const Document = struct {
             };
         }
         try next.validate();
-        self.* = next;
+        self.replace(next);
     }
     pub fn branchBlend(self: *Document, edge: usize, blend: ?f32) !void {
         if (edge >= self.edge_count) return error.InvalidEdge;
         if (blend) |value| if (!std.math.isFinite(value) or value < 0 or value > 0.5) return error.InvalidBranchBlend;
-        var next = self.*;
+        var next = try self.clone();
+        errdefer next.deinit();
         next.edges[edge].blend = blend;
         const e = next.edges[edge];
         const a = next.points[next.index(e.a).?];
@@ -393,11 +578,12 @@ pub const Document = struct {
             };
         }
         try next.validate();
-        self.* = next;
+        self.replace(next);
     }
     pub fn branchNegative(self: *Document, edge: usize, negative: bool) !void {
         if (edge >= self.edge_count) return error.InvalidEdge;
-        var next = self.*;
+        var next = try self.clone();
+        errdefer next.deinit();
         next.edges[edge].negative = negative;
         const e = next.edges[edge];
         const a = next.points[next.index(e.a).?];
@@ -411,11 +597,14 @@ pub const Document = struct {
         }
         if (negative) next.generation.mode = .fused;
         try next.validate();
-        self.* = next;
+        self.replace(next);
     }
     pub fn setNegative(self: *Document, id: u32, negative: bool, structure: bool) !void {
-        var next = self.*;
-        var selected = [_]bool{false} ** max_points;
+        var next = try self.clone();
+        errdefer next.deinit();
+        const selected = try heap.alloc(bool, self.point_count);
+        defer heap.free(selected);
+        @memset(selected, false);
         selected[next.index(id) orelse return error.InvalidSelection] = true;
         var changed = true;
         while (changed) {
@@ -447,7 +636,7 @@ pub const Document = struct {
         };
         if (negative) next.generation.mode = .fused;
         try next.validate();
-        self.* = next;
+        self.replace(next);
     }
     fn appendReflectedPoint(self: *Document, point: Point, axis: MirrorAxis) !usize {
         var copy = point;
@@ -455,6 +644,7 @@ pub const Document = struct {
         copy.mirror = null;
         copy.id = try self.add(copy.position, copy.radius);
         const index_ = self.point_count - 1;
+        self.anim.data.scene.links[index_] = self.anim.data.scene.links[self.index(point.id).?];
         self.points[index_] = copy;
         return index_;
     }
@@ -474,8 +664,10 @@ pub const Document = struct {
     }
 
     pub fn mirrorCopy(self: *Document, axis: MirrorAxis) !void {
-        var next = self.*;
-        var targets: [max_points]usize = undefined;
+        var next = try self.clone();
+        errdefer next.deinit();
+        const targets = try heap.alloc(usize, self.point_count);
+        defer heap.free(targets);
         const coordinate = @intFromEnum(axis);
         for (self.pointSlice(), 0..) |p, i| {
             targets[i] = i;
@@ -497,8 +689,9 @@ pub const Document = struct {
             if (targets[a] == a and targets[b] == b) continue;
             _ = try next.copyEdge(edge, next.points[targets[a]].id, next.points[targets[b]].id);
         }
+        next.syncAdded(self.point_count, self.edge_count);
         try next.validate();
-        self.* = next;
+        self.replace(next);
     }
 
     // Projects drawn with live symmetry off can have matching endpoints without
@@ -522,7 +715,8 @@ pub const Document = struct {
 
     pub fn splitBranch(self: *Document, edge: usize) !u32 {
         if (edge >= self.edge_count) return error.InvalidEdge;
-        var next = self.*;
+        var next = try self.clone();
+        errdefer next.deinit();
         const counterpart = if (self.symmetry) blk: {
             const e = self.edges[edge];
             const a = try next.splitMirrorEndpoint(e.a);
@@ -534,13 +728,14 @@ pub const Document = struct {
             const paired = try next.insertMidpoint(counterpart);
             next.pairPoints(next.index(fresh).?, next.index(paired).?);
         }
+        next.syncAdded(self.point_count, self.edge_count);
         try next.validate();
-        self.* = next;
+        self.replace(next);
         return fresh;
     }
 
     fn insertMidpoint(self: *Document, edge: usize) !u32 {
-        if (self.edge_count == max_edges) return error.EdgeLimit;
+        try self.reserveEdges(self.edge_count + 1);
         const e = self.edges[edge];
         const a = self.points[self.index(e.a).?];
         const b = self.points[self.index(e.b).?];
@@ -560,7 +755,16 @@ pub const Document = struct {
             ((a.blend orelse self.generation.blend) + (b.blend orelse self.generation.blend)) * 0.5
         else
             null;
+        self.anim.data.scene.links[self.point_count - 1] = self.anim.data.scene.links[self.index(e.a).?];
         self.edges[edge].b = id;
+        for (self.anim.shapes[0..self.anim.shape_count]) |*shape| {
+            for (shape.target.edges[0..shape.target.edge_count]) |*branch| {
+                if (!anim.Track.sameEdge(.{ branch.a, branch.b }, .{ e.a, e.b })) continue;
+                branch.a = e.a;
+                branch.b = id;
+                break;
+            }
+        }
         self.edges[self.edge_count] = e;
         self.edges[self.edge_count].a = id;
         self.edge_count += 1;
@@ -569,7 +773,8 @@ pub const Document = struct {
 
     pub fn extend(self: *Document, id: u32, delta: Vec3) !u32 {
         // Work on a copy: capacity errors never leave half an edit.
-        var next = self.*;
+        var next = try self.clone();
+        errdefer next.deinit();
         const p = next.points[next.index(id) orelse return error.InvalidSelection];
         var position = p.position;
         for (0..3) |k| position[k] += delta[k];
@@ -592,18 +797,40 @@ pub const Document = struct {
             next.points[next.index(fresh).?].mirror = other;
             next.points[next.index(other).?].mirror = fresh;
         }
+        next.syncAdded(self.point_count, self.edge_count);
         try next.validate();
-        self.* = next;
+        self.replace(next);
         return fresh;
     }
+    pub fn disconnect(self: *Document, edge: usize) void {
+        const removed = self.edges[edge];
+        self.edge_count -= 1;
+        @memmove(self.edges[edge..self.edge_count], self.edges[edge + 1 .. self.edge_count + 1]);
+        for (self.anim.shapes[0..self.anim.shape_count]) |*shape| {
+            const t = &shape.target;
+            for (t.edges[0..t.edge_count], 0..) |branch, i| {
+                if (!anim.Track.sameEdge(.{ branch.a, branch.b }, .{ removed.a, removed.b })) continue;
+                t.edge_count -= 1;
+                @memmove(t.edges[i..t.edge_count], t.edges[i + 1 .. t.edge_count + 1]);
+                break;
+            }
+            shape.digest = shapeDigest(t);
+        }
+        self.pruneAnimation();
+    }
+
     pub fn delete(self: *Document, id: u32) !void {
         const i = self.index(id) orelse return error.InvalidSelection;
         const other = if (self.symmetry) self.points[i].mirror else null;
         var n: usize = 0;
-        for (self.pointSlice()) |p| if (p.id != id and p.id != (other orelse id)) {
+        for (self.pointSlice(), 0..) |p, slot| if (p.id != id and p.id != (other orelse id)) {
             self.points[n] = p;
+            self.anim.data.scene.links[n] = self.anim.data.scene.links[slot];
+            self.anim.object_names[n] = self.anim.object_names[slot];
             n += 1;
         };
+        @memset(self.anim.data.scene.links[n..self.point_count], .{});
+        @memset(self.anim.object_names[n..self.point_count], .{});
         self.point_count = n;
         n = 0;
         for (self.edgeSlice()) |e| if (self.index(e.a) != null and self.index(e.b) != null) {
@@ -617,6 +844,23 @@ pub const Document = struct {
         if (self.anim.data.root) |root| if (root == id) {
             self.anim.data.root = null;
         };
+        for (self.anim.shapes[0..self.anim.shape_count]) |*shape| {
+            const t = &shape.target;
+            n = 0;
+            for (t.points[0..t.point_count]) |p| if (self.index(p.id)) |slot| {
+                t.points[n] = p;
+                t.points[n].mirror = self.points[slot].mirror;
+                n += 1;
+            };
+            t.point_count = n;
+            n = 0;
+            for (t.edges[0..t.edge_count]) |e| if (self.index(e.a) != null and self.index(e.b) != null) {
+                t.edges[n] = e;
+                n += 1;
+            };
+            t.edge_count = n;
+            shape.digest = shapeDigest(t);
+        }
         self.pruneAnimation();
     }
 
@@ -624,45 +868,41 @@ pub const Document = struct {
     /// has: bend tracks on deleted branches, an override on a deleted root.
     pub fn pruneAnimation(self: *Document) void {
         var n: usize = 0;
-        for (self.anim.data.tracks[0..self.anim.data.track_count]) |track| {
+        const data = &self.anim.data;
+        var used: usize = 0;
+        for (data.tracks[0..data.track_count]) |track| {
             const keep = switch (track.kind) {
                 .bend => self.edgeBetween(track.edge[0], track.edge[1]) != null,
                 .weight => track.shape < self.anim.shape_count,
+                .position => self.index(track.point) != null,
             };
             if (keep) {
-                self.anim.data.tracks[n] = track;
+                const items = track.keys(data);
+                std.mem.copyForwards(anim.Key, data.pool[used..][0..items.len], items);
+                data.tracks[n] = track;
+                if (items.len > 0) data.tracks[n].first = used;
+                used += items.len;
                 n += 1;
             }
         }
+        @memset(data.pool[used..data.used], .{ .frame = 0, .value = .{ .weight = 0 } });
+        @memset(data.tracks[n..data.track_count], .{ .kind = .bend });
+        data.used = used;
         self.anim.data.track_count = n;
         self.anim.data.fixup();
     }
 
-    /// Capture the whole control structure as a named shape target. Validity
-    /// comes from the bake-time correspondence check, not from capture (a
-    /// full snapshot at capture time is trivially the same graph); the name
-    /// and capacity rules apply here, and a resting weight track appears
-    /// with the shape so the timeline row exists immediately.
+    /// Capture a named target. The timeline shows an unkeyed row until
+    /// a weight is animated. Baking checks exact mesh correspondence.
     pub fn captureShape(self: *Document, name: []const u8) !usize {
         if (name.len == 0 or name.len > max_shape_name) return error.ShapeNameTooLong;
         if (self.anim.shapeIndex(name) != null) return error.DuplicateShapeName;
-        if (self.anim.shape_count == max_shapes) return error.ShapeLimit;
+        try storage.reserve(Shape, &self.anim.shapes, self.anim.shape_count + 1);
         const shape_at = self.anim.shape_count;
-        var target: ShapeTarget = @as(ShapeTarget, std.mem.zeroes(ShapeTarget));
-        target.point_count = self.point_count;
-        target.edge_count = self.edge_count;
-        @memcpy(target.points[0..self.point_count], self.pointSlice());
-        @memcpy(target.edges[0..self.edge_count], self.edgeSlice());
+        const target = try ShapeTarget.init(self.pointSlice(), self.edgeSlice());
         self.anim.shapes[shape_at] = .{ .name_len = name.len, .name = @splat(0), .digest = shapeDigest(&target), .target = target };
         @memcpy(self.anim.shapes[shape_at].name[0..name.len], name);
         self.anim.shape_count = shape_at + 1;
-        if (self.anim.data.track_count < anim.max_tracks) {
-            var track = anim.Track.weightTrack(shape_at);
-            track.setKey(.{ .frame = 1, .value = .{ .weight = 0 } }) catch {};
-            self.anim.data.tracks[self.anim.data.track_count] = track;
-            self.anim.data.track_count += 1;
-            self.anim.data.fixup();
-        }
         try self.validate();
         return shape_at;
     }
@@ -670,6 +910,7 @@ pub const Document = struct {
     /// Remove a shape and its weight track; remaining weight tracks re-point.
     pub fn deleteShape(self: *Document, shape_at: usize) !void {
         if (shape_at >= self.anim.shape_count) return error.InvalidShape;
+        self.anim.shapes[shape_at].target.deinit();
         var n: usize = 0;
         for (self.anim.shapes[0..self.anim.shape_count], 0..) |shape, i| {
             if (i == shape_at) continue;
@@ -698,11 +939,23 @@ pub const Document = struct {
     }
 
     fn validateAnimation(self: *const Document) !void {
+        const roots = try self.objectRoots(heap);
+        defer heap.free(roots);
+        try self.anim.data.scene.validate(self, roots);
         try anim.validate(&self.anim.data, self.anim.shape_count);
         if (self.anim.data.root) |root| if (self.index(root) == null) return error.InvalidRoot;
+        const motion_roots = try heap.alloc(bool, self.point_count);
+        defer heap.free(motion_roots);
+        @memset(motion_roots, false);
         for (self.anim.data.tracks[0..self.anim.data.track_count]) |*track| switch (track.kind) {
             .bend => if (self.edgeBetween(track.edge[0], track.edge[1]) == null) return error.InvalidTrack,
             .weight => {},
+            .position => {
+                const point = self.index(track.point) orelse return error.InvalidTrack;
+                const root = self.index(roots[point]).?;
+                if (motion_roots[root]) return error.ConflictingObjectAnimation;
+                motion_roots[root] = true;
+            },
         };
         for (self.anim.shapes[0..self.anim.shape_count]) |*shape| {
             if (shape.name_len == 0 or shape.name_len > max_shape_name) return error.InvalidAnimation;
@@ -731,10 +984,14 @@ pub const Document = struct {
     }
     pub fn validate(self: *const Document) !void {
         if (!std.math.isFinite(self.generation.cell_size) or self.generation.cell_size < 0.005 or self.generation.cell_size > 0.5 or !std.math.isFinite(self.generation.blend) or self.generation.blend < 0 or self.generation.blend > 0.5) return error.InvalidGenerationSettings;
-        if (self.point_count > max_points or self.edge_count > max_edges or self.segments < 6 or self.segments > 64 or self.rings < 4 or self.rings > 48) return error.InvalidLimits;
+        if (self.segments < 6 or self.segments > 64 or self.rings < 4 or self.rings > 48) return error.InvalidLimits;
+        var highest_id: u32 = 0;
         for (self.pointSlice(), 0..) |p, i| {
             if (p.id == 0 or p.id >= self.next_id) return error.InvalidIdentity;
-            for (self.points[0..i]) |q| if (p.id == q.id) return error.DuplicateIdentity;
+            if (p.id <= highest_id) {
+                for (self.points[0..i]) |q| if (p.id == q.id) return error.DuplicateIdentity;
+            }
+            highest_id = @max(highest_id, p.id);
             for (p.position) |v| if (!std.math.isFinite(v) or @abs(v) > 100) return error.InvalidPosition;
             if (!std.math.isFinite(p.radius) or p.radius < 0.02 or p.radius > 3) return error.InvalidRadius;
             if (p.blend) |value| if (!std.math.isFinite(value) or value < 0 or value > 0.5) return error.InvalidPointBlend;
@@ -769,22 +1026,44 @@ pub const Document = struct {
         return true;
     }
     pub fn eql(self: *const Document, other: *const Document) bool {
-        return self.controlEql(other) and self.anim.eql(&other.anim);
+        return self.controlEql(other) and self.anim.eql(&other.anim, self.point_count);
     }
     pub fn encode(self: *const Document, a: std.mem.Allocator) ![]u8 {
         try self.validate();
-        var maybe = try self.animDiskOwned(a);
-        defer if (maybe) |*owned| freeAnimDiskOwned(a, owned);
-        return std.json.Stringify.valueAlloc(a, Disk{ .next_id = self.next_id, .symmetry = self.symmetry, .segments = self.segments, .rings = self.rings, .generation = self.generation, .points = self.pointSlice(), .edges = self.edgeSlice(), .animation = if (maybe) |owned| owned.disk else null }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+        var animation = try self.animDiskOwned(a);
+        defer if (animation) |*owned| freeAnimDiskOwned(a, owned);
+        const encoded = try std.json.Stringify.valueAlloc(a, Disk{
+            // Older v6 readers have fixed geometry arrays.
+            .version = if (animation == null and self.point_count <= 128 and self.edge_count <= 256) 6 else 7,
+            .next_id = self.next_id,
+            .symmetry = self.symmetry,
+            .segments = self.segments,
+            .rings = self.rings,
+            .generation = self.generation,
+            .points = self.pointSlice(),
+            .edges = self.edgeSlice(),
+            .animation = if (animation) |owned| owned.disk else null,
+        }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
+        errdefer a.free(encoded);
+        if (encoded.len > file_limit) return error.ProjectTooLarge;
+        return encoded;
     }
 
     /// Serialized animation, allocations owned together; null when the state
     /// is exactly the default, so static models keep their clean file diffs.
     fn animDiskOwned(self: *const Document, a: std.mem.Allocator) !?AnimDiskOwned {
         const state = &self.anim;
-        if (state.data.track_count == 0 and state.shape_count == 0 and state.data.root == null and state.data.clock.fps == 30 and state.data.clock.loop == null) return null;
+        var names: std.ArrayList(ObjectNameDisk) = .empty;
+        defer names.deinit(a);
+        for (self.pointSlice(), 0..) |p, i| {
+            const name = state.object_names[i].text();
+            if (name.len > 0) try names.append(a, .{ .point = p.id, .name = name });
+        }
+        if (!state.data.scene.active() and names.items.len == 0 and state.data.track_count == 0 and state.shape_count == 0 and state.data.root == null and state.data.clock.fps == 30 and state.data.clock.loop == null and state.data.export_range == null and !state.data.export_full) return null;
         var owned: AnimDiskOwned = .{ .disk = .{}, .shapes = &.{}, .keys = &.{}, .digests = &.{} };
         errdefer freeAnimDiskOwned(a, &owned);
+        if (state.data.scene.active()) owned.disk.hierarchy = try state.data.scene.disk(self, a);
+        if (names.items.len != 0) owned.disk.object_names = try names.toOwnedSlice(a);
         owned.digests = try a.alloc(u8, 16 * state.shape_count);
         const shapes = try a.alloc(ShapeDisk, state.shape_count);
         owned.shapes = shapes;
@@ -802,33 +1081,55 @@ pub const Document = struct {
         var used: usize = 0;
         for (tracks, 0..) |*td, i| {
             const track = &state.data.tracks[i];
-            td.* = .{ .kind = switch (track.kind) { .bend => .bend, .weight => .weight }, .edge = track.edge, .interp = switch (track.interp) { .step => .step, .linear => .linear, .cubic => .cubic } };
+            td.* = .{ .kind = switch (track.kind) {
+                .bend => .bend,
+                .weight => .weight,
+                .position => .position,
+            }, .edge = track.edge, .interp = switch (track.interp) {
+                .step => .step,
+                .linear => .linear,
+                .cubic => .cubic,
+            } };
             const start = used;
             used += track.key_count;
             td.keys = keys[start..used];
-            for (track.keys[0..track.key_count], 0..) |key, k| {
+            for (track.keys(&state.data), 0..) |key, k| {
                 keys[start + k] = .{ .frame = key.frame };
                 switch (key.value) {
                     .bend => |r| keys[start + k].radians = r,
                     .weight => |w| keys[start + k].weight = w,
+                    .position => |position| keys[start + k].position = position,
                 }
             }
             if (track.kind == .weight) td.shape = state.shapes[track.shape].name[0..state.shapes[track.shape].name_len];
+            if (track.kind == .position) td.point = track.point;
+            if (track.label.text().len != 0) td.label = track.label.text();
         }
         owned.disk.tracks = tracks;
         owned.disk.fps = state.data.clock.fps;
         owned.disk.root = state.data.root;
         if (state.data.clock.loop) |l| owned.disk.loop = .{ .first = l.first, .last = l.last };
+        if (state.data.export_range) |r| owned.disk.export_range = .{ .first = r.first, .last = r.last };
+        if (state.data.export_full) owned.disk.export_full = true;
         return owned;
     }
 
     /// Fill runtime animation state from the parsed disk form.
     fn applyAnim(self: *Document, disk: AnimDisk) !void {
         const data = &self.anim.data;
+        if (disk.hierarchy) |h| try data.scene.load(self, h);
         data.clock.fps = disk.fps;
         data.clock.loop = if (disk.loop) |l| anim.Loop{ .first = l.first, .last = l.last } else null;
         data.root = disk.root;
-        if (disk.shapes.len > max_shapes) return error.InvalidAnimation;
+        if (disk.export_range) |r| data.export_range = .{ .first = r.first, .last = r.last };
+        data.export_full = disk.export_full orelse false;
+        for (disk.object_names orelse &.{}) |entry| {
+            const i = self.index(entry.point) orelse return error.InvalidSelection;
+            const name = try anim.LayerName.init(entry.name);
+            if (name.text().len == 0 or self.anim.object_names[i].text().len != 0) return error.InvalidLayerName;
+            self.anim.object_names[i] = name;
+        }
+        try storage.reserve(Shape, &self.anim.shapes, disk.shapes.len);
         for (disk.shapes, 0..) |sd, i| {
             if (sd.name.len == 0 or sd.name.len > max_shape_name) return error.InvalidAnimation;
             for (self.anim.shapes[0..i]) |other| {
@@ -836,31 +1137,38 @@ pub const Document = struct {
             }
             if (sd.digest.len != 16) return error.InvalidAnimation;
             const digest = std.fmt.parseInt(u64, sd.digest, 16) catch return error.InvalidAnimation;
-            if (sd.target.points.len > max_points or sd.target.edges.len > max_edges) return error.InvalidAnimation;
-            var target: ShapeTarget = @as(ShapeTarget, std.mem.zeroes(ShapeTarget));
-            target.point_count = sd.target.points.len;
-            target.edge_count = sd.target.edges.len;
-            for (sd.target.points, 0..) |p, j| target.points[j] = p;
-            for (sd.target.edges, 0..) |e, j| target.edges[j] = e;
+            const target = try ShapeTarget.init(sd.target.points, sd.target.edges);
+            errdefer target.deinit();
             if (shapeDigest(&target) != digest) return error.InvalidAnimation;
             self.anim.shapes[i] = .{ .name_len = sd.name.len, .name = @splat(0), .digest = digest, .target = target };
+            self.anim.shape_count += 1;
             @memcpy(self.anim.shapes[i].name[0..sd.name.len], sd.name);
         }
-        self.anim.shape_count = disk.shapes.len;
-        if (disk.tracks.len > anim.max_tracks) return error.InvalidAnimation;
+        if (disk.tracks.len > self.point_count + self.edge_count + self.anim.shape_count) return error.InvalidTrack;
+        try data.reserveTracks(disk.tracks.len);
         for (disk.tracks, 0..) |td, i| {
             var track = switch (td.kind) {
+                .position => anim.Track{ .kind = .position, .point = td.point orelse return error.InvalidTrack },
                 .bend => anim.Track.bendTrack(td.edge),
                 .weight => blk: {
                     const shape_at = self.anim.shapeIndex(td.shape) orelse return error.InvalidAnimation;
                     break :blk anim.Track.weightTrack(shape_at);
                 },
             };
-            track.interp = switch (td.interp) { .step => .step, .linear => .linear, .cubic => .cubic };
+            if (td.label) |label| {
+                if (track.kind == .position) return error.InvalidLayerName;
+                track.label = try anim.LayerName.init(label);
+            }
+            track.interp = switch (td.interp) {
+                .step => .step,
+                .linear => .linear,
+                .cubic => .cubic,
+            };
             for (td.keys) |key| {
-                const value: anim.Value = if (key.radians) |r| .{ .bend = r } else if (key.weight) |w| .{ .weight = w } else return error.InvalidAnimation;
-                if (key.radians != null and key.weight != null) return error.InvalidAnimation;
-                try track.setKey(.{ .frame = key.frame, .value = value });
+                const fields = @as(u8, @intFromBool(key.radians != null)) + @as(u8, @intFromBool(key.weight != null)) + @as(u8, @intFromBool(key.position != null));
+                if (fields != 1) return error.InvalidAnimation;
+                const value: anim.Value = if (key.radians) |r| .{ .bend = r } else if (key.weight) |w| .{ .weight = w } else .{ .position = key.position.? };
+                try track.setKey(data, .{ .frame = key.frame, .value = value });
             }
             self.anim.data.tracks[i] = track;
         }
@@ -868,17 +1176,22 @@ pub const Document = struct {
         data.fixup();
         try anim.validate(data, self.anim.shape_count);
     }
-    pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Document {
-        if (bytes.len > 1024 * 1024) return error.ProjectTooLarge;
+    pub fn decode(a: std.mem.Allocator, input: []const u8) !Document {
+        const json = if (format.isCompressed(input)) try format.unpack(a, input) else null;
+        defer if (json) |buf| a.free(buf);
+        const bytes = json orelse input;
+        if (bytes.len > file_limit) return error.ProjectTooLarge;
         const header = try std.json.parseFromSlice(struct { version: u32 }, a, bytes, .{ .ignore_unknown_fields = true });
         defer header.deinit();
         var doc: Document = .{};
+        errdefer doc.deinit();
         switch (header.value.version) {
             1 => {
                 const parsed = try std.json.parseFromSlice(LegacyDisk, a, bytes, .{});
                 defer parsed.deinit();
                 const disk = parsed.value;
-                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
+                try doc.reservePoints(disk.points.len);
+                try doc.reserveEdges(disk.edges.len);
                 doc.next_id = disk.next_id;
                 doc.symmetry = disk.symmetry;
                 doc.segments = disk.segments;
@@ -892,8 +1205,9 @@ pub const Document = struct {
                 const parsed = try std.json.parseFromSlice(V2Disk, a, bytes, .{});
                 defer parsed.deinit();
                 const disk = parsed.value;
-                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
                 doc = .{ .next_id = disk.next_id, .symmetry = disk.symmetry, .segments = disk.segments, .rings = disk.rings, .generation = .{ .mode = disk.generation.mode, .cell_size = disk.generation.cell_size, .blend = disk.generation.blend }, .point_count = disk.points.len, .edge_count = disk.edges.len };
+                try doc.reservePoints(disk.points.len);
+                try doc.reserveEdges(disk.edges.len);
                 for (disk.points, 0..) |p, i| doc.points[i] = .{ .id = p.id, .position = p.position, .radius = p.radius, .mirror = p.mirror, .width = p.width, .depth = p.depth, .negative = p.negative };
                 for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b, .width_scale = e.width_scale, .depth_scale = e.depth_scale, .negative = e.negative };
             },
@@ -901,8 +1215,9 @@ pub const Document = struct {
                 const parsed = try std.json.parseFromSlice(V3Disk, a, bytes, .{});
                 defer parsed.deinit();
                 const disk = parsed.value;
-                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
                 doc = .{ .next_id = disk.next_id, .symmetry = disk.symmetry, .segments = disk.segments, .rings = disk.rings, .generation = .{ .mode = disk.generation.mode, .cell_size = disk.generation.cell_size, .blend = disk.generation.blend }, .point_count = disk.points.len, .edge_count = disk.edges.len };
+                try doc.reservePoints(disk.points.len);
+                try doc.reserveEdges(disk.edges.len);
                 for (disk.points, 0..) |p, i| doc.points[i] = .{ .id = p.id, .position = p.position, .radius = p.radius, .mirror = p.mirror, .width = p.width, .depth = p.depth, .negative = p.negative, .color = p.color };
                 for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b, .width_scale = e.width_scale, .depth_scale = e.depth_scale, .negative = e.negative };
             },
@@ -910,8 +1225,9 @@ pub const Document = struct {
                 const parsed = try std.json.parseFromSlice(V4Disk, a, bytes, .{});
                 defer parsed.deinit();
                 const disk = parsed.value;
-                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
                 doc = .{ .next_id = disk.next_id, .symmetry = disk.symmetry, .segments = disk.segments, .rings = disk.rings, .generation = disk.generation, .point_count = disk.points.len, .edge_count = disk.edges.len };
+                try doc.reservePoints(disk.points.len);
+                try doc.reserveEdges(disk.edges.len);
                 for (disk.points, 0..) |p, i| doc.points[i] = .{ .id = p.id, .position = p.position, .radius = p.radius, .mirror = p.mirror, .width = p.width, .depth = p.depth, .negative = p.negative, .color = p.color };
                 for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b, .width_scale = e.width_scale, .depth_scale = e.depth_scale, .negative = e.negative };
             },
@@ -919,8 +1235,9 @@ pub const Document = struct {
                 const parsed = try std.json.parseFromSlice(V5Disk, a, bytes, .{});
                 defer parsed.deinit();
                 const disk = parsed.value;
-                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
                 doc = .{ .next_id = disk.next_id, .symmetry = disk.symmetry, .segments = disk.segments, .rings = disk.rings, .generation = disk.generation, .point_count = disk.points.len, .edge_count = disk.edges.len };
+                try doc.reservePoints(disk.points.len);
+                try doc.reserveEdges(disk.edges.len);
                 @memcpy(doc.points[0..doc.point_count], disk.points);
                 for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b, .width_scale = e.width_scale, .depth_scale = e.depth_scale, .negative = e.negative };
             },
@@ -928,8 +1245,9 @@ pub const Document = struct {
                 const parsed = try std.json.parseFromSlice(Disk, a, bytes, .{});
                 defer parsed.deinit();
                 const disk = parsed.value;
-                if (disk.points.len > max_points or disk.edges.len > max_edges) return error.InvalidLimits;
                 doc = .{ .next_id = disk.next_id, .symmetry = disk.symmetry, .segments = disk.segments, .rings = disk.rings, .generation = disk.generation, .point_count = disk.points.len, .edge_count = disk.edges.len };
+                try doc.reservePoints(disk.points.len);
+                try doc.reserveEdges(disk.edges.len);
                 @memcpy(doc.points[0..doc.point_count], disk.points);
                 @memcpy(doc.edges[0..doc.edge_count], disk.edges);
                 if (disk.animation) |animation| try doc.applyAnim(animation);
@@ -943,82 +1261,102 @@ pub const Document = struct {
         return doc;
     }
 };
+/// Snapshots on either side of the cursor share a memory budget. Undo and
+/// redo exchange ownership with the active document without allocating.
 pub const History = struct {
-    // Documents carry inline animation storage, so snapshots live on the
-    // heap; values are copied in and out and the ring owns its copies.
     a: std.mem.Allocator,
-    undo_items: [64]?*Document = @splat(null),
-    redo_items: [64]?*Document = @splat(null),
+    snapshots: std.Deque(*Document) = .empty,
     undo_count: usize = 0,
-    redo_count: usize = 0,
+    bytes: usize = 0,
+    budget: usize = 128 * 1024 * 1024,
 
     pub fn init(a: std.mem.Allocator) History {
         return .{ .a = a };
     }
 
-    pub fn deinit(self: *History) void {
-        for (self.undo_items[0..]) |item| if (item) |snapshot| self.a.destroy(snapshot);
-        for (self.redo_items[0..]) |item| if (item) |snapshot| self.a.destroy(snapshot);
-        self.undo_count = 0;
-        self.redo_count = 0;
-        @memset(&self.undo_items, null);
-        @memset(&self.redo_items, null);
+    pub fn redoCount(self: *const History) usize {
+        return self.snapshots.len - self.undo_count;
     }
 
-    fn push(self: *History, items: *[64]?*Document, count: *usize, doc: *const Document) void {
-        if (count.* == 64) {
-            // Bounded, best-effort: drop the oldest snapshot.
-            if (items[0]) |oldest| self.a.destroy(oldest);
-            items[0] = null;
-            std.mem.copyForwards(?*Document, items[0 .. 64 - 1], items[1..64]);
-            count.* = 63;
+    fn size(doc: *const Document) usize {
+        const data = &doc.anim.data;
+        var total: usize = @sizeOf(Document) + @sizeOf(*Document);
+        inline for (.{ doc.points, doc.edges, doc.anim.object_names, doc.anim.shapes, data.pool, data.tracks, data.scene.items, data.scene.links, data.scene.keys }) |buf| {
+            total += std.mem.sliceAsBytes(buf).len;
         }
-        items[count.*] = self.heapCopy(doc);
-        count.* += 1;
+        for (doc.anim.shapes[0..doc.anim.shape_count]) |*shape| {
+            total += std.mem.sliceAsBytes(shape.target.points).len + std.mem.sliceAsBytes(shape.target.edges).len;
+        }
+        return total;
     }
 
-    fn heapCopy(self: *History, source: *const Document) ?*Document {
-        const copy = self.a.create(Document) catch return null;
-        copy.* = source.*;
-        return copy;
+    fn release(self: *History, snapshot: *Document) void {
+        self.bytes -= size(snapshot);
+        snapshot.deinit();
+        self.a.destroy(snapshot);
+    }
+
+    fn trim(self: *History) void {
+        while (self.bytes > self.budget) {
+            if (self.undo_count > self.redoCount()) {
+                self.release(self.snapshots.popFront().?);
+                self.undo_count -= 1;
+            } else self.release(self.snapshots.popBack().?);
+        }
+    }
+
+    pub fn deinit(self: *History) void {
+        while (self.snapshots.popBack()) |doc| self.release(doc);
+        self.snapshots.deinit(self.a);
+    }
+
+    fn append(self: *History, before: *const Document) !void {
+        const snapshot = try self.a.create(Document);
+        errdefer self.a.destroy(snapshot);
+        snapshot.* = try before.clone();
+        errdefer snapshot.deinit();
+        try self.snapshots.pushBack(self.a, snapshot);
+        self.bytes += size(snapshot);
+        self.undo_count += 1;
+        self.trim();
     }
 
     pub fn record(self: *History, before: *const Document) void {
-        for (self.redo_items[0..self.redo_count]) |item| if (item) |snapshot| self.a.destroy(snapshot);
-        @memset(self.redo_items[0..self.redo_count], null);
-        self.redo_count = 0;
-        self.push(&self.undo_items, &self.undo_count, before);
+        while (self.redoCount() > 0) self.release(self.snapshots.popBack().?);
+        self.append(before) catch {
+            // Never undo across an edit whose snapshot could not be kept.
+            while (self.snapshots.popBack()) |doc| self.release(doc);
+            self.undo_count = 0;
+        };
+    }
+
+    fn exchange(self: *History, doc: *Document, index: usize) void {
+        const other = self.snapshots.at(index);
+        self.bytes -= size(other);
+        std.mem.swap(Document, other, doc);
+        self.bytes += size(other);
+        self.trim();
     }
 
     pub fn undo(self: *History, doc: *Document) bool {
-        var index = self.undo_count;
-        while (index > 0 and self.undo_items[index - 1] == null) index -= 1; // skip failed copies
-        if (index == 0) return false;
-        const source = self.undo_items[index - 1];
-        self.undo_items[index - 1] = null;
-        self.undo_count = index - 1;
-        self.push(&self.redo_items, &self.redo_count, doc);
-        doc.* = source.?.*;
-        self.a.destroy(source.?);
+        if (self.undo_count == 0) return false;
+        self.undo_count -= 1;
+        self.exchange(doc, self.undo_count);
         return true;
     }
 
     pub fn redo(self: *History, doc: *Document) bool {
-        var index = self.redo_count;
-        while (index > 0 and self.redo_items[index - 1] == null) index -= 1;
-        if (index == 0) return false;
-        const source = self.redo_items[index - 1];
-        self.redo_items[index - 1] = null;
-        self.redo_count = index - 1;
-        self.push(&self.undo_items, &self.undo_count, doc);
-        doc.* = source.?.*;
-        self.a.destroy(source.?);
+        if (self.redoCount() == 0) return false;
+        self.undo_count += 1;
+        self.exchange(doc, self.undo_count - 1);
         return true;
     }
 };
+
 test "symmetry, branching, delete and history survive project roundtrip" {
     const a = std.testing.allocator;
     var d = Document.figure();
+    defer d.deinit();
     const original = try d.encode(a);
     defer a.free(original);
     var h = try a.create(History);
@@ -1033,6 +1371,7 @@ test "symmetry, branching, delete and history survive project roundtrip" {
     const bytes = try d.encode(a);
     defer a.free(bytes);
     var reopened = try Document.decode(a, bytes);
+    defer reopened.deinit();
     try std.testing.expectEqual(d.point_count, reopened.point_count);
     try reopened.delete(id);
     try reopened.validate();
@@ -1047,6 +1386,7 @@ test "symmetry, branching, delete and history survive project roundtrip" {
 test "malformed project and failed edits preserve document" {
     const a = std.testing.allocator;
     var d = Document.figure();
+    defer d.deinit();
     try std.testing.expectError(error.InvalidRadius, d.radius(1, std.math.nan(f32)));
     d.edges[0].b = 999;
     try std.testing.expectError(error.InvalidEdge, d.validate());
@@ -1055,11 +1395,14 @@ test "malformed project and failed edits preserve document" {
 
 test "capacity and collapsed-edge failures are atomic" {
     var d = Document.figure();
-    const before = d;
+    defer d.deinit();
+    const before = try d.clone();
+    defer before.deinit();
     try std.testing.expectError(error.CollapsedEdge, d.move(4, d.points[2].position));
     try std.testing.expect(d.eql(&before));
-    while (d.point_count < max_points - 1) _ = try d.add(.{ 2, 2, 0 }, 0.1);
-    const full = d;
+    d.next_id = std.math.maxInt(u32) - 1;
+    const full = try d.clone();
+    defer full.deinit();
     try std.testing.expectError(error.PointLimit, d.extend(7, .{ -0.4, 0, 0 }));
     try std.testing.expect(d.eql(&full));
 }
@@ -1068,6 +1411,7 @@ test "version migration, anisotropic profiles and subtractive structures roundtr
     const a = std.testing.allocator;
     const legacy = "{\"version\":1,\"next_id\":2,\"symmetry\":false,\"segments\":12,\"rings\":8,\"points\":[{\"id\":1,\"position\":[0,0,0],\"radius\":0.5}],\"edges\":[]}";
     var doc = try Document.decode(a, legacy);
+    defer doc.deinit();
     try std.testing.expectEqual(Mode.ordinary, doc.generation.mode);
     try std.testing.expectEqual(@as(f32, 1), doc.points[0].size()[0]);
     try doc.dimensions(1, .{ 1.8, 1.2, 0.4 });
@@ -1078,8 +1422,10 @@ test "version migration, anisotropic profiles and subtractive structures roundtr
     const bytes = try doc.encode(a);
     defer a.free(bytes);
     const reopened = try Document.decode(a, bytes);
+    defer reopened.deinit();
     try std.testing.expect(doc.eql(&reopened));
-    const before = doc;
+    const before = try doc.clone();
+    defer before.deinit();
     try std.testing.expectError(error.InvalidDimensions, doc.dimensions(1, .{ 0, 1, 1 }));
     try std.testing.expect(doc.eql(&before));
     try std.testing.expectError(error.UnsupportedVersion, Document.decode(a, "{\"version\":8,\"points\":[],\"edges\":[]}"));
@@ -1088,10 +1434,12 @@ test "version migration, anisotropic profiles and subtractive structures roundtr
 test "object colors isolate disconnected structures and survive history and format migration" {
     const a = std.testing.allocator;
     var doc: Document = .{ .symmetry = false };
+    defer doc.deinit();
     const one = try doc.add(.{ -1, 0, 0 }, 0.3);
     const two = try doc.extend(one, .{ 0, 1, 0 });
     const other = try doc.add(.{ 1, 0, 0 }, 0.3);
-    const before = doc;
+    const before = try doc.clone();
+    defer before.deinit();
     try doc.setObjectColor(two, .{ 0.1, 0.6, 1 });
     try std.testing.expectEqual(@as(f32, 0.1), doc.points[doc.index(one).?].color[0]);
     try std.testing.expectEqual(color.default_srgb, doc.points[doc.index(other).?].color);
@@ -1100,8 +1448,10 @@ test "object colors isolate disconnected structures and survive history and form
     const encoded = try doc.encode(a);
     defer a.free(encoded);
     const reopened = try Document.decode(a, encoded);
+    defer reopened.deinit();
     try std.testing.expect(doc.eql(&reopened));
-    const stable = doc;
+    const stable = try doc.clone();
+    defer stable.deinit();
     try std.testing.expectError(error.InvalidColor, doc.setObjectColor(one, .{ 1.1, 0, 0 }));
     try std.testing.expect(doc.eql(&stable));
     try std.testing.expect(!doc.eql(&before));
@@ -1109,6 +1459,7 @@ test "object colors isolate disconnected structures and survive history and form
 
 test "mirrored branch children inherit their own parent object's color" {
     var doc: Document = .{};
+    defer doc.deinit();
     const one = try doc.add(.{ -1, 0, 0 }, 0.3);
     const two = try doc.add(.{ 1, 0, 0 }, 0.3);
     doc.points[0].mirror = two;
@@ -1124,12 +1475,14 @@ test "version 2 projects migrate with the previous warm object color" {
     const a = std.testing.allocator;
     const bytes = "{\"version\":2,\"next_id\":2,\"symmetry\":false,\"segments\":16,\"rings\":12,\"generation\":{},\"points\":[{\"id\":1,\"position\":[0,0,0],\"radius\":0.4}],\"edges\":[]}";
     const doc = try Document.decode(a, bytes);
+    defer doc.deinit();
     try std.testing.expectEqual(color.default_srgb, doc.points[0].color);
 }
 
 test "point blend overrides are local, mirrored deliberately, resettable and persistent" {
     const a = std.testing.allocator;
     var doc = Document.figure();
+    defer doc.deinit();
     const global = doc.generation.blend;
     try doc.setPointBlend(7, 0.25);
     try std.testing.expectEqual(@as(?f32, 0.25), doc.points[6].blend);
@@ -1142,8 +1495,10 @@ test "point blend overrides are local, mirrored deliberately, resettable and per
     const bytes = try doc.encode(a);
     defer a.free(bytes);
     const reopened = try Document.decode(a, bytes);
+    defer reopened.deinit();
     try std.testing.expect(doc.eql(&reopened));
-    const before = doc;
+    const before = try doc.clone();
+    defer before.deinit();
     try std.testing.expectError(error.InvalidPointBlend, doc.setPointBlend(7, std.math.nan(f32)));
     try std.testing.expect(doc.eql(&before));
     try doc.setPointBlend(7, null);
@@ -1153,8 +1508,10 @@ test "point blend overrides are local, mirrored deliberately, resettable and per
 test "branch blends preserve point settings, mirror, reset, history and roundtrip" {
     const a = std.testing.allocator;
     var doc = Document.figure();
+    defer doc.deinit();
     try doc.setPointBlend(5, 0.12);
-    const before = doc;
+    const before = try doc.clone();
+    defer before.deinit();
     try doc.branchBlend(3, 0.3); // 2->5 mirrors 2->8.
     try std.testing.expectEqual(@as(?f32, 0.3), doc.edges[3].blend);
     try std.testing.expectEqual(@as(?f32, 0.3), doc.edges[6].blend);
@@ -1164,7 +1521,8 @@ test "branch blends preserve point settings, mirror, reset, history and roundtri
     var history = History.init(a);
     defer history.deinit();
     history.record(&before);
-    const edited = doc;
+    const edited = try doc.clone();
+    defer edited.deinit();
     try std.testing.expect(history.undo(&doc));
     try std.testing.expect(doc.eql(&before));
     try std.testing.expect(history.redo(&doc));
@@ -1176,8 +1534,10 @@ test "branch blends preserve point settings, mirror, reset, history and roundtri
     const encoded = try doc.encode(a);
     defer a.free(encoded);
     const decoded = try Document.decode(a, encoded);
+    defer decoded.deinit();
     try std.testing.expect(doc.eql(&decoded));
-    const valid = doc;
+    const valid = try doc.clone();
+    defer valid.deinit();
     try std.testing.expectError(error.InvalidBranchBlend, doc.branchBlend(3, std.math.nan(f32)));
     try std.testing.expectError(error.InvalidBranchBlend, doc.branchBlend(3, 0.51));
     try std.testing.expectError(error.InvalidEdge, doc.branchBlend(doc.edge_count, 0.1));
@@ -1188,18 +1548,21 @@ test "branch blends preserve point settings, mirror, reset, history and roundtri
 
 test "branch translation is atomic, rigid and preserves settings and neighbors" {
     var doc: Document = .{ .symmetry = false };
+    defer doc.deinit();
     const a = try doc.add(.{ 0, 0, 0 }, 0.2);
     const b = try doc.add(.{ 1, 0, 0 }, 0.3);
     try doc.connect(a, b);
     try doc.branchBlend(0, 0.2);
-    const before = doc;
+    const before = try doc.clone();
+    defer before.deinit();
     try doc.translateBranch(0, .{ 1, 0, 0 }); // First endpoint passes through the old second position.
     try std.testing.expectEqual(Vec3{ 1, 0, 0 }, doc.points[0].position);
     try std.testing.expectEqual(Vec3{ 2, 0, 0 }, doc.points[1].position);
     try std.testing.expectEqual(before.edges[0], doc.edges[0]);
     const neighbor = try doc.add(.{ 0, 0, 0 }, 0.2);
     try doc.connect(a, neighbor);
-    const valid = doc;
+    const valid = try doc.clone();
+    defer valid.deinit();
     try std.testing.expectError(error.CollapsedEdge, doc.translateBranch(0, .{ -1, 0, 0 }));
     try std.testing.expectError(error.InvalidPosition, doc.translateBranch(0, .{ 100, 0, 0 }));
     try std.testing.expectError(error.InvalidPosition, doc.translateBranch(0, .{ std.math.nan(f32), 0, 0 }));
@@ -1210,15 +1573,19 @@ test "branch translation is atomic, rigid and preserves settings and neighbors" 
     const bytes = try doc.encode(std.testing.allocator);
     defer std.testing.allocator.free(bytes);
     const reopened = try Document.decode(std.testing.allocator, bytes);
+    defer reopened.deinit();
     try std.testing.expect(doc.eql(&reopened));
 }
 test "placing a whole object translates its graph atomically and leaves other objects alone" {
     var doc = Document.figure();
+    defer doc.deinit();
     const loose = try doc.add(.{ 0, 0, 0 }, 0.3);
-    const before = doc;
+    const before = try doc.clone();
+    defer before.deinit();
     const delta: Vec3 = .{ 0.5, -0.25, 1.25 };
     try doc.translateObject(7, delta);
-    var expected = before;
+    var expected = try before.clone();
+    defer expected.deinit();
     for (expected.points[0 .. expected.point_count - 1]) |*p| {
         for (0..3) |axis| p.position[axis] += delta[axis];
     }
@@ -1232,7 +1599,9 @@ test "placing a whole object translates its graph atomically and leaves other ob
 
 test "branch translation mirrors once and preserves rigid centerline and mirror-pair links" {
     var doc = Document.figure();
-    const before = doc;
+    defer doc.deinit();
+    const before = try doc.clone();
+    defer before.deinit();
     try doc.translateBranch(4, .{ -0.2, 0.3, 0.1 }); // 5->6 mirrors 8->9.
     for ([_]usize{ 4, 5 }) |i| {
         const p = doc.points[i];
@@ -1240,11 +1609,12 @@ test "branch translation mirrors once and preserves rigid centerline and mirror-
         const q = doc.points[doc.index(p.mirror.?).?];
         try std.testing.expectEqual(Vec3{ -p.position[0], p.position[1], p.position[2] }, q.position);
     }
-    doc = before;
+    doc.replace(try before.clone());
     try doc.translateBranch(3, .{ 0.4, 0.2, 0 }); // 2->5 includes the centerline.
     try std.testing.expectEqual(before.points[1].position[0], doc.points[1].position[0]);
     try std.testing.expectEqual(before.points[4].position[0], doc.points[4].position[0]);
     var pair: Document = .{ .symmetry = false };
+    defer pair.deinit();
     _ = try pair.add(.{ -1, 0, 0 }, 0.2);
     _ = try pair.add(.{ 1, 0, 0 }, 0.2);
     try pair.connect(1, 2);
@@ -1258,11 +1628,13 @@ test "branch translation mirrors once and preserves rigid centerline and mirror-
 
 test "split a tapered cutter and its mirrored branch as one topology edit" {
     var doc = Document.figure();
+    defer doc.deinit();
     try doc.dimensions(5, .{ 0.7, 0.4, 0.2 });
     try doc.branchScale(3, 0.7, 1.3);
     try doc.branchBlend(3, 0.12);
     try doc.branchNegative(3, true);
-    const before = doc;
+    const before = try doc.clone();
+    defer before.deinit();
     const id = try doc.splitBranch(3);
     const joint = doc.points[doc.index(id).?];
     const other = doc.points[doc.index(joint.mirror.?).?];
@@ -1286,24 +1658,28 @@ test "split a tapered cutter and its mirrored branch as one topology edit" {
     const saved = try doc.encode(std.testing.allocator);
     defer std.testing.allocator.free(saved);
     const reopened = try Document.decode(std.testing.allocator, saved);
+    defer reopened.deinit();
     try std.testing.expect(doc.eql(&reopened));
 }
 
 test "branch split keeps centerline single and rejects partial and collapsed splits" {
     var doc = Document.figure();
+    defer doc.deinit();
     const middle = try doc.splitBranch(0);
     try std.testing.expectEqual(@as(usize, 17), doc.point_count);
     try std.testing.expectEqual(@as(?u32, null), doc.points[doc.index(middle).?].mirror);
     try std.testing.expectEqual(@as(?f32, null), doc.points[doc.index(middle).?].blend);
-    while (doc.point_count < max_points - 1) _ = try doc.add(.{ 0, 0, 2 }, 0.2);
-    const full = doc;
+    doc.next_id = std.math.maxInt(u32) - 1;
+    const full = try doc.clone();
+    defer full.deinit();
     try std.testing.expectError(error.PointLimit, doc.splitBranch(3));
     try std.testing.expect(doc.eql(&full));
-    doc = .{};
+    doc.replace(.{});
     _ = try doc.add(.{ 0, 0, 0 }, 0.2);
     _ = try doc.add(.{ 0, 0.0015, 0 }, 0.2);
     try doc.connect(1, 2);
-    const short = doc;
+    const short = try doc.clone();
+    defer short.deinit();
     try std.testing.expectError(error.CollapsedEdge, doc.splitBranch(0));
     try std.testing.expect(doc.eql(&short));
 }
@@ -1311,6 +1687,7 @@ test "branch split keeps centerline single and rejects partial and collapsed spl
 test "whole-model mirror copies share plane joints and preserve point and edge properties" {
     for ([_]MirrorAxis{ .x, .y }) |axis| {
         var doc: Document = .{ .symmetry = false };
+        defer doc.deinit();
         const root = try doc.add(.{ 0, 0, 0 }, 0.3);
         const tip = try doc.add(.{ -1, 2, 0.4 }, 0.2);
         const seam = try doc.add(.{ 0, 0, 1 }, 0.12);
@@ -1324,7 +1701,8 @@ test "whole-model mirror copies share plane joints and preserve point and edge p
         try doc.branchNegative(0, true);
         try doc.branchScale(0, 1.3, 0.8);
         try doc.branchBlend(0, 0.15);
-        const before = doc;
+        const before = try doc.clone();
+        defer before.deinit();
         try doc.mirrorCopy(axis);
         try std.testing.expectEqual(@as(usize, 6), doc.point_count);
         try std.testing.expectEqual(@as(usize, 3), doc.edge_count);
@@ -1347,12 +1725,14 @@ test "whole-model mirror copies share plane joints and preserve point and edge p
         const bytes = try doc.encode(std.testing.allocator);
         defer std.testing.allocator.free(bytes);
         const reopened = try Document.decode(std.testing.allocator, bytes);
+        defer reopened.deinit();
         try std.testing.expect(doc.eql(&reopened));
     }
 }
 
 test "mirror copies remap internal X edit pairs without reassigning shared joints" {
     var doc: Document = .{};
+    defer doc.deinit();
     const a = try doc.add(.{ 0, 1, 0 }, 0.2);
     const arm = try doc.extend(a, .{ 1, 0, 0 });
     const original_partner = doc.points[doc.index(arm).?].mirror.?;
@@ -1365,7 +1745,7 @@ test "mirror copies remap internal X edit pairs without reassigning shared joint
     try std.testing.expectEqual(Vec3{ -0.75, -1.5, 0 }, doc.points[5].position);
     try std.testing.expectEqual(Vec3{ 1, 1, 0 }, doc.points[doc.index(arm).?].position);
 
-    doc = .{ .symmetry = false };
+    doc.replace(.{ .symmetry = false });
     _ = try doc.add(.{ 1, 0, 0 }, 0.2);
     _ = try doc.add(.{ -1, 1, 0 }, 0.2);
     doc.points[0].mirror = 2;
@@ -1378,29 +1758,32 @@ test "mirror copies remap internal X edit pairs without reassigning shared joint
 
 test "plane-only reflection is a no-op and mirror-copy capacity failures are atomic" {
     var doc: Document = .{};
-    for (0..max_points) |i| _ = try doc.add(.{ 0, @as(f32, @floatFromInt(i)) * 0.1, 0 }, 0.2);
-    const full = doc;
+    defer doc.deinit();
+    for (0..140) |i| _ = try doc.add(.{ 0, @as(f32, @floatFromInt(i)) * 0.1, 0 }, 0.2);
+    doc.next_id = std.math.maxInt(u32) - 1;
+    const full = try doc.clone();
+    defer full.deinit();
     try doc.mirrorCopy(.x);
     try std.testing.expect(doc.eql(&full));
     try std.testing.expectError(error.PointLimit, doc.mirrorCopy(.y));
     try std.testing.expect(doc.eql(&full));
 
-    doc = .{};
+    doc.replace(.{});
     for (0..24) |i| _ = try doc.add(.{ @floatFromInt(i + 1), 0, 0 }, 0.2);
     outer: for (doc.pointSlice(), 0..) |a, i| {
         for (doc.pointSlice()[i + 1 ..]) |b| {
             try doc.connect(a.id, b.id);
-            if (doc.edge_count == max_edges) break :outer;
+            if (doc.edge_count == 256) break :outer;
         }
     }
-    const dense = doc;
-    try std.testing.expectError(error.EdgeLimit, doc.mirrorCopy(.x));
-    try std.testing.expect(doc.eql(&dense));
+    try doc.mirrorCopy(.x);
+    try std.testing.expectEqual(512, doc.edge_count);
 }
 
 test "live split finds an unlinked reversed branch or adds its missing reflection" {
     for ([_]bool{ true, false }) |has_reflection| {
         var doc: Document = .{};
+        defer doc.deinit();
         const origin = try doc.add(.{ 0, 0, 0 }, 0.3);
         const tip = try doc.add(.{ 1, 2, 0.5 }, 0.2);
         try doc.connect(origin, tip);
@@ -1428,6 +1811,7 @@ test "live split finds an unlinked reversed branch or adds its missing reflectio
 
 test "split of a self-reflecting span inserts one center joint and ambiguity rolls back" {
     var doc: Document = .{};
+    defer doc.deinit();
     const a = try doc.add(.{ -1, 1, 0 }, 0.2);
     const b = try doc.add(.{ 1, 1, 0 }, 0.2);
     try doc.connect(a, b);
@@ -1436,13 +1820,14 @@ test "split of a self-reflecting span inserts one center joint and ambiguity rol
     try std.testing.expectEqual(@as(usize, 2), doc.edge_count);
     try std.testing.expectEqual(Vec3{ 0, 1, 0 }, doc.points[doc.index(id).?].position);
     try std.testing.expectEqual(@as(?u32, null), doc.points[doc.index(id).?].mirror);
-    doc = .{};
+    doc.replace(.{});
     _ = try doc.add(.{ 1, 0, 0 }, 0.2);
     _ = try doc.add(.{ 2, 0, 0 }, 0.2);
     _ = try doc.add(.{ -2, 0, 0 }, 0.2);
     _ = try doc.add(.{ -2, 0, 0 }, 0.2);
     try doc.connect(1, 2);
-    const before = doc;
+    const before = try doc.clone();
+    defer before.deinit();
     try std.testing.expectError(error.AmbiguousMirrorPoint, doc.splitBranch(0));
     try std.testing.expect(doc.eql(&before));
     doc.symmetry = false;
@@ -1453,6 +1838,7 @@ test "split of a self-reflecting span inserts one center joint and ambiguity rol
 
 test "extending a mirrored limb preserves its profile until a point is resized" {
     var doc: Document = .{};
+    defer doc.deinit();
     try std.testing.expectEqual(Mode.ordinary, doc.generation.mode);
     const root = try doc.add(.{ 0, 0, 0 }, 0.2);
     const profile: Vec3 = .{ 0.58, 0.4, 0.24 };
@@ -1470,12 +1856,14 @@ test "extending a mirrored limb preserves its profile until a point is resized" 
     const json = try doc.encode(std.testing.allocator);
     defer std.testing.allocator.free(json);
     const reopened = try Document.decode(std.testing.allocator, json);
+    defer reopened.deinit();
     try std.testing.expect(doc.eql(&reopened));
 }
 
 test "animation rides the project file and history" {
     const a = std.testing.allocator;
     var doc = Document.figure();
+    defer doc.deinit();
     const edge = doc.edges[0];
     _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 12, .{ 0, 0.25, -0.1 });
     doc.anim.data.clock.fps = 24;
@@ -1484,12 +1872,14 @@ test "animation rides the project file and history" {
     const bytes = try doc.encode(a);
     defer a.free(bytes);
     const reopened = try Document.decode(a, bytes);
+    defer reopened.deinit();
     try std.testing.expect(doc.eql(&reopened));
     try std.testing.expectEqual(@as(u32, 24), reopened.anim.data.clock.fps);
     try std.testing.expectEqual(@as(u32, 60), reopened.anim.data.clock.loop.?.last);
-    try std.testing.expectEqual(@as(u32, 12), reopened.anim.data.tracks[0].keys[0].frame);
-    try std.testing.expectEqual(@as(f32, 0.25), reopened.anim.data.tracks[0].keys[0].value.bend[1]);
-    const before = doc;
+    try std.testing.expectEqual(@as(u32, 12), reopened.anim.data.tracks[0].keys(&reopened.anim.data)[0].frame);
+    try std.testing.expectEqual(@as(f32, 0.25), reopened.anim.data.tracks[0].keys(&reopened.anim.data)[0].value.bend[1]);
+    const before = try doc.clone();
+    defer before.deinit();
     var history = History.init(a);
     defer history.deinit();
     _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 30, .{ 0, 0.5, 0 });
@@ -1500,37 +1890,81 @@ test "animation rides the project file and history" {
     try std.testing.expectEqual(@as(usize, 2), doc.anim.data.tracks[0].key_count);
 }
 
-test "a default document saves as version 7 without the animation key" {
+test "a static version 7 project saves as version 6 without losing controls" {
     const a = std.testing.allocator;
-    var doc = Document.figure();
+    const previous =
+        \\{
+        \\  "version":7,"next_id":3,"symmetry":false,"segments":16,"rings":12,
+        \\  "generation":{"mode":"fused","refine":false},
+        \\  "points":[
+        \\    {"id":1,"position":[0,0,0],"radius":0.3,"color":[0.1,0.2,0.3],"blend":0.2},
+        \\    {"id":2,"position":[0,1,0],"radius":0.2}
+        \\  ],
+        \\  "edges":[{"a":1,"b":2,"depth_scale":1.3,"blend":0.1}]
+        \\}
+    ;
+    const doc = try Document.decode(a, previous);
+    defer doc.deinit();
     const bytes = try doc.encode(a);
     defer a.free(bytes);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"animation\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"version\": 7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"version\": 6") != null);
     const reopened = try Document.decode(a, bytes);
-    try std.testing.expectEqual(@as(usize, 0), reopened.anim.data.track_count);
-    try std.testing.expectEqual(@as(u32, 30), reopened.anim.data.clock.fps);
+    defer reopened.deinit();
+    try std.testing.expect(doc.eql(&reopened));
+}
+
+test "each kind of animation state independently requires version 7" {
+    const a = std.testing.allocator;
+    const State = enum { bend, shape, fps, loop, root };
+    for (std.enums.values(State)) |state| {
+        var doc = Document.figure();
+        defer doc.deinit();
+        const edge = doc.edges[0];
+        switch (state) {
+            .bend => _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 10, .{ 0, 0, 0.5 }),
+            .shape => {
+                _ = try doc.captureShape("target");
+                try std.testing.expectEqual(0, doc.anim.data.track_count);
+            },
+            .fps => doc.anim.data.clock.fps = 24,
+            .loop => doc.anim.data.clock.loop = .{ .first = 1, .last = 12 },
+            .root => doc.anim.data.root = edge.a,
+        }
+        const bytes = try doc.encode(a);
+        defer a.free(bytes);
+        try std.testing.expect(std.mem.indexOf(u8, bytes, "\"version\": 7") != null);
+        const reopened = try Document.decode(a, bytes);
+        defer reopened.deinit();
+        try std.testing.expect(doc.eql(&reopened));
+
+        doc.replace(Document.figure());
+        const static = try doc.encode(a);
+        defer a.free(static);
+        try std.testing.expect(std.mem.indexOf(u8, static, "\"version\": 6") != null);
+        try std.testing.expect(std.mem.indexOf(u8, static, "\"animation\"") == null);
+    }
 }
 
 test "shapes roundtrip with digest verification" {
     const a = std.testing.allocator;
     var doc = Document.figure();
-    var target: ShapeTarget = @as(ShapeTarget, std.mem.zeroes(ShapeTarget));
-    target.point_count = doc.point_count;
-    target.edge_count = doc.edge_count;
-    @memcpy(target.points[0..doc.point_count], doc.pointSlice());
-    @memcpy(target.edges[0..doc.edge_count], doc.edgeSlice());
+    defer doc.deinit();
+    const target = try ShapeTarget.init(doc.pointSlice(), doc.edgeSlice());
     target.points[1].radius *= 1.5;
+    try storage.reserve(Shape, &doc.anim.shapes, 1);
     doc.anim.shapes[0] = .{ .name_len = 6, .name = @splat(0), .digest = shapeDigest(&target), .target = target };
     @memcpy(doc.anim.shapes[0].name[0..6], "flared");
     doc.anim.shape_count = 1;
+    try doc.anim.data.reserveTracks(1);
     doc.anim.data.tracks[0] = anim.Track.weightTrack(0);
-    try doc.anim.data.tracks[0].setKey(.{ .frame = 15, .value = .{ .weight = 0.5 } });
+    try doc.anim.data.tracks[0].setKey(&doc.anim.data, .{ .frame = 15, .value = .{ .weight = 0.5 } });
     doc.anim.data.track_count = 1;
     doc.anim.data.fixup();
     const bytes = try doc.encode(a);
     defer a.free(bytes);
     const reopened = try Document.decode(a, bytes);
+    defer reopened.deinit();
     try std.testing.expect(doc.eql(&reopened));
     try std.testing.expect(reopened.anim.data.clock.end >= 15);
     var tampered = reopened;
@@ -1549,26 +1983,187 @@ test "decode rejects tracks on absent branches and unknown shapes" {
 test "capture and delete shapes ride the file and history" {
     const a = std.testing.allocator;
     var doc = Document.figure();
+    defer doc.deinit();
     _ = try doc.captureShape("flared");
     try std.testing.expectEqual(@as(usize, 1), doc.anim.shape_count);
-    try std.testing.expectEqual(@as(usize, 1), doc.anim.data.track_count);
-    try std.testing.expect(doc.anim.data.tracks[0].kind == .weight);
+    try std.testing.expectEqual(@as(usize, 0), doc.anim.data.track_count);
     try std.testing.expectError(error.DuplicateShapeName, doc.captureShape("flared"));
-    var name_bufs: [max_shapes - 1][24]u8 = undefined;
-    for (1..max_shapes, 0..) |i, slot| {
+    const shape_total = 20;
+    var name_bufs: [shape_total - 1][24]u8 = undefined;
+    for (1..shape_total, 0..) |i, slot| {
         _ = try doc.captureShape(std.fmt.bufPrintSentinel(&name_bufs[slot], "shape-{d}", .{i}, 0) catch unreachable);
     }
-    try std.testing.expectEqual(@as(usize, max_shapes), doc.anim.shape_count);
-    try std.testing.expectError(error.ShapeLimit, doc.captureShape("overflow"));
+    try std.testing.expectEqual(shape_total, doc.anim.shape_count);
+    try doc.anim.data.setWeightKey(19, 5, 0.75);
     const bytes = try doc.encode(a);
     defer a.free(bytes);
     var reopened = try Document.decode(a, bytes);
+    defer reopened.deinit();
     try std.testing.expect(doc.eql(&reopened));
     try std.testing.expect(haveShape(reopened, "flared"));
     try reopened.deleteShape(0);
-    try std.testing.expectEqual(@as(usize, max_shapes - 1), reopened.anim.shape_count);
+    try std.testing.expectEqual(shape_total - 1, reopened.anim.shape_count);
+    try std.testing.expectEqual(18, reopened.anim.data.tracks[0].shape);
 }
 
 fn haveShape(doc: Document, name: []const u8) bool {
     return doc.anim.shapeIndex(name) != null;
+}
+
+test "all object layers can animate and borrow keys from the shared pool" {
+    const a = std.testing.allocator;
+    var doc: Document = .{ .symmetry = false };
+    defer doc.deinit();
+    const layers = 512;
+    for (0..layers) |i| {
+        const id = try doc.add(.{ @as(f32, @floatFromInt(i)) * 0.125, 0, 0 }, 0.1);
+        try doc.anim.data.setPositionKey(id, 10, .{ 0, @floatFromInt(i), 0 });
+    }
+    const data = &doc.anim.data;
+    for (11..411) |frame| try data.setPositionKey(1, @intCast(frame), .{ @floatFromInt(frame), 0, 0 });
+    try std.testing.expectEqual(layers, data.track_count);
+    try std.testing.expectEqual(402, data.tracks[0].key_count);
+    try std.testing.expectEqual(2 * layers + 400, data.used);
+    try std.testing.expect(data.removeTrackKey(5, 10));
+    try std.testing.expect(data.removeTrackKey(5, 1));
+    try std.testing.expect(data.positionTrackIndex(6) == null);
+    try doc.delete(2);
+    try std.testing.expectEqual(2 * layers + 396, data.used);
+    try std.testing.expectEqual(127, (try data.tracks[data.positionTrackIndex(128).?].samplePosition(data, 10))[1]);
+    try std.testing.expectEqual(410, (try data.tracks[0].samplePosition(data, 410))[0]);
+    const bytes = try doc.encode(a);
+    defer a.free(bytes);
+    const reopened = try Document.decode(a, bytes);
+    defer reopened.deinit();
+    try std.testing.expect(reopened.eql(&doc));
+}
+
+test "static saves cross the legacy point boundary in both directions" {
+    const a = std.testing.allocator;
+    var doc: Document = .{};
+    defer doc.deinit();
+    for (0..128) |i| _ = try doc.add(.{ @floatFromInt(i % 16), @floatFromInt(i / 16), 0 }, 0.1);
+    for ([_]u32{ 6, 7, 6 }) |version| {
+        const bytes = try doc.encode(a);
+        defer a.free(bytes);
+        const disk = try std.json.parseFromSlice(Disk, a, bytes, .{});
+        defer disk.deinit();
+        try std.testing.expectEqual(version, disk.value.version);
+        try std.testing.expect(disk.value.animation == null);
+        const saved = try Document.decode(a, bytes);
+        defer saved.deinit();
+        try std.testing.expect(doc.eql(&saved));
+        if (version == 6) {
+            _ = try doc.add(.{ 0, 0, 1 }, 0.1);
+        } else {
+            try doc.delete(129);
+        }
+    }
+}
+
+test "shape snapshots and history stay independent as points and edges grow" {
+    const a = std.testing.allocator;
+    var doc: Document = .{ .symmetry = false };
+    defer doc.deinit();
+    _ = try doc.add(.{ 0, 0, 0 }, 0.1);
+    _ = try doc.captureShape("blink");
+    try doc.move(1, .{ 0, 1, 0 });
+    try doc.anim.data.setWeightKey(0, 5, 1);
+    var history = History.init(a);
+    defer history.deinit();
+    history.record(&doc);
+    for (1..260) |i| {
+        const id = try doc.addSized(.{ @as(f32, @floatFromInt(i)) / 4, 1, 0 }, .{ 0.1, 0.2, 0.15 }, color.default_srgb);
+        try doc.connect(id - 1, id);
+    }
+    const joint = try doc.splitBranch(257);
+    doc.disconnect(258);
+    try doc.delete(130);
+    try doc.validate();
+    const shape = &doc.anim.shapes[0];
+    try std.testing.expectEqual(Vec3{ 0, 0, 0 }, shape.target.points[0].position);
+    try std.testing.expectEqual(Vec3{ 0, 1, 0 }, doc.points[0].position);
+    try std.testing.expectEqual(joint, shape.target.points[doc.point_count - 1].id);
+    try std.testing.expect(storage.equal(Point, doc.pointSlice()[1..], shape.target.points[1..doc.point_count]));
+    try std.testing.expect(storage.equal(Edge, doc.edgeSlice(), shape.target.edges[0..doc.edge_count]));
+    const bytes = try doc.encode(a);
+    defer a.free(bytes);
+    const saved = try Document.decode(a, bytes);
+    defer saved.deinit();
+    try std.testing.expect(history.undo(&doc));
+    try std.testing.expectEqual(1, doc.anim.shapes[0].target.point_count);
+    try doc.validate();
+    try std.testing.expect(history.redo(&doc));
+    try std.testing.expect(doc.eql(&saved));
+}
+
+test "undo and redo share a byte budget and drop the farthest snapshots" {
+    var doc: Document = .{};
+    defer doc.deinit();
+    var h = History.init(std.testing.allocator);
+    defer h.deinit();
+    for (0..100) |i| {
+        h.record(&doc);
+        doc.next_id += 1;
+        try std.testing.expectEqual(i + 1, h.undo_count);
+    }
+    for (0..100) |_| try std.testing.expect(h.undo(&doc));
+    try std.testing.expectEqual(1, doc.next_id);
+    for (0..100) |_| try std.testing.expect(h.redo(&doc));
+    try std.testing.expectEqual(101, doc.next_id);
+    h.budget = 3 * History.size(&doc);
+    h.record(&doc);
+    doc.next_id += 1;
+    try std.testing.expectEqual(3, h.undo_count);
+    for (0..3) |_| try std.testing.expect(h.undo(&doc));
+    try std.testing.expectEqual(99, doc.next_id);
+    try std.testing.expect(!h.undo(&doc));
+    try std.testing.expect(h.redo(&doc));
+    h.record(&doc);
+    try std.testing.expect(!h.redo(&doc));
+    try std.testing.expectEqual(2, h.undo_count);
+    try std.testing.expect(h.bytes <= h.budget);
+}
+
+test "compressed and JSON projects preserve dynamic animation and independent undo snapshots" {
+    const a = std.testing.allocator;
+    var doc: Document = .{};
+    defer doc.deinit();
+    const point = try doc.add(.{ 0, 0, 0 }, 0.2);
+    const data = &doc.anim.data;
+    const scene = &data.scene;
+    const Op = struct { name: []const u8, parent: ?u32, groups: []const u32 = &.{}, points: []const u32 = &.{}, pivot: ?Vec3 = null, frame: u32 = 1 };
+    var parent: ?u32 = null;
+    for (0..48) |_| parent = try scene.create(&doc, Op{ .name = "Parent", .parent = parent });
+    try scene.reparent(&doc, &.{point}, &.{}, parent, 1);
+    for (1..651) |frame| try scene.set(.{ .group = parent.?, .frame = @intCast(frame) });
+    for (1..8501) |frame| try data.setPositionKey(point, @intCast(frame), .{ 0, 1, 0 });
+    for (0..12) |i| {
+        var name: [24]u8 = undefined;
+        _ = try doc.captureShape(try std.fmt.bufPrint(&name, "test-{d}", .{i}));
+    }
+    try data.setWeightKey(11, 5, 0.5);
+    const json = try doc.encode(a);
+    defer a.free(json);
+    const compressed = try format.pack(a, json);
+    defer a.free(compressed);
+    try std.testing.expect(compressed.len < json.len);
+    const restored = try Document.decode(a, compressed);
+    defer restored.deinit();
+    try std.testing.expect(doc.eql(&restored));
+    const plain = try restored.encode(a);
+    defer a.free(plain);
+    try std.testing.expectEqualStrings(json, plain);
+    var history = History.init(a);
+    defer history.deinit();
+    history.record(&doc);
+    try doc.deleteShape(0);
+    try scene.remove(parent.?, 500);
+    try data.setPositionKey(point, 8500, .{ 1, 0, 0 });
+    try std.testing.expect(history.undo(&doc));
+    try std.testing.expect(doc.eql(&restored));
+    try std.testing.expect(history.redo(&doc));
+    try std.testing.expectEqual(649, scene.key_count);
+    try std.testing.expectEqual(11, doc.anim.shape_count);
+    try std.testing.expectEqual(1, (try data.tracks[0].samplePosition(data, 8500))[0]);
 }

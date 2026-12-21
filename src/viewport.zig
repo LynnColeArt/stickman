@@ -39,14 +39,39 @@ fn edge(a: V, b: V, x: f32, y: f32) f32 {
 pub const SurfaceHit = struct { vertex: u32, position: V };
 /// Intersect the orthographic camera ray with both sides of each triangle.
 /// The largest depth wins, matching the viewport depth buffer.
-pub fn pickSurface(mesh: core.surface.Mesh, camera: Camera, x: f32, y: f32, w: f32, h: f32) ?SurfaceHit {
+fn hiddenVertex(doc: *const core.document.Document, mesh: core.surface.Mesh, vertex: usize) bool {
+    if (mesh.mode == .fused) {
+        var best: f32 = std.math.inf(f32);
+        var hidden = false;
+        for (doc.pointSlice()) |p| {
+            const v = s.sub(mesh.positions[vertex], p.position);
+            const distance = s.dot(v, v);
+            if (distance < best) {
+                best = distance;
+                hidden = doc.hidden(p.id);
+            }
+        }
+        return hidden;
+    }
+    var sources = std.mem.reverseIterator(mesh.sources);
+    while (sources.next()) |source| if (source.first_vertex <= vertex) return doc.hidden(source.point);
+    return false;
+}
+fn hasHidden(doc: *const core.document.Document) bool {
+    const scene = &doc.anim.data.scene;
+    for (scene.items[0..scene.count]) |g| if (g.hidden) return true;
+    return false;
+}
+pub fn pickSurface(doc: *const core.document.Document, mesh: core.surface.Mesh, camera: Camera, x: f32, y: f32, w: f32, h: f32) ?SurfaceHit {
     const f = camera.factor(w, h);
     const origin = s.add(camera.target, s.add(s.scale(camera.right(), (x - w / 2) / f), s.scale(camera.up(), (h / 2 - y) / f)));
     const direction = camera.toward();
     var front = -std.math.inf(f32);
     var vertex: ?u32 = null;
     var i: usize = 0;
+    const filtering = hasHidden(doc);
     while (i < mesh.indices.len) : (i += 3) {
+        if (filtering and hiddenVertex(doc, mesh, mesh.indices[i])) continue;
         const a = mesh.positions[mesh.indices[i]];
         const ab = s.sub(mesh.positions[mesh.indices[i + 1]], a);
         const ac = s.sub(mesh.positions[mesh.indices[i + 2]], a);
@@ -81,6 +106,7 @@ pub fn pickBranch(doc: core.document.Document, camera: Camera, x: f32, y: f32, w
     var nearest: f32 = 10 * 10;
     var front = -std.math.inf(f32);
     for (doc.edgeSlice(), 0..) |e, index| {
+        if (doc.hidden(e.a)) continue;
         const a = camera.project(doc.points[doc.index(e.a).?].position, w, h);
         const b = camera.project(doc.points[doc.index(e.b).?].position, w, h);
         const dx = b[0] - a[0];
@@ -193,7 +219,9 @@ pub fn drawWithSamples(a: std.mem.Allocator, cr: ?*c.cairo_t, width: i32, height
     }
     const light = s.unit(.{ -0.5, 0.8, 0.7 });
     var j: usize = 0;
+    const filtering = hasHidden(&doc);
     while (j < mesh.indices.len) : (j += 3) {
+        if (filtering and hiddenVertex(&doc, mesh, mesh.indices[j])) continue;
         const ids = mesh.indices[j..][0..3];
         const v0 = projected[ids[0]];
         const v1 = projected[ids[1]];
@@ -253,6 +281,7 @@ pub fn drawWithSamples(a: std.mem.Allocator, cr: ?*c.cairo_t, width: i32, height
         c.cairo_set_line_width(cr, 1.3);
         c.cairo_set_source_rgba(cr, 0.72, 0.84, 0.86, 0.6);
         for (doc.edgeSlice(), 0..) |e, index| {
+            if (doc.hidden(e.a)) continue;
             if (selected_branch == index) {
                 c.cairo_set_source_rgba(cr, 0.5, 1, 0.75, 0.95);
             } else if (e.negative) {
@@ -267,6 +296,7 @@ pub fn drawWithSamples(a: std.mem.Allocator, cr: ?*c.cairo_t, width: i32, height
             c.cairo_stroke(cr);
         }
         for (doc.pointSlice()) |p| {
+            if (doc.hidden(p.id)) continue;
             const q = camera.project(p.position, guide_w, guide_h);
             const active = selected == p.id;
             c.cairo_arc(cr, q[0], q[1], if (active) 6 else 3.8, 0, 2 * std.math.pi);
@@ -291,7 +321,7 @@ pub fn drawWithSamples(a: std.mem.Allocator, cr: ?*c.cairo_t, width: i32, height
                 }
             }
         }
-        if (selected) |id| if (doc.index(id)) |i| {
+        if (selected) |id| if (!doc.hidden(id)) if (doc.index(id)) |i| {
             for (resizeHandles(doc.points[i], camera, guide_w, guide_h)) |item| {
                 const handle = item orelse continue;
                 const x = handle.screen[0];
