@@ -15,6 +15,7 @@ pub var app: *App = undefined;
 pub const App = struct {
     a: std.mem.Allocator,
     io: std.Io,
+    point_color: core.color.RGB = core.color.default_srgb,
     doc: D = .{},
     history: core.document.History = undefined,
     history_initialized: bool = false,
@@ -45,6 +46,7 @@ pub const App = struct {
     refine: ?*c.GtkWidget = null,
     branch_negative: ?*c.GtkWidget = null,
     symmetry: ?*c.GtkWidget = null,
+    create_point: ?*c.GtkWidget = null,
     copy_x: ?*c.GtkWidget = null,
     copy_y: ?*c.GtkWidget = null,
     object_color: ?*c.GtkWidget = null,
@@ -1156,6 +1158,32 @@ fn extend(branch: bool) void {
     showTab(.point);
     commit(before);
 }
+fn addSessionPoint(position: core.surface.V) !u32 {
+    const id = try app.doc.add(position, 0.2);
+    app.doc.points[app.doc.index(id).?].color = app.point_color;
+    return id;
+}
+
+fn startupPointColor(io: std.Io) core.color.RGB {
+    var sample: u16 = undefined;
+    io.random(std.mem.asBytes(&sample));
+    const hue = @as(f32, @floatFromInt(sample)) * (6.0 / 65536.0);
+    const sector: u8 = @intFromFloat(@floor(hue));
+    const blend = hue - @as(f32, @floatFromInt(sector));
+    const low = 0.32;
+    const high = 0.94;
+    const rising = low + (high - low) * blend;
+    const falling = high - (high - low) * blend;
+    return switch (sector) {
+        0 => .{ high, rising, low },
+        1 => .{ falling, high, low },
+        2 => .{ low, high, rising },
+        3 => .{ low, falling, high },
+        4 => .{ rising, low, high },
+        else => .{ high, low, falling },
+    };
+}
+
 pub fn addClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
     const before = app.doc;
@@ -1168,7 +1196,7 @@ pub fn addClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
             if (core.surface.dot(offset, offset) < separation * separation) break;
         } else break;
     }
-    app.selected = app.doc.add(position, 0.2) catch |err| {
+    app.selected = addSessionPoint(position) catch |err| {
         report(err);
         return;
     };
@@ -1292,19 +1320,26 @@ fn saveAt(path: []const u8) !void {
     refresh();
     status("Project saved");
 }
+/// False means the user dismissed the filename dialog.
+fn saveProject(save_as: bool) !bool {
+    if (!save_as) {
+        if (app.path) |path| {
+            try saveAt(path);
+            return true;
+        }
+    }
+    const path = choose(true, false) orelse return false;
+    defer app.a.free(path);
+    try saveAt(path);
+    return true;
+}
 fn saveClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
-    if (app.path) |path| {
-        saveAt(path) catch |err| report(err);
-        return;
-    }
-    saveAsClicked(null, null);
+    _ = saveProject(false) catch |err| report(err);
 }
 fn saveAsClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
-    const path = choose(true, false) orelse return;
-    defer app.a.free(path);
-    saveAt(path) catch |err| report(err);
+    _ = saveProject(true) catch |err| report(err);
 }
 fn confirmDiscard() bool {
     if (equalSaved()) return true;
@@ -1412,9 +1447,33 @@ fn exportClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     };
     status("GLB exported");
 }
+fn confirmClose() bool {
+    if (equalSaved()) return true;
+    const close_without_saving = 1;
+    const dialog = c.gtk_message_dialog_new(@ptrCast(app.window), c.GTK_DIALOG_MODAL, c.GTK_MESSAGE_QUESTION, c.GTK_BUTTONS_NONE, "%s", @as([*:0]const u8, "Save changes before closing?"));
+    _ = c.gtk_dialog_add_button(@ptrCast(dialog), "Save project", c.GTK_RESPONSE_ACCEPT);
+    const keep_editing = c.gtk_dialog_add_button(@ptrCast(dialog), "Keep editing", c.GTK_RESPONSE_CANCEL);
+    const discard = c.gtk_dialog_add_button(@ptrCast(dialog), "Close App", close_without_saving);
+    style(discard, "destructive-action");
+    c.gtk_dialog_set_default_response(@ptrCast(dialog), c.GTK_RESPONSE_CANCEL);
+    _ = c.gtk_widget_grab_focus(keep_editing);
+    app.file_dialog = true;
+    const response = c.gtk_dialog_run(@ptrCast(dialog));
+    c.gtk_widget_destroy(dialog);
+    app.file_dialog = false;
+    return switch (response) {
+        close_without_saving => true,
+        c.GTK_RESPONSE_ACCEPT => saveProject(false) catch |err| {
+            report(err);
+            return false;
+        },
+        else => false,
+    };
+}
 fn close(_: ?*c.GtkWidget, _: ?*c.GdkEvent, _: ?*anyopaque) callconv(.c) c.gboolean {
+    if (app.file_dialog) return 1;
     finishDrag();
-    return @intFromBool(!confirmDiscard());
+    return @intFromBool(!confirmClose());
 }
 fn destroy(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     c.gtk_main_quit();
@@ -1620,6 +1679,8 @@ fn createCommands(root: ?*c.GtkWidget, night: bool) void {
     c.gtk_widget_set_tooltip_text(app.symmetry, "Mirror edits across X");
     signal(app.symmetry, "toggled", &symmetryChanged);
     pack(bar, app.symmetry, false);
+    app.create_point = button(bar, "Create isolated point", &addClicked);
+    style(app.create_point, "suggested-action");
 }
 pub fn page(name: [*:0]const u8) ?*c.GtkWidget {
     const content = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 9);
@@ -1675,7 +1736,7 @@ fn pointInspector() void {
     const color_row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 12);
     pack(point, color_row, false);
     pack(color_row, label("Object color"), true);
-    const rgba: c.GdkRGBA = .{ .red = 0.91, .green = 0.58, .blue = 0.35, .alpha = 1 };
+    const rgba: c.GdkRGBA = .{ .red = app.point_color[0], .green = app.point_color[1], .blue = app.point_color[2], .alpha = 1 };
     app.object_color = c.gtk_color_button_new_with_rgba(&rgba);
     c.gtk_color_chooser_set_use_alpha(app.object_color, 0);
     c.gtk_widget_set_tooltip_text(app.object_color, "Color of the connected structure");
@@ -1777,7 +1838,7 @@ fn create(window: ?*c.GtkWidget) void {
     branchInspector();
     surfaceInspector();
     anim_ui.createPanel(root);
-    app.status = label("Blank canvas — Add isolated point to begin");
+    app.status = label("Extend the point to start a figure, or create an isolated point");
     c.gtk_widget_set_name(app.status, "status-bar");
     pack(root, app.status, false);
     refresh();
@@ -1797,7 +1858,8 @@ pub fn run(a: std.mem.Allocator, io: std.Io) !void {
 fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8) !void {
     app = try a.create(App);
     defer a.destroy(app);
-    app.* = .{ .a = a, .io = io, .smoke_dir = smoke_dir };
+    app.* = .{ .a = a, .io = io, .smoke_dir = smoke_dir, .point_color = startupPointColor(io) };
+    app.selected = try addSessionPoint(.{ 0, 0, 0 });
     app.history = core.document.History.init(a);
     app.player = core.playback.Player.init(a);
     defer app.player.deinit();
@@ -1838,11 +1900,24 @@ fn smokeTick(_: ?*anyopaque) callconv(.c) c.gboolean {
     return 0;
 }
 fn smokeSuite() !void {
+    try smokeStartup();
     try smokeActions();
     try profileSmoke();
     try playbackSmoke();
 }
 
+noinline fn smokeStartup() !void {
+    if (app.doc.point_count != 1 or app.doc.edge_count != 0 or app.selected != 1 or app.mesh.positions.len == 0 or !equalSaved()) return error.SeedPointMissing;
+    if (!std.meta.eql(app.doc.points[0].color, app.point_color)) return error.SeedPointWrongColor;
+    const path = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "startup.stick.json" });
+    defer app.a.free(path);
+    try atomicWrite(app.a, app.io, path, app.saved.?);
+    c.gtk_button_clicked(app.create_point);
+    if (app.doc.point_count != 2 or app.doc.edge_count != 0 or !std.meta.eql(app.doc.points[1].color, app.doc.points[0].color)) return error.IsolatedPointDefaultMismatch;
+    undoClicked(null, null);
+    if (!equalSaved()) return error.StartupUndoFailed;
+    newClicked(null, null);
+}
 noinline fn smokeActions() !void {
     if (c.gtk_widget_get_sensitive(app.copy_x) != 0 or c.gtk_widget_get_sensitive(app.copy_y) != 0) return error.EmptyMirrorCopyEnabled;
     if (c.gtk_widget_get_sensitive(app.split_button) != 0 or c.gtk_widget_get_sensitive(slider(.width).scale) != 0) return error.EmptyInspectorEnabled;
@@ -1867,7 +1942,7 @@ noinline fn smokeActions() !void {
         c.g_action_group_activate_action(app.application, "guides", null);
         if (!app.guides) return error.ShowGuidesMenuFailed;
     }
-    if (app.doc.point_count != 0 or app.doc.edge_count != 0 or app.mesh.positions.len != 0 or app.selected != null or !equalSaved()) return error.BlankStartupSmokeFailed;
+    if (app.doc.point_count != 0 or app.doc.edge_count != 0 or app.mesh.positions.len != 0 or app.selected != null or !equalSaved()) return error.BlankProjectSmokeFailed;
     try objectDragSmoke();
     try mirroredSplitSmoke();
     // A pristine blank project can be reset without an unsaved-work prompt.
@@ -2026,6 +2101,9 @@ noinline fn playbackSmoke() !void {
     try loadAt(project);
     try waitSurface();
     try anim_ui.smokeAuthoring();
+    try anim_ui.smokeExportRange();
+    undoClicked(null, null);
+    if (app.doc.anim.data.export_range != null) return error.ExportRangeUndoFailed;
     const authored = app.doc;
     try saveAt(project);
     const animation_revision = app.animation_revision;

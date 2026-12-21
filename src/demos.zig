@@ -23,6 +23,7 @@ fn loopKeys(doc: *d.Document, a: std.mem.Allocator, edge: [2]u32, frames: u32, a
 fn clock(doc: *d.Document, frames: u32) void {
     doc.anim.data.clock.fps = 24;
     doc.anim.data.clock.loop = .{ .first = 1, .last = frames };
+    doc.anim.data.export_full = true;
     doc.anim.data.fixup();
 }
 

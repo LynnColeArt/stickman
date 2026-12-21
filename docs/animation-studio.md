@@ -59,10 +59,10 @@ Position fields key object movement while posing. Turn on **Edit rest** to
 change the base model. A first drag later in time establishes a rest key at
 frame 1, so the timeline interpolates to the new pose.
 
-The orange handles and **Export frames** fields choose an inclusive export
-span. Press Enter to apply the fields or **All** to restore full-clip export.
-Export samples the boundary poses and starts the output clip at time zero.
-The playback loop remains independent.
+The orange bar starts at frames 1–40. Drag either handle, click inside the
+orange strip to place the end handle, or edit **Export frames** and press Enter.
+**All** uses the entire keyed clip. Export samples the boundary poses and
+starts the clip at time zero. The playback loop remains independent.
 
 Frame numbers use positive 32-bit integers and the visible grid is virtual.
 The current document storage still limits control points, populated tracks,

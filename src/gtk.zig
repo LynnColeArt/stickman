@@ -79,6 +79,7 @@ pub extern "c" fn gtk_container_add(?*anyopaque, ?*GtkWidget) void;
 pub extern "c" fn gtk_container_set_border_width(?*anyopaque, c_uint) void;
 pub extern "c" fn gtk_dialog_add_button(?*anyopaque, [*:0]const u8, c_int) ?*GtkWidget;
 pub extern "c" fn gtk_dialog_run(?*anyopaque) c_int;
+pub extern "c" fn gtk_dialog_set_default_response(?*anyopaque, c_int) void;
 pub extern "c" fn gtk_drawing_area_new() ?*GtkWidget;
 pub extern "c" fn gtk_file_chooser_add_filter(?*GtkFileChooser, ?*anyopaque) void;
 pub extern "c" fn gtk_file_chooser_get_filename(?*GtkFileChooser) ?[*:0]u8;

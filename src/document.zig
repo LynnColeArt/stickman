@@ -126,7 +126,7 @@ const TargetDisk = struct { points: []const Point = &.{}, edges: []const Edge = 
 const ShapeDisk = struct { name: []const u8 = "", digest: []const u8 = "", target: TargetDisk = .{} };
 const KeyDisk = struct { frame: u32 = 0, radians: ?[3]f32 = null, weight: ?f32 = null, position: ?Vec3 = null };
 const TrackDisk = struct { kind: TrackKindDisk = .bend, edge: [2]u32 = .{ 0, 0 }, shape: []const u8 = "", point: ?u32 = null, interp: InterpDisk = .linear, keys: []const KeyDisk = &.{} };
-const AnimDisk = struct { fps: u32 = 30, loop: ?LoopDisk = null, export_range: ?LoopDisk = null, root: ?u32 = null, shapes: []const ShapeDisk = &.{}, tracks: []const TrackDisk = &.{} };
+const AnimDisk = struct { fps: u32 = 30, loop: ?LoopDisk = null, export_range: ?LoopDisk = null, export_full: ?bool = null, root: ?u32 = null, shapes: []const ShapeDisk = &.{}, tracks: []const TrackDisk = &.{} };
 
 const AnimDiskOwned = struct {
     disk: AnimDisk,
@@ -836,7 +836,7 @@ pub const Document = struct {
     /// is exactly the default, so static models keep their clean file diffs.
     fn animDiskOwned(self: *const Document, a: std.mem.Allocator) !?AnimDiskOwned {
         const state = &self.anim;
-        if (state.data.track_count == 0 and state.shape_count == 0 and state.data.root == null and state.data.clock.fps == 30 and state.data.clock.loop == null and state.data.export_range == null) return null;
+        if (state.data.track_count == 0 and state.shape_count == 0 and state.data.root == null and state.data.clock.fps == 30 and state.data.clock.loop == null and state.data.export_range == null and !state.data.export_full) return null;
         var owned: AnimDiskOwned = .{ .disk = .{}, .shapes = &.{}, .keys = &.{}, .digests = &.{} };
         errdefer freeAnimDiskOwned(a, &owned);
         owned.digests = try a.alloc(u8, 16 * state.shape_count);
@@ -884,6 +884,7 @@ pub const Document = struct {
         owned.disk.root = state.data.root;
         if (state.data.clock.loop) |l| owned.disk.loop = .{ .first = l.first, .last = l.last };
         if (state.data.export_range) |r| owned.disk.export_range = .{ .first = r.first, .last = r.last };
+        if (state.data.export_full) owned.disk.export_full = true;
         return owned;
     }
 
@@ -894,6 +895,7 @@ pub const Document = struct {
         data.clock.loop = if (disk.loop) |l| anim.Loop{ .first = l.first, .last = l.last } else null;
         data.root = disk.root;
         if (disk.export_range) |r| data.export_range = .{ .first = r.first, .last = r.last };
+        data.export_full = disk.export_full orelse false;
         if (disk.shapes.len > max_shapes) return error.InvalidAnimation;
         for (disk.shapes, 0..) |sd, i| {
             if (sd.name.len == 0 or sd.name.len > max_shape_name) return error.InvalidAnimation;

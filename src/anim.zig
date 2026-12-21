@@ -10,6 +10,7 @@ pub const max_tracks = 64;
 pub const max_shapes = 8;
 pub const max_keys = 128;
 pub const max_fps = 240;
+pub const default_export_end = 40;
 pub const max_clip = std.math.maxInt(u32);
 
 pub const Interp = enum { step, linear, cubic };
@@ -220,8 +221,16 @@ pub const Data = struct {
     clock: Clock = .{},
     root: ?u32 = null,
     export_range: ?Loop = null,
+    export_full: bool = false,
     track_count: usize = 0,
     tracks: [max_tracks]Track = @splat(Track{ .kind = .bend }),
+
+    pub fn exportRange(self: *const Data) Loop {
+        return self.export_range orelse .{
+            .first = 1,
+            .last = if (self.export_full) self.clock.end else default_export_end,
+        };
+    }
 
     pub fn track(self: *const Data, index: usize) ?*const Track {
         if (index >= self.track_count) return null;
@@ -327,6 +336,7 @@ pub fn validate(data: *const Data, shape_count: usize) !void {
     if (data.clock.fps == 0 or data.clock.fps > max_fps) return error.InvalidClock;
     if (data.clock.end < 1) return error.InvalidClock;
     if (data.track_count > max_tracks or shape_count > max_shapes) return error.InvalidTrack;
+    if (data.export_full and data.export_range != null) return error.InvalidClock;
     for ([_]?Loop{ data.clock.loop, data.export_range }) |range| {
         if (range) |r| if (r.first == 0 or r.last < r.first) return error.InvalidClock;
     }

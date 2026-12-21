@@ -78,7 +78,10 @@ pub const Edit = union(enum) {
                 doc.anim.data.clock.loop = op.loop;
                 doc.anim.data.fixup();
             },
-            .set_export_range => |op| doc.anim.data.export_range = op.range,
+            .set_export_range => |op| {
+                doc.anim.data.export_range = op.range;
+                doc.anim.data.export_full = op.range == null;
+            },
             .set_position_key => |op| {
                 const anchor = doc.motionAnchor(op.point) orelse return error.InvalidSelection;
                 try doc.anim.data.setPositionKey(anchor, op.frame, op.position);

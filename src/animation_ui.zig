@@ -336,9 +336,8 @@ fn gridFor(width: c_int) timeline.Grid {
 }
 
 fn currentRange() timeline.Range {
-    const data = &ui.app.doc.anim.data;
-    if (data.export_range) |range| return .{ .first = range.first, .last = range.last };
-    return .{ .first = 1, .last = data.clock.end };
+    const range = ui.app.doc.anim.data.exportRange();
+    return .{ .first = range.first, .last = range.last };
 }
 
 fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboolean {
@@ -451,10 +450,13 @@ fn stripPress(area: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) ca
     _ = c.gtk_widget_grab_focus(panel.strip);
     const grid = gridFor(c.gtk_widget_get_allocated_width(panel.strip));
     if (e.y >= @as(f64, @floatFromInt(timeline.trackHeight(visible_rows)))) {
-        if (grid.handleAt(currentRange(), e.x)) |handle| {
+        const range = currentRange();
+        if (grid.handleAt(range, e.x)) |handle| {
             panel.drag = timeline.Drag.begin(grid, e.x, .{ .handle = handle });
-            return 1;
+        } else if (grid.frameAt(e.x)) |frame| {
+            setExportRange(.{ .first = range.first, .last = @max(range.first, frame) });
         }
+        return 1;
     }
     if (timeline.rowAt(e.y, visible_rows)) |visible| {
         const rows = displayRows();
@@ -873,6 +875,21 @@ pub fn smokeAuthoring() !void {
     const weight_track = ui.app.doc.anim.data.track(1) orelse return error.SmokeWeightTrackMissing;
     const key = weight_track.findKey(6) orelse return error.SmokeWeightKeyMissing;
     if (weight_track.keys[key].value.weight != 0.75) return error.SmokeWeightIncorrect;
+}
+
+pub fn smokeExportRange() !void {
+    const panel = thePanel();
+    const default = currentRange();
+    try std.testing.expectEqual(timeline.Range{ .first = 1, .last = 40 }, default);
+    const grid = gridFor(c.gtk_widget_get_allocated_width(panel.strip));
+    var button = std.mem.zeroes(c.GdkEventButton);
+    button.button = 1;
+    button.x = grid.left(20) + timeline.cell / 2;
+    button.y = @floatFromInt(timeline.trackHeight(visible_rows) + 8);
+    if (grid.frameAt(button.x) != 20) return error.ExportRangeTestFrameHidden;
+    _ = stripPress(panel.strip, &button, null);
+    _ = stripRelease(panel.strip, &button, null);
+    try std.testing.expectEqual(timeline.Range{ .first = 1, .last = 20 }, currentRange());
 }
 
 /// Drive the same press, motion and release handlers as a pointer gesture.

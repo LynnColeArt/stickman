@@ -74,7 +74,7 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
     if (derived.boneCount() == 0 and doc.anim.shape_count == 0) {
         return exportStatic(a, mesh);
     }
-    const range = doc.anim.data.export_range orelse animation.Loop{ .first = 1, .last = doc.anim.data.clock.end };
+    const range = doc.anim.data.exportRange();
     const root_position = doc.points[doc.index(derived.root_point).?].position;
     const offsets = try a.alloc(u32, mesh.indices.len / 3 + 1);
     defer a.free(offsets);
@@ -358,7 +358,7 @@ test "boneless documents keep the static export profile" {
     try std.testing.expect(decoded.asset.skeleton == null);
 }
 
-test "animated GLB exposes samplers with sorted seconds" {
+test "animated GLB holds the final pose through the default forty-frame export" {
     var doc = document.Document.figure();
     const edge = doc.edges[0];
     _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 1, .{ 0, 0, 0 });
@@ -371,8 +371,20 @@ test "animated GLB exposes samplers with sorted seconds" {
     const channel = decoded.asset.animations[0].channels[0];
     try std.testing.expectEqual(geometry.gltf.ChannelKind.rotation, channel.kind);
     try std.testing.expectEqual(@as(f64, 0), channel.keys[0].seconds);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.4), channel.keys[channel.keys.len - 1].seconds, 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f64, 39.0 / 30.0), channel.keys[channel.keys.len - 1].seconds, 1e-7);
     try decoded.asset.mesh.validate();
+
+    doc.anim.data.export_full = true;
+    const project = try doc.encode(a);
+    defer a.free(project);
+    const reopened = try document.Document.decode(a, project);
+    try std.testing.expect(reopened.anim.data.export_full);
+    const full_clip = try exportGlb(a, reopened);
+    defer a.free(full_clip);
+    var full = try geometry.gltf.decode(a, full_clip);
+    defer full.deinit();
+    const keys = full.asset.animations[0].channels[0].keys;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.4), keys[keys.len - 1].seconds, 1e-7);
 }
 
 test "twenty object layers keep independent positions and a distant export range" {
