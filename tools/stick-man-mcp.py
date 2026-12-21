@@ -25,7 +25,7 @@ from mcp.types import ImageContent, TextContent
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field
 
 PROJECT_SUFFIX = ".stick.json"
-PROJECT_LIMIT = 1024 * 1024
+PROJECT_LIMIT = 4 * 1024 * 1024
 PointId = Annotated[int, Field(strict=True, ge=1, le=2**32 - 1)]
 Coordinate = Annotated[float, Field(strict=True, ge=-100, le=100)]
 Dimension = Annotated[float, Field(strict=True, ge=0.04, le=6)]
@@ -104,6 +104,58 @@ class FrameRange(BaseModel):
     model_config = ConfigDict(extra="forbid")
     first: Frame
     last: Frame
+
+
+class CreateGroup(Edit):
+    """Group whole connected objects or groups. Use hierarchy.next_id for the next ID."""
+    op: Literal["create_group"]
+    name: str
+    points: list[PointId] = Field(default_factory=list)
+    groups: list[PointId] = Field(default_factory=list)
+    parent: PointId | None = None
+    pivot: Position | None = None
+    frame: Frame = 1
+
+
+class UpdateGroup(Edit):
+    op: Literal["update_group"]
+    group: PointId
+    name: str | None = None
+    pivot: Position | None = None
+    hidden: bool | None = None
+    locked: bool | None = None
+
+
+class Reparent(Edit):
+    """Move objects/groups under parent (null for root), preserving the specified frame."""
+    op: Literal["reparent"]
+    points: list[PointId] = Field(default_factory=list)
+    groups: list[PointId] = Field(default_factory=list)
+    parent: PointId | None = None
+    frame: Frame = 1
+
+
+class Ungroup(Edit):
+    """Dissolve one group at frame, keeping its children's own animation."""
+    op: Literal["ungroup"]
+    group: PointId
+    frame: Frame = 1
+
+
+class SetGroupKey(Edit):
+    """One local transform key. XYZ Euler radians, uniform scale, relative translation."""
+    op: Literal["set_group_key"]
+    group: PointId
+    frame: Frame
+    position: tuple[Offset, Offset, Offset] | None = None
+    radians: tuple[Offset, Offset, Offset] | None = None
+    scale: float | None = Field(default=None, ge=0.001, le=1000)
+
+
+class RemoveGroupKey(Edit):
+    op: Literal["remove_group_key"]
+    group: PointId
+    frame: Frame
 
 
 class RenameLayer(Edit):
@@ -186,6 +238,7 @@ class RemoveWeightKey(Edit):
 Operation = Annotated[
     AddPoint | UpdatePoint | DeletePoint | Connect | SplitBranch | UpdateBranch
     | Disconnect | SetObjectColor | SetSurface | RenameLayer | SetFrameRate | SetLoop | SetExportRange
+    | CreateGroup | UpdateGroup | Reparent | Ungroup | SetGroupKey | RemoveGroupKey
     | SetPositionKey | RemovePositionKey | SetAnimationRoot | SetBendKey | RemoveBendKey
     | CaptureShape | DeleteShape | SetWeightKey | RemoveWeightKey,
     Field(discriminator="op"),
@@ -440,7 +493,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         with path.open("rb") as source:
             data = source.read(PROJECT_LIMIT + 1)
         if len(data) > PROJECT_LIMIT:
-            raise ValueError("Project exceeds the 1 MiB native document limit.")
+            raise ValueError("Project exceeds the 4 MiB native document limit.")
         return data
 
     @contextmanager
@@ -572,6 +625,11 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         Frames start at 1. Position keys translate the connected object relative to rest.
         Bend keys use XYZ radians. Shape indices start at 0. Playback stays in the editor.
         For rename_layer specify exactly one of point, edge or shape.
+        Group IDs start at 1 and are separate from point IDs. See animation.hierarchy.
+        Supply any point per connected object to create_group or reparent.
+        update_group changes the label, pivot, lock or visibility. set_group_key stores
+        a relative translation, XYZ rotation in radians and uniform scale. Pass the
+        current frame to reparent or ungroup to preserve that pose.
         """
         if match := LIVE_PATH.fullmatch(path):
             result = await live_request(match[1], "edit", revision=revision, operations=native_operations(operations))

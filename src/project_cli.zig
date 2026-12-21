@@ -8,12 +8,12 @@ pub fn applyEdits(a: std.mem.Allocator, io: std.Io, source: []const u8, request_
     const cwd = std.Io.Dir.cwd();
     var doc: Document = .{ .symmetry = false };
     if (!std.mem.eql(u8, source, "-")) {
-        const bytes = try cwd.readFileAlloc(io, source, a, .limited(1024 * 1024));
+        const bytes = try cwd.readFileAlloc(io, source, a, .limited(document.file_limit));
         defer a.free(bytes);
         doc = try Document.decode(a, bytes);
     }
 
-    const request = try cwd.readFileAlloc(io, request_path, a, .limited(1024 * 1024));
+    const request = try cwd.readFileAlloc(io, request_path, a, .limited(document.file_limit));
     defer a.free(request);
     const parsed = try std.json.parseFromSlice([]edits.Edit, a, request, .{});
     defer parsed.deinit();

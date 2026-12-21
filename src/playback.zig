@@ -74,7 +74,7 @@ pub const Pose = struct {
     positions: []Vec3,
     normals: []Vec3,
     controls: [d.max_points]Vec3 = undefined,
-    bone_world: [d.max_points]m.Mat4 = undefined,
+    bone_world: [rig_mod.max_bones]m.Mat4 = undefined,
 
     pub fn deinit(self: *Pose) void {
         self.a.free(self.positions);
@@ -122,20 +122,16 @@ pub fn poseInto(
     const count = rig.boneCount();
     const deltas = try a.alloc(m.Mat4, count);
     defer a.free(deltas);
-    @memset(deltas, m.identity);
+    for (rig.bones, deltas) |bone, *out_delta| out_delta.* = if (bone.edge == null) try rig_mod.delta(doc, bone, time) else m.identity;
     for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
         if (track.key_count == 0) continue;
         switch (track.kind) {
             .bend => {
                 const bone = boneForEdge(rig, track.edge) orelse continue;
-                const sampled = try track.sampleBend(time);
+                const sampled = try track.sampleBend(&doc.anim.data, time);
                 deltas[bone] = try eulerDelta(.{ sampled[0], sampled[1], sampled[2] });
             },
-            .position => for (rig.bones, 0..) |bone, i| {
-                if (bone.edge != null or bone.from != track.point) continue;
-                deltas[i] = try m.translation(try track.samplePosition(time));
-                break;
-            },
+            .position => {},
             .weight => {},
         }
     }
@@ -145,6 +141,7 @@ pub fn poseInto(
     for (doc.pointSlice(), 0..) |point, i| pose_val.controls[i] = point.position;
     for (rig.bones, palette.posed_world, 0..) |bone, world, i| {
         pose_val.bone_world[i] = world;
+        if (bone.group != null) continue;
         pose_val.controls[doc.index(bone.from).?] = try m.point(world, .{ 0, 0, 0 });
         if (bone.edge != null) {
             const extent = s.sub(bone.to_pos, bone.from_pos);
@@ -301,7 +298,7 @@ pub const Player = struct {
     }
 
     fn ensureRig(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, geometry_revision: u64) !void {
-        if (self.rig != null and self.geometry_revision == geometry_revision and self.rig_root == doc.anim.data.root and self.rig.?.motion_anchors.eql(rig_mod.motionAnchors(doc))) return;
+        if (self.rig != null and self.geometry_revision == geometry_revision and self.rig_root == doc.anim.data.root and self.rig.?.matches(doc) and self.rig.?.motion_anchors.eql(rig_mod.motionAnchors(doc))) return;
         self.dropRig();
         self.dropPosed();
         self.rig = try rig_mod.derive(self.a, doc);
@@ -325,7 +322,7 @@ pub const Player = struct {
     }
 
     pub fn poseFrame(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, geometry_revision: u64, animation_revision: u64, time: f64) !?*const Pose {
-        if (doc.anim.data.track_count == 0) {
+        if (doc.point_count == 0 or (doc.anim.data.track_count == 0 and !doc.anim.data.scene.active())) {
             self.dropPosed();
             return null;
         }
@@ -371,7 +368,7 @@ pub const Player = struct {
         errdefer layer_list.deinit(self.a);
         for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
             if (track.kind != .weight or track.key_count == 0) continue;
-            const weight = try track.sampleWeight(time);
+            const weight = try track.sampleWeight(&doc.anim.data, time);
             if (weight <= 1e-6) continue;
             try layer_list.append(self.a, .{ .weight = weight, .deltas = try self.bakedDeltas(doc, mesh, track.shape) });
         }
@@ -505,11 +502,7 @@ test "shape baking and composition match the generated target" {
     doc.anim.shapes[0].target.points[1].position = .{ 2, 0, 0 };
     doc.anim.shapes[0].digest = core_shapeDigest(&doc.anim.shapes[0].target);
     try doc.validate();
-    for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
-        if (track.kind == .weight) {
-            try track.setKey(.{ .frame = 1, .value = .{ .weight = 1 } });
-        }
-    }
+    try doc.anim.data.setWeightKey(0, 1, 1);
     var target_doc = doc;
     const snap = &doc.anim.shapes[0].target;
     target_doc.point_count = snap.point_count;

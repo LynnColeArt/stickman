@@ -7,7 +7,9 @@ const m = geometry.math;
 
 pub const Vec3 = [3]f32;
 
+pub const max_bones = d.max_points + d.anim.groups.capacity;
 pub const Bone = struct {
+    group: ?u32 = null,
     edge: ?usize,
     layer: u32,
     from: u32,
@@ -33,6 +35,22 @@ pub const Rig = struct {
         self.a.free(self.rest_world);
     }
 
+    pub fn matches(self: *const Rig, doc: *const d.Document) bool {
+        const scene = &doc.anim.data.scene;
+        var count: usize = 0;
+        for (self.bones, self.parents) |bone, parent| {
+            if (bone.edge != null) continue;
+            const link = if (bone.group) |id| blk: {
+                const g = scene.get(id) orelse return false;
+                if (!std.meta.eql(g.pivot, bone.from_pos)) return false;
+                count += 1;
+                break :blk g.link;
+            } else scene.links[doc.index(bone.from).?];
+            const existing = if (parent) |at| self.bones[at].group else null;
+            if (existing != link.parent) return false;
+        }
+        return count == scene.count;
+    }
     pub fn boneCount(self: *const Rig) usize {
         return self.bones.len;
     }
@@ -80,7 +98,29 @@ pub fn motionAnchors(doc: *const d.Document) std.StaticBitSet(d.max_points) {
             if (doc.index(track.point)) |index| result.set(index);
         }
     }
+    const scene = &doc.anim.data.scene;
+    if (scene.active()) {
+        const roots = doc.objectRoots();
+        for (doc.pointSlice(), 0..) |p, i| {
+            if (roots[i] == p.id and scene.links[i].active() and doc.motionAnchor(p.id) == p.id) result.set(i);
+        }
+    }
     return result;
+}
+
+/// The group joint is at its pivot. Conjugate any attachment by the joint's
+/// rest origin before applying the independently keyed local motion.
+pub fn delta(doc: *const d.Document, bone: Bone, time: f64) !m.Mat4 {
+    const scene = &doc.anim.data.scene;
+    const link = if (bone.group) |id| scene.get(id).?.link else scene.links[doc.index(bone.from).?];
+    const p = bone.from_pos;
+    const bind = if (link.bind != null) try m.around(try link.matrix(), .{ -p[0], -p[1], -p[2] }) else m.identity;
+    if (bone.group) |id| return m.mul(bind, try scene.sample(id, time).matrix());
+    if (doc.anim.data.positionTrackIndex(bone.from)) |index| {
+        const track = &doc.anim.data.tracks[index];
+        if (track.key_count > 0) return m.mul(bind, try m.translation(try track.samplePosition(&doc.anim.data, time)));
+    }
+    return bind;
 }
 
 pub fn derive(a: std.mem.Allocator, doc: *const d.Document) !Rig {
@@ -101,6 +141,17 @@ pub fn derive(a: std.mem.Allocator, doc: *const d.Document) !Rig {
     defer bones.deinit(a);
     var parents: std.ArrayList(?u32) = .empty;
     defer parents.deinit(a);
+    const scene = &doc.anim.data.scene;
+    var joints: [d.anim.groups.capacity]u32 = undefined;
+    // Parent joints must precede their children even after reparenting.
+    for (0..scene.count) |depth| {
+        for (scene.items[0..scene.count], 0..) |g, i| {
+            if (try scene.depth(g.link.parent) != depth) continue;
+            joints[i] = @intCast(bones.items.len);
+            try bones.append(a, .{ .group = g.id, .edge = null, .layer = 0, .from = 0, .to = 0, .from_pos = g.pivot, .to_pos = g.pivot });
+            try parents.append(a, if (g.link.parent) |id| joints[scene.index(id).?] else null);
+        }
+    }
     var ending: [d.max_points]?u32 = @splat(null);
     var visited = std.StaticBitSet(d.max_points).initEmpty();
     var queue: [d.max_points]usize = undefined;
@@ -114,7 +165,7 @@ pub fn derive(a: std.mem.Allocator, doc: *const d.Document) !Rig {
             motion_joints[i] = @intCast(bones.items.len);
             const anchor = points[index];
             try bones.append(a, .{ .edge = null, .layer = root.id, .from = anchor.id, .to = anchor.id, .from_pos = anchor.position, .to_pos = anchor.position });
-            try parents.append(a, null);
+            try parents.append(a, if (scene.links[i].parent) |id| joints[scene.index(id).?] else null);
         }
         ending[seed] = motion_joints[i];
         queue[0] = seed;

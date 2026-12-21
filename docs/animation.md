@@ -135,8 +135,11 @@ needed for those tests.
   snap at the seam: sampling at `loop.last` yields that key's value, and the
   next instant wraps to `loop.first` — authors key matching endpoint poses;
   the panel's loop handles make the seam visible.
-- Value-copyable capacities (they ride whole-document history snapshots):
-  at most 64 tracks, 128 keys per track, 8 shapes, 48-byte shape names.
+- Track storage is shared across the document. All available objects,
+  branches and shapes can animate, up to 8,192 keys in total. Each track
+  uses as many slots as it has keys. The shape limit is eight with names
+  up to 48 bytes. Up to 32 groups share 512 additional transform keys.
+  See [groups and recovery](animation-studio.md#groups-and-recovery).
 
 ## 8. Shapes (blendshapes at the control level)
 

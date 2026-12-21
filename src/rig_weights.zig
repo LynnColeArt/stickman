@@ -59,6 +59,7 @@ pub fn auto(a: std.mem.Allocator, mesh: *const surface.Mesh, rig: *const rigmod.
     const radii = try a.alloc(f32, rig.boneCount());
     defer a.free(radii);
     for (rig.bones, 0..) |bone, k| {
+        if (bone.edge == null) continue;
         const from = doc.index(bone.from).?;
         const to = doc.index(bone.to).?;
         radii[k] = reach_factor * @max(doc.points[from].radius, doc.points[to].radius);

@@ -3,6 +3,7 @@ const color = @import("color.zig");
 pub const anim = @import("anim.zig");
 pub const Vec3 = [3]f32;
 pub const MirrorAxis = enum { x, y };
+pub const file_limit = 4 * 1024 * 1024;
 pub const max_points = 128;
 pub const max_edges = 256;
 pub const Mode = enum { ordinary, fused };
@@ -131,7 +132,7 @@ const ShapeDisk = struct { name: []const u8 = "", digest: []const u8 = "", targe
 const KeyDisk = struct { frame: u32 = 0, radians: ?[3]f32 = null, weight: ?f32 = null, position: ?Vec3 = null };
 const ObjectNameDisk = struct { point: u32, name: []const u8 };
 const TrackDisk = struct { kind: TrackKindDisk = .bend, label: ?[]const u8 = null, edge: [2]u32 = .{ 0, 0 }, shape: []const u8 = "", point: ?u32 = null, interp: InterpDisk = .linear, keys: []const KeyDisk = &.{} };
-const AnimDisk = struct { fps: u32 = 30, loop: ?LoopDisk = null, export_range: ?LoopDisk = null, export_full: ?bool = null, root: ?u32 = null, object_names: ?[]const ObjectNameDisk = null, shapes: []const ShapeDisk = &.{}, tracks: []const TrackDisk = &.{} };
+const AnimDisk = struct { hierarchy: ?anim.groups.Disk = null, fps: u32 = 30, loop: ?LoopDisk = null, export_range: ?LoopDisk = null, export_full: ?bool = null, root: ?u32 = null, object_names: ?[]const ObjectNameDisk = null, shapes: []const ShapeDisk = &.{}, tracks: []const TrackDisk = &.{} };
 
 const AnimDiskOwned = struct {
     disk: AnimDisk,
@@ -141,6 +142,7 @@ const AnimDiskOwned = struct {
 };
 
 fn freeAnimDiskOwned(a: std.mem.Allocator, owned: *AnimDiskOwned) void {
+    if (owned.disk.hierarchy) |h| a.free(h.members);
     if (owned.disk.object_names) |names| a.free(names);
     a.free(owned.shapes);
     a.free(owned.keys);
@@ -160,6 +162,11 @@ pub const Document = struct {
     rings: u32 = 24,
     generation: Generation = .{},
     anim: AnimState = .{},
+
+    pub fn hidden(self: *const Document, id: u32) bool {
+        const scene = &self.anim.data.scene;
+        return scene.flag(scene.links[self.index(id) orelse return false].parent, "hidden");
+    }
 
     pub fn pointSlice(self: *const Document) []const Point {
         return self.points[0..self.point_count];
@@ -189,6 +196,16 @@ pub const Document = struct {
         if (a == b or self.index(a) == null or self.index(b) == null) return error.InvalidEdge;
         if (self.edgeBetween(a, b) != null) return error.DuplicateEdge;
         if (self.edge_count == max_edges) return error.EdgeLimit;
+        const links = &self.anim.data.scene.links;
+        const ai = self.index(a).?;
+        const bi = self.index(b).?;
+        if (!std.meta.eql(links[ai], links[bi])) {
+            // A new endpoint inherits its object's attachment. Joining two
+            // independently placed objects requires explicit reparenting.
+            const fresh = if (!links[bi].active()) bi else if (!links[ai].active()) ai else return error.ConflictingGroups;
+            for (self.edgeSlice()) |e| if (e.a == self.points[fresh].id or e.b == self.points[fresh].id) return error.ConflictingGroups;
+            links[fresh] = links[if (fresh == ai) bi else ai];
+        }
         self.edges[self.edge_count] = .{ .a = a, .b = b };
         self.edge_count += 1;
     }
@@ -496,6 +513,7 @@ pub const Document = struct {
         copy.mirror = null;
         copy.id = try self.add(copy.position, copy.radius);
         const index_ = self.point_count - 1;
+        self.anim.data.scene.links[index_] = self.anim.data.scene.links[self.index(point.id).?];
         self.points[index_] = copy;
         return index_;
     }
@@ -601,6 +619,7 @@ pub const Document = struct {
             ((a.blend orelse self.generation.blend) + (b.blend orelse self.generation.blend)) * 0.5
         else
             null;
+        self.anim.data.scene.links[self.point_count - 1] = self.anim.data.scene.links[self.index(e.a).?];
         self.edges[edge].b = id;
         self.edges[self.edge_count] = e;
         self.edges[self.edge_count].a = id;
@@ -643,9 +662,11 @@ pub const Document = struct {
         var n: usize = 0;
         for (self.pointSlice(), 0..) |p, slot| if (p.id != id and p.id != (other orelse id)) {
             self.points[n] = p;
+            self.anim.data.scene.links[n] = self.anim.data.scene.links[slot];
             self.anim.object_names[n] = self.anim.object_names[slot];
             n += 1;
         };
+        @memset(self.anim.data.scene.links[n..self.point_count], .{});
         @memset(self.anim.object_names[n..self.point_count], .{});
         self.point_count = n;
         n = 0;
@@ -667,17 +688,26 @@ pub const Document = struct {
     /// has: bend tracks on deleted branches, an override on a deleted root.
     pub fn pruneAnimation(self: *Document) void {
         var n: usize = 0;
-        for (self.anim.data.tracks[0..self.anim.data.track_count]) |track| {
+        const data = &self.anim.data;
+        var used: usize = 0;
+        for (data.tracks[0..data.track_count]) |track| {
             const keep = switch (track.kind) {
                 .bend => self.edgeBetween(track.edge[0], track.edge[1]) != null,
                 .weight => track.shape < self.anim.shape_count,
                 .position => self.index(track.point) != null,
             };
             if (keep) {
-                self.anim.data.tracks[n] = track;
+                const items = track.keys(data);
+                std.mem.copyForwards(anim.Key, data.pool[used..][0..items.len], items);
+                data.tracks[n] = track;
+                if (items.len > 0) data.tracks[n].first = used;
+                used += items.len;
                 n += 1;
             }
         }
+        @memset(data.pool[used..data.used], .{ .frame = 0, .value = .{ .weight = 0 } });
+        @memset(data.tracks[n..data.track_count], .{ .kind = .bend });
+        data.used = used;
         self.anim.data.track_count = n;
         self.anim.data.fixup();
     }
@@ -685,8 +715,8 @@ pub const Document = struct {
     /// Capture the whole control structure as a named shape target. Validity
     /// comes from the bake-time correspondence check, not from capture (a
     /// full snapshot at capture time is trivially the same graph); the name
-    /// and capacity rules apply here, and a resting weight track appears
-    /// with the shape so the timeline row exists immediately.
+    /// and capacity rules apply here. The timeline shows an unkeyed row
+    /// until a weight is animated.
     pub fn captureShape(self: *Document, name: []const u8) !usize {
         if (name.len == 0 or name.len > max_shape_name) return error.ShapeNameTooLong;
         if (self.anim.shapeIndex(name) != null) return error.DuplicateShapeName;
@@ -700,13 +730,6 @@ pub const Document = struct {
         self.anim.shapes[shape_at] = .{ .name_len = name.len, .name = @splat(0), .digest = shapeDigest(&target), .target = target };
         @memcpy(self.anim.shapes[shape_at].name[0..name.len], name);
         self.anim.shape_count = shape_at + 1;
-        if (self.anim.data.track_count < anim.max_tracks) {
-            var track = anim.Track.weightTrack(shape_at);
-            track.setKey(.{ .frame = 1, .value = .{ .weight = 0 } }) catch {};
-            self.anim.data.tracks[self.anim.data.track_count] = track;
-            self.anim.data.track_count += 1;
-            self.anim.data.fixup();
-        }
         try self.validate();
         return shape_at;
     }
@@ -742,6 +765,7 @@ pub const Document = struct {
     }
 
     fn validateAnimation(self: *const Document) !void {
+        try self.anim.data.scene.validate(self);
         try anim.validate(&self.anim.data, self.anim.shape_count);
         if (self.anim.data.root) |root| if (self.index(root) == null) return error.InvalidRoot;
         const roots = self.objectRoots();
@@ -850,9 +874,10 @@ pub const Document = struct {
             const name = state.object_names[i].text();
             if (name.len > 0) try names.append(a, .{ .point = p.id, .name = name });
         }
-        if (names.items.len == 0 and state.data.track_count == 0 and state.shape_count == 0 and state.data.root == null and state.data.clock.fps == 30 and state.data.clock.loop == null and state.data.export_range == null and !state.data.export_full) return null;
+        if (!state.data.scene.active() and names.items.len == 0 and state.data.track_count == 0 and state.shape_count == 0 and state.data.root == null and state.data.clock.fps == 30 and state.data.clock.loop == null and state.data.export_range == null and !state.data.export_full) return null;
         var owned: AnimDiskOwned = .{ .disk = .{}, .shapes = &.{}, .keys = &.{}, .digests = &.{} };
         errdefer freeAnimDiskOwned(a, &owned);
+        if (state.data.scene.active()) owned.disk.hierarchy = try state.data.scene.disk(self, a);
         if (names.items.len != 0) owned.disk.object_names = try names.toOwnedSlice(a);
         owned.digests = try a.alloc(u8, 16 * state.shape_count);
         const shapes = try a.alloc(ShapeDisk, state.shape_count);
@@ -883,7 +908,7 @@ pub const Document = struct {
             const start = used;
             used += track.key_count;
             td.keys = keys[start..used];
-            for (track.keys[0..track.key_count], 0..) |key, k| {
+            for (track.keys(&state.data), 0..) |key, k| {
                 keys[start + k] = .{ .frame = key.frame };
                 switch (key.value) {
                     .bend => |r| keys[start + k].radians = r,
@@ -907,6 +932,7 @@ pub const Document = struct {
     /// Fill runtime animation state from the parsed disk form.
     fn applyAnim(self: *Document, disk: AnimDisk) !void {
         const data = &self.anim.data;
+        if (disk.hierarchy) |h| try data.scene.load(self, h);
         data.clock.fps = disk.fps;
         data.clock.loop = if (disk.loop) |l| anim.Loop{ .first = l.first, .last = l.last } else null;
         data.root = disk.root;
@@ -960,7 +986,7 @@ pub const Document = struct {
                 const fields = @as(u8, @intFromBool(key.radians != null)) + @as(u8, @intFromBool(key.weight != null)) + @as(u8, @intFromBool(key.position != null));
                 if (fields != 1) return error.InvalidAnimation;
                 const value: anim.Value = if (key.radians) |r| .{ .bend = r } else if (key.weight) |w| .{ .weight = w } else .{ .position = key.position.? };
-                try track.setKey(.{ .frame = key.frame, .value = value });
+                try track.setKey(data, .{ .frame = key.frame, .value = value });
             }
             self.anim.data.tracks[i] = track;
         }
@@ -969,7 +995,7 @@ pub const Document = struct {
         try anim.validate(data, self.anim.shape_count);
     }
     pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Document {
-        if (bytes.len > 1024 * 1024) return error.ProjectTooLarge;
+        if (bytes.len > file_limit) return error.ProjectTooLarge;
         const header = try std.json.parseFromSlice(struct { version: u32 }, a, bytes, .{ .ignore_unknown_fields = true });
         defer header.deinit();
         var doc: Document = .{};
@@ -1587,8 +1613,8 @@ test "animation rides the project file and history" {
     try std.testing.expect(doc.eql(&reopened));
     try std.testing.expectEqual(@as(u32, 24), reopened.anim.data.clock.fps);
     try std.testing.expectEqual(@as(u32, 60), reopened.anim.data.clock.loop.?.last);
-    try std.testing.expectEqual(@as(u32, 12), reopened.anim.data.tracks[0].keys[0].frame);
-    try std.testing.expectEqual(@as(f32, 0.25), reopened.anim.data.tracks[0].keys[0].value.bend[1]);
+    try std.testing.expectEqual(@as(u32, 12), reopened.anim.data.tracks[0].keys(&reopened.anim.data)[0].frame);
+    try std.testing.expectEqual(@as(f32, 0.25), reopened.anim.data.tracks[0].keys(&reopened.anim.data)[0].value.bend[1]);
     const before = doc;
     var history = History.init(a);
     defer history.deinit();
@@ -1632,10 +1658,7 @@ test "each kind of animation state independently requires version 7" {
             .bend => _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 10, .{ 0, 0, 0.5 }),
             .shape => {
                 _ = try doc.captureShape("target");
-                // Retain the captured target with no keyed weights.
-                doc.anim.data.tracks[0] = .{ .kind = .bend };
-                doc.anim.data.track_count = 0;
-                doc.anim.data.fixup();
+                try std.testing.expectEqual(0, doc.anim.data.track_count);
             },
             .fps => doc.anim.data.clock.fps = 24,
             .loop => doc.anim.data.clock.loop = .{ .first = 1, .last = 12 },
@@ -1668,7 +1691,7 @@ test "shapes roundtrip with digest verification" {
     @memcpy(doc.anim.shapes[0].name[0..6], "flared");
     doc.anim.shape_count = 1;
     doc.anim.data.tracks[0] = anim.Track.weightTrack(0);
-    try doc.anim.data.tracks[0].setKey(.{ .frame = 15, .value = .{ .weight = 0.5 } });
+    try doc.anim.data.tracks[0].setKey(&doc.anim.data, .{ .frame = 15, .value = .{ .weight = 0.5 } });
     doc.anim.data.track_count = 1;
     doc.anim.data.fixup();
     const bytes = try doc.encode(a);
@@ -1694,8 +1717,7 @@ test "capture and delete shapes ride the file and history" {
     var doc = Document.figure();
     _ = try doc.captureShape("flared");
     try std.testing.expectEqual(@as(usize, 1), doc.anim.shape_count);
-    try std.testing.expectEqual(@as(usize, 1), doc.anim.data.track_count);
-    try std.testing.expect(doc.anim.data.tracks[0].kind == .weight);
+    try std.testing.expectEqual(@as(usize, 0), doc.anim.data.track_count);
     try std.testing.expectError(error.DuplicateShapeName, doc.captureShape("flared"));
     var name_bufs: [max_shapes - 1][24]u8 = undefined;
     for (1..max_shapes, 0..) |i, slot| {
@@ -1714,4 +1736,29 @@ test "capture and delete shapes ride the file and history" {
 
 fn haveShape(doc: Document, name: []const u8) bool {
     return doc.anim.shapeIndex(name) != null;
+}
+
+test "all object layers can animate and borrow keys from the shared pool" {
+    const a = std.testing.allocator;
+    var doc: Document = .{ .symmetry = false };
+    for (0..max_points) |i| {
+        const id = try doc.add(.{ @as(f32, @floatFromInt(i)) * 0.25, 0, 0 }, 0.1);
+        try doc.anim.data.setPositionKey(id, 10, .{ 0, @floatFromInt(i), 0 });
+    }
+    const data = &doc.anim.data;
+    for (11..411) |frame| try data.setPositionKey(1, @intCast(frame), .{ @floatFromInt(frame), 0, 0 });
+    try std.testing.expectEqual(max_points, data.track_count);
+    try std.testing.expectEqual(402, data.tracks[0].key_count);
+    try std.testing.expectEqual(656, data.used);
+    try std.testing.expect(data.removeTrackKey(5, 10));
+    try std.testing.expect(data.removeTrackKey(5, 1));
+    try std.testing.expect(data.positionTrackIndex(6) == null);
+    try doc.delete(2);
+    try std.testing.expectEqual(652, data.used);
+    try std.testing.expectEqual(127, (try data.tracks[data.positionTrackIndex(128).?].samplePosition(data, 10))[1]);
+    try std.testing.expectEqual(410, (try data.tracks[0].samplePosition(data, 410))[0]);
+    const bytes = try doc.encode(a);
+    defer a.free(bytes);
+    const reopened = try Document.decode(a, bytes);
+    try std.testing.expect(reopened.eql(&doc));
 }

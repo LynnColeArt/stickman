@@ -182,6 +182,46 @@ async def check(workspace: Path) -> None:
         assert data["export_full"] and "loop" not in data and "root" not in data
         assert data["tracks"] == [] and data["shapes"] == []
 
+        grouped = (await call("edit_model", path=clip, revision=cleared["revision"], operations=[
+            {"op": "create_group", "name": "Hat", "points": [2]},
+            {"op": "create_group", "name": "Kat", "groups": [1]},
+            {"op": "set_group_key", "group": 2, "frame": 90, "scale": 1.25,
+             "position": [0, 2, 0], "radians": [0, 0, 1]},
+            {"op": "update_group", "group": 1, "name": "Top hat", "locked": True},
+        ])).structuredContent
+        hierarchy = grouped["model"]["animation"]["hierarchy"]
+        assert hierarchy["members"] == [{"point": 1, "link": {"parent": 1}}]
+        assert hierarchy["groups"][0]["link"]["parent"] == 2
+        assert [key["frame"] for key in hierarchy["keys"]] == [1, 90]
+        await call("edit_model", "GroupLocked", path=clip, revision=grouped["revision"],
+                   operations=[{"op": "update_point", "id": 1, "position": [1, 0, 0]}])
+        await call("edit_model", "GroupCycle", path=clip, revision=grouped["revision"], operations=[
+            {"op": "update_group", "group": 1, "locked": False},
+            {"op": "reparent", "groups": [2], "parent": 1},
+        ])
+        assert grouped == (await call("inspect_model", path=clip)).structuredContent
+        moved = (await call("edit_model", path=clip, revision=grouped["revision"], operations=[
+            {"op": "update_group", "group": 1, "locked": False},
+            {"op": "reparent", "points": [1], "parent": 2, "frame": 30},
+            {"op": "ungroup", "group": 1, "frame": 30},
+            {"op": "remove_group_key", "group": 2, "frame": 90},
+        ])).structuredContent
+        hierarchy = moved["model"]["animation"]["hierarchy"]
+        assert len(hierarchy["groups"]) == len(hierarchy["keys"]) == 1
+        assert hierarchy["members"][0]["link"]["parent"] == 2
+
+        # More than 64 tracks and more than 128 keys in a single track.
+        dense = (await call("create_model", path="many.stick.json", operations=[
+            *({"op": "add_point", "position": [i / 4, 0, 0]} for i in range(80)),
+            *({"op": "set_position_key", "point": i, "frame": 9, "position": [0, 1, 0]}
+              for i in range(1, 81)),
+            *({"op": "set_position_key", "point": 1, "frame": f, "position": [0, 2, 0]}
+              for f in range(10, 180)),
+        ])).structuredContent
+        tracks = dense["model"]["animation"]["tracks"]
+        assert len(tracks) == 80 and len(tracks[0]["keys"]) == 172
+        assert dense == (await call("inspect_model", path="many.stick.json")).structuredContent
+
 
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:

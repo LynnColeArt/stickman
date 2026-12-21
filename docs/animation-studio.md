@@ -70,15 +70,75 @@ orange strip to place the end handle, or edit **Export frames** and press Enter.
 starts the clip at time zero. The playback loop remains independent.
 
 Frame numbers use positive 32-bit integers and the visible grid is virtual.
-The current document storage still limits control points, populated tracks,
-and keys per track. Position tracks and export ranges are saved as v7.
+Position tracks, groups and export ranges are saved as v7. Projects that
+fit the original static profile still save as v6.
+
+## Groups and recovery
+
+Shift-click the names of objects or groups in the timeline, then choose
+**Group** (Ctrl+G, or Command+G on Mac). Double-click a group label to
+rename it and press Enter. The arrow folds its children. **Hide** affects
+the viewport only. **Lock** protects the group and its members from direct
+edits in both the editor and MCP. An unlocked ancestor can still move them.
+
+Select the group row, choose a frame, then drag a member in the viewport
+to key the entire group. The contextual controls show local translation,
+XYZ rotation in degrees, uniform scale and the pivot, in XYZ order. Press
+Enter on a pivot field to update the shared pivot. **Set key** stores a
+transform at the playhead. A first key after frame 1 anchors the original
+pose at frame 1. Select a child row to edit its own animation.
+
+To move existing layers into a group, select the layers, Shift-click the
+destination group last and choose **Edit → Move into selected group**.
+**Move out of group** lifts selected siblings one level. **Ungroup**
+(Ctrl+Shift+G or Command+Shift+G) dissolves the selected group. These
+operations preserve the current world pose and the children's local keys.
+Dissolving a group removes its own animated motion at other frames.
+Undo restores it. GLB export includes group joints above the object joints.
+
+The equivalent MCP operations are `create_group`, `update_group`,
+`reparent`, `ungroup`, `set_group_key` and `remove_group_key`. For
+example, with two ungrouped objects and no existing hierarchy, apply this
+batch through `edit_model`.
+
+```json
+[
+  {"op":"create_group","name":"Hat","points":[1]},
+  {"op":"create_group","name":"Dancer","points":[2],"groups":[1]},
+  {"op":"set_group_key","group":2,"frame":31,"position":[0,1,0],"scale":1.1},
+  {"op":"set_group_key","group":1,"frame":16,"radians":[0,0,0.3]}
+]
+```
+
+Use one point ID per connected object. Group IDs start at 1 and have
+their own counter at `animation.hierarchy.next_id`. For existing work,
+inspect the project to get IDs. Pass `frame` when moving members so the
+pose is preserved at the desired frame. MCP rotations use radians.
+
+Object and shape rows are available before the first key. Creating a
+shape consumes no key slots. Object motion, bends and shape weights use
+a shared pool of 8,192 keys with room for every target in a document
+(128 points, 256 edges and eight shapes). Up to 32 groups share another
+512 transform keys. Deleting keys frees space. Project files can be up
+to 4 MiB. Fused surfaces estimate visibility by the nearest control point.
+
+The editor atomically replaces a recovery copy after committed changes,
+including undo, redo and live MCP edits. Copies sit under
+`stick-man/recovery` in the user configuration directory. Each open
+editor holds a separate lock. After a crash, the next launch opens one
+available copy as an unsaved **Recovered project**. Save it under a new
+name. Another launch can recover another interrupted window. The last
+saved file is untouched. Saving, reverting to the saved state, or
+deliberately discarding changes clears that editor’s recovery copy.
+An unfinished gesture, an unconfirmed text field and the undo stack are
+outside the recovery snapshot.
 
 ## Phase 2 — animated GLB interchange
 
 The export path supports linear joint rotation and up to eight shape targets.
 Clips use seconds relative to the first exported frame. The exporter includes
-the full keyed clip by default and samples inclusive boundaries when an export
-range is set. It writes object translations alongside branch rotations and
+the default 40-frame export range or the selected inclusive boundaries.
+It writes group transforms, object translations, branch rotations and
 shape weights. Step and cubic tracks return `UnsupportedGltfInterpolation`. Mixed-axis bends are
 subdivided to approximate the editor's linear Euler interpolation with
 quaternions.

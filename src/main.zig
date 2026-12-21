@@ -8,6 +8,10 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 1) return ui.run(a, init.io, false);
     if (args.len == 2 and std.mem.eql(u8, args[1], "--share-live")) return ui.run(a, init.io, true);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--ui-smoke")) return ui.smoke(a, init.io, args[2]);
+    return runCommand(init, a, args);
+}
+noinline fn runCommand(init: std.process.Init, a: std.mem.Allocator, args: []const [:0]const u8) !void {
     if (std.mem.eql(u8, args[1], "--help")) {
         std.debug.print("Stick Man\n  stick-man                 Open the native editor\n  stick-man --share-live    Open the editor with live MCP sharing enabled\n  stick-man --demo DIR      Write a demo project, GLB and preview\n  stick-man --carved-demo DIR  Write an elliptical form with a subtractive branch\n  stick-man --colored-demo DIR  Write two colored objects and a cutter\n  stick-man --anim-demo DIR Write walk, swim and sway demos with previews\n  stick-man --export PROJECT GLB\n  stick-man --render PROJECT PNG\n  stick-man --mesh PROJECT JSON\n  stick-man --ui-smoke DIR  Exercise native editor and capture its window\n", .{});
         return;
@@ -16,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
         try writeAnimDemos(a, init.io, args[2]);
         return;
     }
-    if (args.len == 3 and std.mem.eql(u8, args[1], "--ui-smoke")) return ui.smoke(a, init.io, args[2]);
+
     if (args.len == 3 and (std.mem.eql(u8, args[1], "--demo") or std.mem.eql(u8, args[1], "--carved-demo") or std.mem.eql(u8, args[1], "--colored-demo"))) {
         const doc = if (std.mem.eql(u8, args[1], "--colored-demo")) core.document.Document.coloredDemo() else if (std.mem.eql(u8, args[1], "--carved-demo")) core.document.Document.carvedDemo() else core.document.Document.figure();
         try std.Io.Dir.cwd().createDirPath(init.io, args[2]);
@@ -41,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
         return @import("project_cli.zig").applyEdits(a, init.io, args[2], args[3], args[4]);
     }
     if (args.len != 4) return error.InvalidArguments;
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], a, .limited(1024 * 1024));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], a, .limited(core.document.file_limit));
     defer a.free(bytes);
     var doc = try core.document.Document.decode(a, bytes);
     const reference_mesh = std.mem.eql(u8, args[1], "--reference-mesh");

@@ -179,6 +179,7 @@ pub extern "c" fn gtk_overlay_add_overlay(?*GtkWidget, ?*GtkWidget) void;
 pub extern "c" fn gtk_widget_set_halign(?*GtkWidget, c_int) void;
 pub extern "c" fn gtk_widget_set_valign(?*GtkWidget, c_int) void;
 pub extern "c" fn gtk_widget_set_no_show_all(?*GtkWidget, gboolean) void;
+pub extern "c" fn gtk_button_set_label(?*GtkWidget, [*:0]const u8) void;
 pub extern "c" fn gtk_widget_set_visible(?*GtkWidget, gboolean) void;
 pub extern "c" fn gtk_widget_get_visible(?*GtkWidget) gboolean;
 pub extern "c" fn gtk_entry_set_text(?*GtkWidget, [*:0]const u8) void;

@@ -6,9 +6,11 @@
 const std = @import("std");
 const geometry = @import("geometry");
 
-pub const max_tracks = 64;
+// One descriptor per possible target. Keys are packed by track in a
+// document-wide pool, so unused targets consume no key storage.
+pub const max_tracks = @import("document.zig").max_points + @import("document.zig").max_edges + max_shapes;
 pub const max_shapes = 8;
-pub const max_keys = 128;
+pub const max_keys = 8192;
 pub const max_fps = 240;
 pub const default_export_end = 40;
 pub const max_clip = std.math.maxInt(u32);
@@ -40,6 +42,13 @@ pub const LayerName = struct {
         return result;
     }
 
+    pub fn jsonStringify(self: *const LayerName, writer: anytype) !void {
+        try writer.write(self.text());
+    }
+    pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !LayerName {
+        const str = try std.json.innerParse([]const u8, a, source, options);
+        return init(str) catch return error.InvalidCharacter;
+    }
     pub fn text(self: *const LayerName) [:0]const u8 {
         return std.mem.sliceTo(&self.bytes, 0);
     }
@@ -53,7 +62,11 @@ pub const Track = struct {
     point: u32 = 0,
     interp: Interp = .linear,
     key_count: usize = 0,
-    keys: [max_keys]Key = @splat(.{ .frame = 0, .value = .{ .weight = 0 } }),
+    first: usize = 0,
+
+    pub fn keys(self: *const Track, data: *const Data) []const Key {
+        return data.pool[self.first..][0..self.key_count];
+    }
 
     pub fn bendTrack(edge: [2]u32) Track {
         return .{ .kind = .bend, .edge = edge };
@@ -67,14 +80,14 @@ pub const Track = struct {
         return (a[0] == b[0] and a[1] == b[1]) or (a[0] == b[1] and a[1] == b[0]);
     }
 
-    pub fn findKey(self: *const Track, frame: u32) ?usize {
+    pub fn findKey(self: *const Track, data: *const Data, frame: u32) ?usize {
         var lo: usize = 0;
         var hi: usize = self.key_count;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (self.keys[mid].frame < frame) lo = mid + 1 else hi = mid;
+            if (self.keys(data)[mid].frame < frame) lo = mid + 1 else hi = mid;
         }
-        if (lo < self.key_count and self.keys[lo].frame == frame) return lo;
+        if (lo < self.key_count and self.keys(data)[lo].frame == frame) return lo;
         return null;
     }
 
@@ -96,56 +109,76 @@ pub const Track = struct {
     }
 
     /// Insert or replace. Keys stay sorted with strictly increasing frames.
-    pub fn setKey(self: *Track, key: Key) !void {
+    pub fn setKey(self: *Track, data: *Data, key: Key) !void {
         if (key.frame == 0) return error.InvalidKey;
         try self.checkValue(key.value);
-        if (self.findKey(key.frame)) |at| {
-            self.keys[at] = key;
+        if (self.findKey(data, key.frame)) |i| {
+            data.pool[self.first + i] = key;
             return;
         }
-        if (self.key_count == max_keys) return error.TrackFull;
-        var at: usize = self.key_count;
-        while (at > 0 and self.keys[at - 1].frame > key.frame) : (at -= 1) {
-            self.keys[at] = self.keys[at - 1];
+        if (data.used == max_keys) return error.TrackFull;
+        if (self.key_count == 0) {
+            self.first = data.used;
+            var found = false;
+            for (data.tracks[0..data.track_count]) |*other| {
+                if (found and other.key_count > 0) {
+                    self.first = other.first;
+                    break;
+                }
+                if (other == self) found = true;
+            }
         }
-        self.keys[at] = key;
+        var at = self.first + self.key_count;
+        while (at > self.first and data.pool[at - 1].frame > key.frame) at -= 1;
+        std.mem.copyBackwards(Key, data.pool[at + 1 .. data.used + 1], data.pool[at..data.used]);
+        for (data.tracks[0..data.track_count]) |*other| {
+            if (other != self and other.key_count != 0 and other.first >= at) other.first += 1;
+        }
+        data.pool[at] = key;
+        data.used += 1;
         self.key_count += 1;
     }
 
-    pub fn removeKey(self: *Track, frame: u32) bool {
-        const at = self.findKey(frame) orelse return false;
-        std.mem.copyForwards(Key, self.keys[at .. self.key_count - 1], self.keys[at + 1 .. self.key_count]);
-        self.keys[self.key_count - 1] = .{ .frame = 0, .value = .{ .weight = 0 } };
+    pub fn removeKey(self: *Track, data: *Data, frame: u32) bool {
+        const at = self.first + (self.findKey(data, frame) orelse return false);
+        data.used -= 1;
+        std.mem.copyForwards(Key, data.pool[at..data.used], data.pool[at + 1 .. data.used + 1]);
+        for (data.tracks[0..data.track_count]) |*other| if (other.first > at) {
+            other.first -= 1;
+        };
+        data.pool[data.used] = empty_key;
         self.key_count -= 1;
+        if (self.key_count == 0) self.first = 0;
         return true;
     }
 
     /// Move a key within this track without replacing an occupied frame.
-    pub fn moveKey(self: *Track, from: u32, to: u32) !void {
-        const start = self.findKey(from) orelse return error.MissingKey;
+    pub fn moveKey(self: *Track, data: *Data, from: u32, to: u32) !void {
+        const start = self.findKey(data, from) orelse return error.MissingKey;
         if (from == to) return;
         if (to == 0) return error.InvalidKey;
-        if (self.findKey(to) != null) return error.KeyFrameOccupied;
+        if (self.findKey(data, to) != null) return error.KeyFrameOccupied;
 
-        const value = self.keys[start].value;
+        const items = data.pool[self.first..][0..self.key_count];
+        const value = items[start].value;
         var at = start;
         if (to < from) {
-            while (at > 0 and self.keys[at - 1].frame > to) : (at -= 1) {
-                self.keys[at] = self.keys[at - 1];
+            while (at > 0 and items[at - 1].frame > to) : (at -= 1) {
+                items[at] = items[at - 1];
             }
         } else {
-            while (at + 1 < self.key_count and self.keys[at + 1].frame < to) : (at += 1) {
-                self.keys[at] = self.keys[at + 1];
+            while (at + 1 < self.key_count and items[at + 1].frame < to) : (at += 1) {
+                items[at] = items[at + 1];
             }
         }
-        self.keys[at] = .{ .frame = to, .value = value };
+        items[at] = .{ .frame = to, .value = value };
     }
 
-    fn scalarComponent(self: *const Track, axis: usize, time: f64) !f64 {
+    fn scalarComponent(self: *const Track, data: *const Data, axis: usize, time: f64) !f64 {
         const count = self.key_count;
         if (count == 0) return 0;
-        const first = self.keys[0];
-        const last = self.keys[count - 1];
+        const first = self.keys(data)[0];
+        const last = self.keys(data)[count - 1];
         if (time <= @as(f64, @floatFromInt(first.frame))) return componentOf(first.value, axis);
         if (time >= @as(f64, @floatFromInt(last.frame))) return componentOf(last.value, axis);
         // Bracket: keys[i].frame <= time < keys[i + 1].frame.
@@ -153,11 +186,11 @@ pub const Track = struct {
         var hi: usize = count;
         while (hi - lo > 1) {
             const mid = lo + (hi - lo) / 2;
-            if (@as(f64, @floatFromInt(self.keys[mid].frame)) <= time) lo = mid else hi = mid;
+            if (@as(f64, @floatFromInt(self.keys(data)[mid].frame)) <= time) lo = mid else hi = mid;
         }
-        const lower = self.keys[lo];
+        const lower = self.keys(data)[lo];
         if (@as(f64, @floatFromInt(lower.frame)) == time) return componentOf(lower.value, axis);
-        const upper = self.keys[hi];
+        const upper = self.keys(data)[hi];
         var pair: [2]geometry.animation.Key = .{
             .{ .time = @floatFromInt(lower.frame), .value = componentOf(lower.value, axis) },
             .{ .time = @floatFromInt(upper.frame), .value = componentOf(upper.value, axis) },
@@ -171,29 +204,29 @@ pub const Track = struct {
 
     /// Continuous-time sample. Frame keys participate as exact times, so the
     /// result inside a segment matches a full conversion of the whole track.
-    pub fn sampleBend(self: *const Track, time: f64) ![3]f32 {
+    pub fn sampleBend(self: *const Track, data: *const Data, time: f64) ![3]f32 {
         if (self.kind != .bend) return error.InvalidTrack;
         if (self.key_count == 0) return .{ 0, 0, 0 };
         return .{
-            @floatCast(try self.scalarComponent(0, time)),
-            @floatCast(try self.scalarComponent(1, time)),
-            @floatCast(try self.scalarComponent(2, time)),
+            @floatCast(try self.scalarComponent(data, 0, time)),
+            @floatCast(try self.scalarComponent(data, 1, time)),
+            @floatCast(try self.scalarComponent(data, 2, time)),
         };
     }
 
-    pub fn samplePosition(self: *const Track, time: f64) ![3]f32 {
+    pub fn samplePosition(self: *const Track, data: *const Data, time: f64) ![3]f32 {
         if (self.kind != .position) return error.InvalidTrack;
         return .{
-            @floatCast(try self.scalarComponent(0, time)),
-            @floatCast(try self.scalarComponent(1, time)),
-            @floatCast(try self.scalarComponent(2, time)),
+            @floatCast(try self.scalarComponent(data, 0, time)),
+            @floatCast(try self.scalarComponent(data, 1, time)),
+            @floatCast(try self.scalarComponent(data, 2, time)),
         };
     }
 
-    pub fn sampleWeight(self: *const Track, time: f64) !f32 {
+    pub fn sampleWeight(self: *const Track, data: *const Data, time: f64) !f32 {
         if (self.kind != .weight) return error.InvalidTrack;
         if (self.key_count == 0) return 0;
-        return @floatCast(try self.scalarComponent(0, time));
+        return @floatCast(try self.scalarComponent(data, 0, time));
     }
 };
 
@@ -235,13 +268,34 @@ pub const Clock = struct {
     }
 };
 
+pub const groups = @import("groups.zig");
+const empty_key: Key = .{ .frame = 0, .value = .{ .weight = 0 } };
 pub const Data = struct {
+    pool: [max_keys]Key = @splat(empty_key),
+    used: usize = 0,
+
+    scene: groups.Scene = .{},
     clock: Clock = .{},
     root: ?u32 = null,
     export_range: ?Loop = null,
     export_full: bool = false,
     track_count: usize = 0,
     tracks: [max_tracks]Track = @splat(Track{ .kind = .bend }),
+
+    pub fn setWeightKey(self: *Data, shape: usize, frame: u32, weight: f32) !void {
+        if (self.weightTrack(shape)) |t| {
+            try t.setKey(self, .{ .frame = frame, .value = .{ .weight = weight } });
+        } else {
+            if (self.track_count == max_tracks) return error.TrackLimit;
+            var t = Track.weightTrack(shape);
+            if (frame > 1 and self.used + 2 > max_keys) return error.TrackFull;
+            try t.setKey(self, .{ .frame = frame, .value = .{ .weight = weight } });
+            if (frame > 1) try t.setKey(self, .{ .frame = 1, .value = .{ .weight = 0 } });
+            self.tracks[self.track_count] = t;
+            self.track_count += 1;
+        }
+        self.fixup();
+    }
 
     pub fn exportRange(self: *const Data) Loop {
         return self.export_range orelse .{
@@ -283,12 +337,13 @@ pub const Data = struct {
 
     pub fn setPositionKey(self: *Data, point: u32, frame: u32, position: [3]f32) !void {
         if (self.positionTrackIndex(point)) |i| {
-            try self.tracks[i].setKey(.{ .frame = frame, .value = .{ .position = position } });
+            try self.tracks[i].setKey(self, .{ .frame = frame, .value = .{ .position = position } });
         } else {
             if (self.track_count == max_tracks) return error.TrackLimit;
+            if (frame > 1 and self.used + 2 > max_keys) return error.TrackFull;
             var position_track: Track = .{ .kind = .position, .point = point };
-            if (frame > 1) try position_track.setKey(.{ .frame = 1, .value = .{ .position = .{ 0, 0, 0 } } });
-            try position_track.setKey(.{ .frame = frame, .value = .{ .position = position } });
+            try position_track.setKey(self, .{ .frame = frame, .value = .{ .position = position } });
+            if (frame > 1) try position_track.setKey(self, .{ .frame = 1, .value = .{ .position = .{ 0, 0, 0 } } });
             self.tracks[self.track_count] = position_track;
             self.track_count += 1;
         }
@@ -310,15 +365,19 @@ pub const Data = struct {
     /// Insert-or-vivify is the edit surface: setting a bend key on a branch
     /// that has no track creates one. Returns the track holding the key.
     pub fn setBendKey(self: *Data, doc_edge: [2]u32, frame: u32, radians: [3]f32) !*Track {
-        const existing = self.bendTrack(doc_edge) orelse blk: {
-            if (self.track_count == max_tracks) return error.TrackLimit;
-            self.tracks[self.track_count] = Track.bendTrack(doc_edge);
-            self.track_count += 1;
-            break :blk &self.tracks[self.track_count - 1];
-        };
-        try existing.setKey(.{ .frame = frame, .value = .{ .bend = radians } });
+        const key = Key{ .frame = frame, .value = .{ .bend = radians } };
+        if (self.bendTrack(doc_edge)) |existing| {
+            try existing.setKey(self, key);
+            self.fixup();
+            return existing;
+        }
+        if (self.track_count == max_tracks) return error.TrackLimit;
+        var fresh = Track.bendTrack(doc_edge);
+        try fresh.setKey(self, key);
+        self.tracks[self.track_count] = fresh;
+        self.track_count += 1;
         self.fixup();
-        return existing;
+        return &self.tracks[self.track_count - 1];
     }
 
     /// Removing the last key of a bend track removes the track itself.
@@ -329,7 +388,7 @@ pub const Data = struct {
 
     pub fn removeTrackKey(self: *Data, index: usize, frame: u32) bool {
         if (index >= self.track_count) return false;
-        if (!self.tracks[index].removeKey(frame)) return false;
+        if (!self.tracks[index].removeKey(self, frame)) return false;
         if (self.tracks[index].key_count == 0) {
             std.mem.copyForwards(Track, self.tracks[index .. self.track_count - 1], self.tracks[index + 1 .. self.track_count]);
             self.tracks[self.track_count - 1] = .{ .kind = .bend };
@@ -341,8 +400,9 @@ pub const Data = struct {
 
     pub fn deepestFrame(self: *const Data) u32 {
         var deepest: u32 = 1;
+        for (self.scene.keys[0..self.scene.key_count]) |k| deepest = @max(k.frame, deepest);
         for (self.tracks[0..self.track_count]) |*t| {
-            if (t.key_count != 0) deepest = @max(deepest, t.keys[t.key_count - 1].frame);
+            if (t.key_count != 0) deepest = @max(deepest, t.keys(self)[t.key_count - 1].frame);
         }
         return deepest;
     }
@@ -368,6 +428,7 @@ pub fn validate(data: *const Data, shape_count: usize) !void {
     for ([_]?Loop{ data.clock.loop, data.export_range }) |range| {
         if (range) |r| if (r.first == 0 or r.last < r.first) return error.InvalidClock;
     }
+    var cursor: usize = 0;
     for (data.tracks[0..data.track_count], 0..) |*t, i| {
         switch (t.kind) {
             .bend => if (t.edge[0] == 0 or t.edge[1] == 0 or t.edge[0] == t.edge[1]) return error.InvalidTrack,
@@ -383,51 +444,57 @@ pub fn validate(data: *const Data, shape_count: usize) !void {
             };
             if (same) return error.DuplicateTrack;
         }
-        if (t.key_count > max_keys) return error.InvalidTrack;
+        if (t.first > data.used or t.key_count > data.used - t.first or data.used > max_keys) return error.InvalidTrack;
+        if (t.key_count > 0 and t.first != cursor) return error.InvalidTrack;
+        cursor += t.key_count;
         var prior: u32 = 0;
-        for (t.keys[0..t.key_count], 0..) |key, k| {
+        for (t.keys(data), 0..) |key, k| {
             if (key.frame == 0 or (k != 0 and key.frame <= prior)) return error.InvalidTrack;
             prior = key.frame;
             t.checkValue(key.value) catch return error.InvalidTrack;
         }
     }
+    if (cursor != data.used) return error.InvalidTrack;
 }
 
 test "bend keys stay sorted, replace in place and count against the cap" {
+    var pool: Data = .{};
     var track = Track.bendTrack(.{ 1, 2 });
-    try track.setKey(.{ .frame = 30, .value = .{ .bend = .{ 0, 0.4, 0 } } });
-    try track.setKey(.{ .frame = 1, .value = .{ .bend = .{ 0, 0, 0 } } });
-    try track.setKey(.{ .frame = 7, .value = .{ .bend = .{ 0, 0.1, 0 } } });
+    try track.setKey(&pool, .{ .frame = 30, .value = .{ .bend = .{ 0, 0.4, 0 } } });
+    try track.setKey(&pool, .{ .frame = 1, .value = .{ .bend = .{ 0, 0, 0 } } });
+    try track.setKey(&pool, .{ .frame = 7, .value = .{ .bend = .{ 0, 0.1, 0 } } });
     try std.testing.expectEqual(@as(usize, 3), track.key_count);
-    try std.testing.expectEqual(@as(u32, 1), track.keys[0].frame);
-    try std.testing.expectEqual(@as(u32, 30), track.keys[2].frame);
-    try track.setKey(.{ .frame = 7, .value = .{ .bend = .{ 0, 0.2, 0 } } });
+    try std.testing.expectEqual(@as(u32, 1), track.keys(&pool)[0].frame);
+    try std.testing.expectEqual(@as(u32, 30), track.keys(&pool)[2].frame);
+    try track.setKey(&pool, .{ .frame = 7, .value = .{ .bend = .{ 0, 0.2, 0 } } });
     try std.testing.expectEqual(@as(usize, 3), track.key_count);
-    try std.testing.expectEqual(@as(f32, 0.2), track.keys[1].value.bend[1]);
+    try std.testing.expectEqual(@as(f32, 0.2), track.keys(&pool)[1].value.bend[1]);
+    pool = .{};
     var full = Track.bendTrack(.{ 3, 4 });
-    for (0..max_keys) |f| try full.setKey(.{ .frame = @intCast(f + 1), .value = .{ .bend = .{ 0, 0, 0 } } });
-    try std.testing.expectError(error.TrackFull, full.setKey(.{ .frame = max_keys + 1, .value = .{ .bend = .{ 0, 0, 0 } } }));
+    for (0..max_keys) |f| try full.setKey(&pool, .{ .frame = @intCast(f + 1), .value = .{ .bend = .{ 0, 0, 0 } } });
+    try std.testing.expectError(error.TrackFull, full.setKey(&pool, .{ .frame = max_keys + 1, .value = .{ .bend = .{ 0, 0, 0 } } }));
 }
 
 test "key moves reject collisions and preserve order, values and track settings" {
+    var pool: Data = .{};
     var track = Track.weightTrack(3);
     track.interp = .cubic;
-    try track.setKey(.{ .frame = 1, .value = .{ .weight = 0 } });
-    try track.setKey(.{ .frame = 6, .value = .{ .weight = 0.25 } });
-    try track.setKey(.{ .frame = 12, .value = .{ .weight = 0.75 } });
+    try track.setKey(&pool, .{ .frame = 1, .value = .{ .weight = 0 } });
+    try track.setKey(&pool, .{ .frame = 6, .value = .{ .weight = 0.25 } });
+    try track.setKey(&pool, .{ .frame = 12, .value = .{ .weight = 0.75 } });
     const original = track;
-    try std.testing.expectError(error.KeyFrameOccupied, track.moveKey(1, 12));
-    try std.testing.expectError(error.InvalidKey, track.moveKey(6, 0));
-    try std.testing.expectError(error.MissingKey, track.moveKey(3, 4));
-    try track.moveKey(6, 6);
+    try std.testing.expectError(error.KeyFrameOccupied, track.moveKey(&pool, 1, 12));
+    try std.testing.expectError(error.InvalidKey, track.moveKey(&pool, 6, 0));
+    try std.testing.expectError(error.MissingKey, track.moveKey(&pool, 3, 4));
+    try track.moveKey(&pool, 6, 6);
     try std.testing.expectEqualDeep(original, track);
-    try track.moveKey(1, 10);
-    try track.moveKey(12, 2);
+    try track.moveKey(&pool, 1, 10);
+    try track.moveKey(&pool, 12, 2);
     try std.testing.expectEqualSlices(Key, &.{
         .{ .frame = 2, .value = .{ .weight = 0.75 } },
         .{ .frame = 6, .value = .{ .weight = 0.25 } },
         .{ .frame = 10, .value = .{ .weight = 0 } },
-    }, track.keys[0..track.key_count]);
+    }, track.keys(&pool));
     try std.testing.expectEqual(.cubic, track.interp);
     try std.testing.expectEqual(@as(usize, 3), track.shape);
 }
@@ -443,20 +510,21 @@ test "removing the last key drops the whole bend track" {
 }
 
 test "samples match full-track interpolation and clamped ends" {
+    var pool: Data = .{};
     var track = Track.bendTrack(.{ 1, 2 });
-    try track.setKey(.{ .frame = 1, .value = .{ .bend = .{ 0, 0, 0 } } });
-    try track.setKey(.{ .frame = 9, .value = .{ .bend = .{ 0, 2, 0 } } });
-    const middle = try track.sampleBend(5);
+    try track.setKey(&pool, .{ .frame = 1, .value = .{ .bend = .{ 0, 0, 0 } } });
+    try track.setKey(&pool, .{ .frame = 9, .value = .{ .bend = .{ 0, 2, 0 } } });
+    const middle = try track.sampleBend(&pool, 5);
     try std.testing.expectApproxEqAbs(@as(f32, 1), middle[1], 1e-4);
-    const before = try track.sampleBend(0.5);
+    const before = try track.sampleBend(&pool, 0.5);
     try std.testing.expectEqual(@as(f32, 0), before[1]);
-    const beyond = try track.sampleBend(99);
+    const beyond = try track.sampleBend(&pool, 99);
     try std.testing.expectEqual(@as(f32, 2), beyond[1]);
     track.interp = .step;
-    const stepped = try track.sampleBend(8.999);
+    const stepped = try track.sampleBend(&pool, 8.999);
     try std.testing.expectEqual(@as(f32, 0), stepped[1]);
     const empty = Track.bendTrack(.{ 2, 3 });
-    try std.testing.expectEqual([3]f32{ 0, 0, 0 }, try empty.sampleBend(5));
+    try std.testing.expectEqual([3]f32{ 0, 0, 0 }, try empty.sampleBend(&pool, 5));
 }
 
 test "the clock wraps floor-style into the loop and clamps one-shot" {
@@ -478,11 +546,12 @@ test "seam behavior: loop.last is the instant before the wrap to loop.first" {
     const looping: Clock = .{ .fps = 30, .end = 8, .loop = .{ .first = 5, .last = 8 } };
     try std.testing.expectEqual(@as(f64, 8), try looping.trackTime(3.0 / 30.0));
     try std.testing.expectEqual(@as(f64, 5), try looping.trackTime(4.0 / 30.0));
+    var pool: Data = .{};
     var track = Track.bendTrack(.{ 1, 2 });
-    try track.setKey(.{ .frame = 5, .value = .{ .bend = .{ 0, 1, 0 } } });
-    try track.setKey(.{ .frame = 8, .value = .{ .bend = .{ 0, 2, 0 } } });
-    try std.testing.expectEqual(@as(f32, 2), (try track.sampleBend(try looping.trackTime(3.0 / 30.0)))[1]);
-    try std.testing.expectEqual(@as(f32, 1), (try track.sampleBend(try looping.trackTime(4.0 / 30.0)))[1]);
+    try track.setKey(&pool, .{ .frame = 5, .value = .{ .bend = .{ 0, 1, 0 } } });
+    try track.setKey(&pool, .{ .frame = 8, .value = .{ .bend = .{ 0, 2, 0 } } });
+    try std.testing.expectEqual(@as(f32, 2), (try track.sampleBend(&pool, try looping.trackTime(3.0 / 30.0)))[1]);
+    try std.testing.expectEqual(@as(f32, 1), (try track.sampleBend(&pool, try looping.trackTime(4.0 / 30.0)))[1]);
     try std.testing.expectEqual(@as(u32, 5), try looping.displayFrame((4.0 / 30.0) + 1e-9));
 }
 
@@ -490,7 +559,8 @@ test "loop display and key bounds preserve valid frame numbers" {
     const clock: Clock = .{ .fps = 30, .end = 1, .loop = .{ .first = 5, .last = 12 } };
     try std.testing.expectEqual(@as(u32, 5), try clock.displayFrame(0));
     try std.testing.expectEqual(@as(u32, 11), try clock.displayFrame(0.2));
+    var pool: Data = .{};
     var track = Track.bendTrack(.{ 1, 2 });
-    try std.testing.expectError(error.InvalidKey, track.setKey(.{ .frame = 0, .value = .{ .bend = .{ 0, 0, 0 } } }));
-    try track.setKey(.{ .frame = max_clip, .value = .{ .bend = .{ 0, 0, 0 } } });
+    try std.testing.expectError(error.InvalidKey, track.setKey(&pool, .{ .frame = 0, .value = .{ .bend = .{ 0, 0, 0 } } }));
+    try track.setKey(&pool, .{ .frame = max_clip, .value = .{ .bend = .{ 0, 0, 0 } } });
 }
