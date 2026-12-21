@@ -200,6 +200,17 @@ pub extern "c" fn cairo_show_text(?*cairo_t, [*:0]const u8) void;
 
 pub const GTK_POLICY_AUTOMATIC = 1;
 pub const GTK_POLICY_NEVER = 2;
+pub const GTK_ICON_SIZE_BUTTON = 4;
+pub extern "c" fn gtk_button_new() ?*GtkWidget;
+pub extern "c" fn gtk_image_new_from_icon_name([*:0]const u8, c_int) ?*GtkWidget;
+pub extern "c" fn gtk_image_set_from_icon_name(?*GtkWidget, [*:0]const u8, c_int) void;
+pub extern "c" fn gtk_widget_get_accessible(?*GtkWidget) ?*anyopaque;
+pub extern "c" fn atk_object_set_name(?*anyopaque, [*:0]const u8) void;
+pub extern "c" fn gtk_adjustment_new(f64, f64, f64, f64, f64, f64) ?*anyopaque;
+pub extern "c" fn gtk_adjustment_configure(?*anyopaque, f64, f64, f64, f64, f64, f64) void;
+pub extern "c" fn gtk_adjustment_get_value(?*anyopaque) f64;
+pub extern "c" fn gtk_adjustment_set_value(?*anyopaque, f64) void;
+pub extern "c" fn gtk_scrollbar_new(c_int, ?*anyopaque) ?*GtkWidget;
 pub extern "c" fn gtk_scrolled_window_new(?*anyopaque, ?*anyopaque) ?*GtkWidget;
 pub extern "c" fn gtk_scrolled_window_set_policy(?*anyopaque, c_int, c_int) void;
 

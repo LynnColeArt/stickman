@@ -1,10 +1,5 @@
-//! Rig derivation. The document's edge graph is already a skeleton: BFS from
-//! a deterministic root turns the largest connected component (or the
-//! component holding an explicit root override) into a bone tree, one bone per
-//! tree edge, with full rigid rest frames — X along the branch, a
-//! right-handed Z against world +Y with a fallback for near-vertical branches.
-//! Cycle edges (rings) and every other component contribute no bones; their
-//! surface stays rigid under skinning.
+//! One bone tree per connected object. An animated object position adds a
+//! translation joint above its branches, including objects with only one point.
 const std = @import("std");
 const d = @import("document.zig");
 const geometry = @import("geometry");
@@ -13,7 +8,8 @@ const m = geometry.math;
 pub const Vec3 = [3]f32;
 
 pub const Bone = struct {
-    edge: usize,
+    edge: ?usize,
+    layer: u32,
     from: u32,
     to: u32,
     from_pos: Vec3,
@@ -27,6 +23,8 @@ pub const Rig = struct {
     parents: []?u32,
     rest_local: []m.Mat4,
     rest_world: []m.Mat4,
+    motion_joints: [d.max_points]?u32,
+    motion_anchors: std.StaticBitSet(d.max_points),
 
     pub fn deinit(self: *Rig) void {
         self.a.free(self.bones);
@@ -75,162 +73,91 @@ fn branchFrame(from_pos: Vec3, to_pos: Vec3) !m.Mat4 {
     };
 }
 
+pub fn motionAnchors(doc: *const d.Document) std.StaticBitSet(d.max_points) {
+    var result = std.StaticBitSet(d.max_points).initEmpty();
+    for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
+        if (track.kind == .position) {
+            if (doc.index(track.point)) |index| result.set(index);
+        }
+    }
+    return result;
+}
 
 pub fn derive(a: std.mem.Allocator, doc: *const d.Document) !Rig {
-    if (doc.anim.data.root) |override| {
-        if (doc.index(override) == null) return error.InvalidRoot;
-    }
-    const point_count = doc.point_count;
+    if (doc.point_count == 0) return error.EmptySkeleton;
     const points = doc.pointSlice();
-    const edges = doc.edgeSlice();
-    if (point_count == 0) return error.EmptySkeleton;
-
-    // Point id → point index map; edge endpoints are arbitrary identifiers.
-    const id_index = try a.alloc(u32, point_count);
-    defer a.free(id_index);
-    for (points, 0..) |point, i| id_index[i] = point.id;
-    const indexOf = struct {
-        fn at(map: []const u32, id: u32) ?usize {
-            for (map, 0..) |candidate, i| if (candidate == id) return i;
-            return null;
-        }
-    }.at;
-
-    // Component labeling by BFS over points (lowest-index point first).
-    const component = try a.alloc(usize, point_count);
-    defer a.free(component);
-    const queue = try a.alloc(usize, point_count);
-    defer a.free(queue);
-    @memset(component, std.math.maxInt(usize));
-    var sizes: std.ArrayList(usize) = .empty;
-    defer sizes.deinit(a);
-    var tails: std.ArrayList(usize) = .empty;
-    defer tails.deinit(a);
-    var queue_tail: usize = 0;
-    for (0..point_count) |seed| {
-        if (component[seed] != std.math.maxInt(usize)) continue;
-        const id = sizes.items.len;
-        try sizes.append(a, 0);
-        var head = queue_tail;
-        var tail = queue_tail;
-        queue[tail] = seed;
-        tail += 1;
-        component[seed] = id;
-        while (head < tail) {
-            const at = queue[head];
-            head += 1;
-            sizes.items[id] += 1;
-            for (edges) |edge| {
-                const neighbor: ?usize = if (edge.a == points[at].id)
-                    indexOf(id_index, edge.b)
-                else if (edge.b == points[at].id)
-                    indexOf(id_index, edge.a)
-                else
-                    null;
-                if (neighbor) |o| {
-                    if (component[o] == std.math.maxInt(usize)) {
-                        component[o] = id;
-                        queue[tail] = o;
-                        tail += 1;
-                    }
-                }
-            }
-        }
-        try tails.append(a, tail);
-        queue_tail = tail;
-    }
-    // The skeleton component: the override's if present, else the largest
-    // (earliest discovery breaks ties).
-    var chosen: usize = 0;
-    if (doc.anim.data.root) |override| {
-        chosen = component[indexOf(id_index, override).?];
-    } else {
-        for (sizes.items, 0..) |size, i| {
-            if (size > sizes.items[chosen]) chosen = i;
-        }
-    }
-
-    // Root: the override or the lowest-index point of the component.
-    var root_index: usize = std.math.maxInt(usize);
-    if (doc.anim.data.root) |override| {
-        root_index = indexOf(id_index, override).?;
-    } else {
-        for (0..point_count) |pi| {
-            if (component[pi] == chosen and (root_index == std.math.maxInt(usize) or pi < root_index)) root_index = pi;
-        }
-    }
-    if (root_index == std.math.maxInt(usize)) return error.EmptySkeleton;
-
-    // Seed the tree BFS with the root's position inside its own component run.
-    const bone_from = try a.alloc(?u32, point_count); // point index → bone ending there
-    defer a.free(bone_from);
-    @memset(bone_from, null);
-    const pending = try a.alloc(usize, point_count);
-    defer a.free(pending);
-    var queue_pos: usize = 0;
-    for (queue[0..tails.items[chosen]], 0..) |point_index, i| {
-        if (point_index == root_index) {
-            queue_pos = i;
-            break;
-        }
-    }
-    pending[0] = queue[queue_pos];
-    var head: usize = 0;
-    var tail: usize = 1;
-    component[root_index] = std.math.maxInt(usize); // visited-for-tree marker
+    const roots = doc.objectRoots();
+    const override = if (doc.anim.data.root) |id| doc.index(id) orelse return error.InvalidRoot else null;
+    const motion = motionAnchors(doc);
+    var motion_joints: [d.max_points]?u32 = @splat(null);
+    var sizes: [d.max_points]usize = @splat(0);
+    for (roots[0..points.len]) |root| sizes[doc.index(root).?] += 1;
+    var primary: usize = 0;
+    for (sizes[0..points.len], 0..) |size, i| if (size > sizes[primary]) {
+        primary = i;
+    };
 
     var bones: std.ArrayList(Bone) = .empty;
     defer bones.deinit(a);
     var parents: std.ArrayList(?u32) = .empty;
     defer parents.deinit(a);
-    while (head < tail) {
-        const at = pending[head];
-        head += 1;
-        for (edges, 0..) |edge, ei| {
-            const neighbor: ?usize = if (edge.a == points[at].id)
-                indexOf(id_index, edge.b)
-            else if (edge.b == points[at].id)
-                indexOf(id_index, edge.a)
-            else
-                null;
-            const o = neighbor orelse continue;
-            if (component[o] != chosen) continue; // other component or already tree-visited
-            component[o] = std.math.maxInt(usize);
-            pending[tail] = o;
-            tail += 1;
-            try bones.append(a, .{
-                .edge = ei,
-                .from = points[at].id,
-                .to = points[o].id,
-                .from_pos = points[at].position,
-                .to_pos = points[o].position,
-            });
-            try parents.append(a, bone_from[at]);
-            bone_from[o] = @intCast(bones.items.len - 1);
+    var ending: [d.max_points]?u32 = @splat(null);
+    var visited = std.StaticBitSet(d.max_points).initEmpty();
+    var queue: [d.max_points]usize = undefined;
+    for (points, 0..) |root, i| {
+        if (root.id != roots[i]) continue;
+        const seed = if (override != null and roots[override.?] == root.id) override.? else i;
+        var anchors = motion.iterator(.{});
+        while (anchors.next()) |index| {
+            if (roots[index] != root.id) continue;
+            if (motion_joints[i] != null) return error.ConflictingObjectAnimation;
+            motion_joints[i] = @intCast(bones.items.len);
+            const anchor = points[index];
+            try bones.append(a, .{ .edge = null, .layer = root.id, .from = anchor.id, .to = anchor.id, .from_pos = anchor.position, .to_pos = anchor.position });
+            try parents.append(a, null);
+        }
+        ending[seed] = motion_joints[i];
+        queue[0] = seed;
+        visited.set(seed);
+        var head: usize = 0;
+        var tail: usize = 1;
+        while (head < tail) : (head += 1) {
+            const at = queue[head];
+            for (doc.edgeSlice(), 0..) |edge, index| {
+                const neighbor = if (edge.a == points[at].id) edge.b else if (edge.b == points[at].id) edge.a else continue;
+                const to = doc.index(neighbor) orelse return error.InvalidEdge;
+                if (visited.isSet(to)) continue;
+                visited.set(to);
+                queue[tail] = to;
+                tail += 1;
+                ending[to] = @intCast(bones.items.len);
+                try bones.append(a, .{ .edge = index, .layer = root.id, .from = points[at].id, .to = neighbor, .from_pos = points[at].position, .to_pos = points[to].position });
+                try parents.append(a, ending[at]);
+            }
         }
     }
 
-    // Rest frames: every bone carries its branch frame; children compose
-    // into their parent's frame, the root bone's world frame is its local.
-    const count = bones.items.len;
-    var out: Rig = .{
-        .a = a,
-        .root_point = points[root_index].id,
-        .bones = try a.dupe(Bone, bones.items),
-        .parents = try a.dupe(?u32, parents.items),
-        .rest_local = try a.alloc(m.Mat4, count),
-        .rest_world = try a.alloc(m.Mat4, count),
-    };
-    errdefer out.deinit();
-    for (out.bones, 0..) |bone, i| {
-        const world = try branchFrame(bone.from_pos, bone.to_pos);
-        out.rest_world[i] = world;
-        out.rest_local[i] = if (out.parents[i]) |p|
-            m.mul(try m.inverse(out.rest_world[p]), world)
-        else
-            world;
+    const world = try a.alloc(m.Mat4, bones.items.len);
+    errdefer a.free(world);
+    const local = try a.alloc(m.Mat4, bones.items.len);
+    errdefer a.free(local);
+    for (bones.items, parents.items, 0..) |bone, parent, i| {
+        world[i] = if (bone.edge == null) try m.translation(bone.from_pos) else try branchFrame(bone.from_pos, bone.to_pos);
+        local[i] = if (parent) |at| m.mul(try m.inverse(world[at]), world[i]) else world[i];
     }
-    return out;
+    const owned_bones = try bones.toOwnedSlice(a);
+    errdefer a.free(owned_bones);
+    const owned_parents = try parents.toOwnedSlice(a);
+    return .{
+        .a = a,
+        .root_point = points[override orelse primary].id,
+        .bones = owned_bones,
+        .parents = owned_parents,
+        .rest_local = local,
+        .rest_world = world,
+        .motion_joints = motion_joints,
+        .motion_anchors = motion,
+    };
 }
 
 test "derivation is deterministic and parents chains along the figure spine" {
@@ -265,7 +192,7 @@ test "a cycle contributes its spanning tree only" {
     for (rig.bones) |bone| try std.testing.expect(bone.edge != 2);
 }
 
-test "two components pick the largest, and an override selects its own" {
+test "two components keep both bone trees and the override chooses the primary root" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false };
     // Small component (2 points).
@@ -280,12 +207,12 @@ test "two components pick the largest, and an override selects its own" {
     try doc.connect(l2, l3);
     var r = try derive(a, &doc);
     defer r.deinit();
-    try std.testing.expectEqual(@as(usize, 2), r.boneCount());
+    try std.testing.expectEqual(@as(usize, 3), r.boneCount());
     try std.testing.expectEqual(l1, r.root_point);
     doc.anim.data.root = s1;
     var r2 = try derive(a, &doc);
     defer r2.deinit();
-    try std.testing.expectEqual(@as(usize, 1), r2.boneCount());
+    try std.testing.expectEqual(@as(usize, 3), r2.boneCount());
     try std.testing.expectEqual(s1, r2.root_point);
     doc.anim.data.root = 999;
     try std.testing.expectError(error.InvalidRoot, derive(a, &doc));

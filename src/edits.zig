@@ -26,6 +26,8 @@ pub const Edit = union(enum) {
     },
     set_frame_rate: struct { fps: u32 },
     set_loop: struct { loop: ?anim.Loop },
+    set_export_range: struct { range: ?anim.Loop },
+    set_position_key: struct { point: u32, frame: u32, position: Vec3 },
     set_animation_root: struct { root: ?u32 },
     set_bend_key: struct { edge: [2]u32, frame: u32, radians: [3]f32 },
     remove_bend_key: struct { edge: [2]u32, frame: u32 },
@@ -75,6 +77,11 @@ pub const Edit = union(enum) {
             .set_loop => |op| {
                 doc.anim.data.clock.loop = op.loop;
                 doc.anim.data.fixup();
+            },
+            .set_export_range => |op| doc.anim.data.export_range = op.range,
+            .set_position_key => |op| {
+                const anchor = doc.motionAnchor(op.point) orelse return error.InvalidSelection;
+                try doc.anim.data.setPositionKey(anchor, op.frame, op.position);
             },
             .set_animation_root => |op| {
                 if (op.root) |root| if (doc.index(root) == null) return error.InvalidSelection;
@@ -128,7 +135,7 @@ pub const Edit = union(enum) {
 /// explicit operation batches.
 pub fn animationOnly(operations: []const Edit) bool {
     for (operations) |op| switch (op) {
-        .set_frame_rate, .set_loop, .set_animation_root, .set_bend_key, .remove_bend_key, .capture_shape, .delete_shape, .set_weight_key, .remove_weight_key => {},
+        .set_frame_rate, .set_loop, .set_export_range, .set_position_key, .set_animation_root, .set_bend_key, .remove_bend_key, .capture_shape, .delete_shape, .set_weight_key, .remove_weight_key => {},
         else => return false,
     };
     return true;

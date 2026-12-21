@@ -91,16 +91,16 @@ pub fn shapeDigest(target: *const ShapeTarget) u64 {
     for (target.points[0..target.point_count]) |p| {
         hasher.update(memBytes(&p.id));
         for (p.position) |v| hasher.update(memBytes(&v));
-        hasher.update(&.{ @intFromBool(p.mirror != null) });
+        hasher.update(&.{@intFromBool(p.mirror != null)});
         if (p.mirror) |value| hasher.update(memBytes(&value));
-        hasher.update(&.{ @intFromBool(p.width != null) });
+        hasher.update(&.{@intFromBool(p.width != null)});
         if (p.width) |value| hasher.update(memBytes(&value));
-        hasher.update(&.{ @intFromBool(p.depth != null) });
+        hasher.update(&.{@intFromBool(p.depth != null)});
         if (p.depth) |value| hasher.update(memBytes(&value));
         hasher.update(memBytes(&p.radius));
         hasher.update(&.{@intFromBool(p.negative)});
         for (p.color) |v| hasher.update(memBytes(&v));
-        hasher.update(&.{ @intFromBool(p.blend != null) });
+        hasher.update(&.{@intFromBool(p.blend != null)});
         if (p.blend) |value| hasher.update(memBytes(&value));
     }
     for (target.edges[0..target.edge_count]) |e| {
@@ -109,7 +109,7 @@ pub fn shapeDigest(target: *const ShapeTarget) u64 {
         hasher.update(memBytes(&e.width_scale));
         hasher.update(memBytes(&e.depth_scale));
         hasher.update(&.{@intFromBool(e.negative)});
-        hasher.update(&.{ @intFromBool(e.blend != null) });
+        hasher.update(&.{@intFromBool(e.blend != null)});
         if (e.blend) |value| hasher.update(memBytes(&value));
     }
     return hasher.final();
@@ -120,13 +120,13 @@ fn memBytes(value: anytype) []const u8 {
 }
 
 const LoopDisk = struct { first: u32 = 1, last: u32 = 1 };
-const TrackKindDisk = enum { bend, weight };
+const TrackKindDisk = enum { bend, weight, position };
 const InterpDisk = enum { step, linear, cubic };
 const TargetDisk = struct { points: []const Point = &.{}, edges: []const Edge = &.{} };
 const ShapeDisk = struct { name: []const u8 = "", digest: []const u8 = "", target: TargetDisk = .{} };
-const KeyDisk = struct { frame: u32 = 0, radians: ?[3]f32 = null, weight: ?f32 = null };
-const TrackDisk = struct { kind: TrackKindDisk = .bend, edge: [2]u32 = .{ 0, 0 }, shape: []const u8 = "", interp: InterpDisk = .linear, keys: []const KeyDisk = &.{} };
-const AnimDisk = struct { fps: u32 = 30, loop: ?LoopDisk = null, root: ?u32 = null, shapes: []const ShapeDisk = &.{}, tracks: []const TrackDisk = &.{} };
+const KeyDisk = struct { frame: u32 = 0, radians: ?[3]f32 = null, weight: ?f32 = null, position: ?Vec3 = null };
+const TrackDisk = struct { kind: TrackKindDisk = .bend, edge: [2]u32 = .{ 0, 0 }, shape: []const u8 = "", point: ?u32 = null, interp: InterpDisk = .linear, keys: []const KeyDisk = &.{} };
+const AnimDisk = struct { fps: u32 = 30, loop: ?LoopDisk = null, export_range: ?LoopDisk = null, root: ?u32 = null, shapes: []const ShapeDisk = &.{}, tracks: []const TrackDisk = &.{} };
 
 const AnimDiskOwned = struct {
     disk: AnimDisk,
@@ -265,6 +265,41 @@ pub const Document = struct {
         }
         return selected;
     }
+    /// Assign the oldest point ID to each connected object.
+    pub fn objectRoots(self: *const Document) [max_points]u32 {
+        var parent: [max_points]usize = undefined;
+        for (0..self.point_count) |i| parent[i] = i;
+        for (self.edgeSlice()) |edge| {
+            var a = self.index(edge.a) orelse continue;
+            var b = self.index(edge.b) orelse continue;
+            while (parent[a] != a) a = parent[a];
+            while (parent[b] != b) b = parent[b];
+            if (self.points[a].id < self.points[b].id) {
+                parent[b] = a;
+            } else {
+                parent[a] = b;
+            }
+        }
+        var roots: [max_points]u32 = @splat(0);
+        for (0..self.point_count) |i| {
+            var root = i;
+            while (parent[root] != root) root = parent[root];
+            roots[i] = self.points[root].id;
+        }
+        return roots;
+    }
+
+    pub fn motionAnchor(self: *const Document, point: u32) ?u32 {
+        const index_of_point = self.index(point) orelse return null;
+        const roots = self.objectRoots();
+        const root = roots[index_of_point];
+        for (self.anim.data.tracks[0..self.anim.data.track_count]) |track| {
+            if (track.kind != .position) continue;
+            if (self.index(track.point)) |i| if (roots[i] == root) return track.point;
+        }
+        return root;
+    }
+
     pub fn translateObject(self: *Document, id: u32, delta: Vec3) !void {
         const selected = try self.connectedPoints(id);
         var next = self.*;
@@ -628,6 +663,7 @@ pub const Document = struct {
             const keep = switch (track.kind) {
                 .bend => self.edgeBetween(track.edge[0], track.edge[1]) != null,
                 .weight => track.shape < self.anim.shape_count,
+                .position => self.index(track.point) != null,
             };
             if (keep) {
                 self.anim.data.tracks[n] = track;
@@ -700,9 +736,17 @@ pub const Document = struct {
     fn validateAnimation(self: *const Document) !void {
         try anim.validate(&self.anim.data, self.anim.shape_count);
         if (self.anim.data.root) |root| if (self.index(root) == null) return error.InvalidRoot;
+        const roots = self.objectRoots();
+        var motion_roots: [max_points]bool = @splat(false);
         for (self.anim.data.tracks[0..self.anim.data.track_count]) |*track| switch (track.kind) {
             .bend => if (self.edgeBetween(track.edge[0], track.edge[1]) == null) return error.InvalidTrack,
             .weight => {},
+            .position => {
+                const point = self.index(track.point) orelse return error.InvalidTrack;
+                const root = self.index(roots[point]).?;
+                if (motion_roots[root]) return error.ConflictingObjectAnimation;
+                motion_roots[root] = true;
+            },
         };
         for (self.anim.shapes[0..self.anim.shape_count]) |*shape| {
             if (shape.name_len == 0 or shape.name_len > max_shape_name) return error.InvalidAnimation;
@@ -792,7 +836,7 @@ pub const Document = struct {
     /// is exactly the default, so static models keep their clean file diffs.
     fn animDiskOwned(self: *const Document, a: std.mem.Allocator) !?AnimDiskOwned {
         const state = &self.anim;
-        if (state.data.track_count == 0 and state.shape_count == 0 and state.data.root == null and state.data.clock.fps == 30 and state.data.clock.loop == null) return null;
+        if (state.data.track_count == 0 and state.shape_count == 0 and state.data.root == null and state.data.clock.fps == 30 and state.data.clock.loop == null and state.data.export_range == null) return null;
         var owned: AnimDiskOwned = .{ .disk = .{}, .shapes = &.{}, .keys = &.{}, .digests = &.{} };
         errdefer freeAnimDiskOwned(a, &owned);
         owned.digests = try a.alloc(u8, 16 * state.shape_count);
@@ -812,7 +856,15 @@ pub const Document = struct {
         var used: usize = 0;
         for (tracks, 0..) |*td, i| {
             const track = &state.data.tracks[i];
-            td.* = .{ .kind = switch (track.kind) { .bend => .bend, .weight => .weight }, .edge = track.edge, .interp = switch (track.interp) { .step => .step, .linear => .linear, .cubic => .cubic } };
+            td.* = .{ .kind = switch (track.kind) {
+                .bend => .bend,
+                .weight => .weight,
+                .position => .position,
+            }, .edge = track.edge, .interp = switch (track.interp) {
+                .step => .step,
+                .linear => .linear,
+                .cubic => .cubic,
+            } };
             const start = used;
             used += track.key_count;
             td.keys = keys[start..used];
@@ -821,14 +873,17 @@ pub const Document = struct {
                 switch (key.value) {
                     .bend => |r| keys[start + k].radians = r,
                     .weight => |w| keys[start + k].weight = w,
+                    .position => |position| keys[start + k].position = position,
                 }
             }
             if (track.kind == .weight) td.shape = state.shapes[track.shape].name[0..state.shapes[track.shape].name_len];
+            if (track.kind == .position) td.point = track.point;
         }
         owned.disk.tracks = tracks;
         owned.disk.fps = state.data.clock.fps;
         owned.disk.root = state.data.root;
         if (state.data.clock.loop) |l| owned.disk.loop = .{ .first = l.first, .last = l.last };
+        if (state.data.export_range) |r| owned.disk.export_range = .{ .first = r.first, .last = r.last };
         return owned;
     }
 
@@ -838,6 +893,7 @@ pub const Document = struct {
         data.clock.fps = disk.fps;
         data.clock.loop = if (disk.loop) |l| anim.Loop{ .first = l.first, .last = l.last } else null;
         data.root = disk.root;
+        if (disk.export_range) |r| data.export_range = .{ .first = r.first, .last = r.last };
         if (disk.shapes.len > max_shapes) return error.InvalidAnimation;
         for (disk.shapes, 0..) |sd, i| {
             if (sd.name.len == 0 or sd.name.len > max_shape_name) return error.InvalidAnimation;
@@ -860,16 +916,22 @@ pub const Document = struct {
         if (disk.tracks.len > anim.max_tracks) return error.InvalidAnimation;
         for (disk.tracks, 0..) |td, i| {
             var track = switch (td.kind) {
+                .position => anim.Track{ .kind = .position, .point = td.point orelse return error.InvalidTrack },
                 .bend => anim.Track.bendTrack(td.edge),
                 .weight => blk: {
                     const shape_at = self.anim.shapeIndex(td.shape) orelse return error.InvalidAnimation;
                     break :blk anim.Track.weightTrack(shape_at);
                 },
             };
-            track.interp = switch (td.interp) { .step => .step, .linear => .linear, .cubic => .cubic };
+            track.interp = switch (td.interp) {
+                .step => .step,
+                .linear => .linear,
+                .cubic => .cubic,
+            };
             for (td.keys) |key| {
-                const value: anim.Value = if (key.radians) |r| .{ .bend = r } else if (key.weight) |w| .{ .weight = w } else return error.InvalidAnimation;
-                if (key.radians != null and key.weight != null) return error.InvalidAnimation;
+                const fields = @as(u8, @intFromBool(key.radians != null)) + @as(u8, @intFromBool(key.weight != null)) + @as(u8, @intFromBool(key.position != null));
+                if (fields != 1) return error.InvalidAnimation;
+                const value: anim.Value = if (key.radians) |r| .{ .bend = r } else if (key.weight) |w| .{ .weight = w } else .{ .position = key.position.? };
                 try track.setKey(.{ .frame = key.frame, .value = value });
             }
             self.anim.data.tracks[i] = track;

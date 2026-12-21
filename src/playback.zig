@@ -73,6 +73,8 @@ pub const Pose = struct {
     a: std.mem.Allocator,
     positions: []Vec3,
     normals: []Vec3,
+    controls: [d.max_points]Vec3 = undefined,
+    bone_world: [d.max_points]m.Mat4 = undefined,
 
     pub fn deinit(self: *Pose) void {
         self.a.free(self.positions);
@@ -122,18 +124,34 @@ pub fn poseInto(
     defer a.free(deltas);
     @memset(deltas, m.identity);
     for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
-        if (track.kind != .bend or track.key_count == 0) continue;
-        const bone = boneForEdge(rig, track.edge) orelse continue;
-        const sampled = track.sampleBend(time) catch continue;
-        deltas[bone] = try eulerDelta(.{
-            @as(f64, sampled[0]),
-            @as(f64, sampled[1]),
-            @as(f64, sampled[2]),
-        });
+        if (track.key_count == 0) continue;
+        switch (track.kind) {
+            .bend => {
+                const bone = boneForEdge(rig, track.edge) orelse continue;
+                const sampled = try track.sampleBend(time);
+                deltas[bone] = try eulerDelta(.{ sampled[0], sampled[1], sampled[2] });
+            },
+            .position => for (rig.bones, 0..) |bone, i| {
+                if (bone.edge != null or bone.from != track.point) continue;
+                deltas[i] = try m.translation(try track.samplePosition(time));
+                break;
+            },
+            .weight => {},
+        }
     }
     const palette = try geometry.deform.evaluatePalette(a, rig.parents, rig.rest_local, deltas);
     defer palette.deinit(a);
     const pose_val = &out.*.?;
+    for (doc.pointSlice(), 0..) |point, i| pose_val.controls[i] = point.position;
+    for (rig.bones, palette.posed_world, 0..) |bone, world, i| {
+        pose_val.bone_world[i] = world;
+        pose_val.controls[doc.index(bone.from).?] = try m.point(world, .{ 0, 0, 0 });
+        if (bone.edge != null) {
+            const extent = s.sub(bone.to_pos, bone.from_pos);
+            const length = @sqrt(s.dot(extent, extent));
+            pose_val.controls[doc.index(bone.to).?] = try m.point(world, .{ length, 0, 0 });
+        }
+    }
     const input: []const Vec3 = blk: {
         if (layers.len == 0) break :blk mesh.positions;
         if (composed.len != mesh.positions.len) {
@@ -283,7 +301,7 @@ pub const Player = struct {
     }
 
     fn ensureRig(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, geometry_revision: u64) !void {
-        if (self.rig != null and self.geometry_revision == geometry_revision and self.rig_root == doc.anim.data.root) return;
+        if (self.rig != null and self.geometry_revision == geometry_revision and self.rig_root == doc.anim.data.root and self.rig.?.motion_anchors.eql(rig_mod.motionAnchors(doc))) return;
         self.dropRig();
         self.dropPosed();
         self.rig = try rig_mod.derive(self.a, doc);
@@ -296,20 +314,22 @@ pub const Player = struct {
     }
 
     fn weightsAuto(a: std.mem.Allocator, mesh: *const s.Mesh, rig: *const rig_mod.Rig, doc: *const d.Document) ![]geometry.Influence {
-        return @import("rig_weights.zig").auto(a, mesh.positions, rig, doc);
+        return @import("rig_weights.zig").auto(a, mesh, rig, doc);
     }
 
     /// Recompute (or reuse) the pose for the current clock time. Cache hits
     /// require the same revisions and the same continuous frame time.
     /// Returns null when nothing is keyed: the caller shows the base mesh.
     pub fn poseAt(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, geometry_revision: u64, animation_revision: u64, seconds: f64) !?*const Pose {
+        return self.poseFrame(doc, mesh, geometry_revision, animation_revision, try doc.anim.data.clock.trackTime(seconds));
+    }
+
+    pub fn poseFrame(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, geometry_revision: u64, animation_revision: u64, time: f64) !?*const Pose {
         if (doc.anim.data.track_count == 0) {
             self.dropPosed();
             return null;
         }
         try self.ensureRig(doc, mesh, geometry_revision);
-        const clock = doc.anim.data.clock;
-        const time = try clock.trackTime(seconds);
         if (self.posed == null or self.pose_time != time or self.animation_revision != animation_revision or self.geometry_revision != geometry_revision) {
             const layers = try self.layersFor(doc, mesh, time);
             defer self.a.free(layers);
@@ -374,7 +394,7 @@ test "rest pose is the generated mesh exactly" {
     defer mesh.deinit(a);
     var rig = try rig_mod.derive(a, &doc);
     defer rig.deinit();
-    const weights = try @import("rig_weights.zig").auto(a, mesh.positions, &rig, &doc);
+    const weights = try @import("rig_weights.zig").auto(a, &mesh, &rig, &doc);
     defer a.free(weights);
     var result = try pose(a, &doc, &mesh, &rig, weights, 12);
     defer result.deinit();
@@ -396,7 +416,7 @@ test "a single bone bends rigidly about its branch's parent-side joint" {
     defer mesh.deinit(a);
     var rig = try rig_mod.derive(a, &doc);
     defer rig.deinit();
-    const weights = try @import("rig_weights.zig").auto(a, mesh.positions, &rig, &doc);
+    const weights = try @import("rig_weights.zig").auto(a, &mesh, &rig, &doc);
     defer a.free(weights);
     _ = try doc.anim.data.setBendKey(.{ base, tip }, 1, .{ 0, 0, 0 });
     _ = try doc.anim.data.setBendKey(.{ base, tip }, 2, .{ 0, std.math.pi / 2.0, 0 });
@@ -433,7 +453,7 @@ test "a chain bend moves grandchildren with the parent about the same pivot" {
     var rig = try rig_mod.derive(a, &doc);
     defer rig.deinit();
     try std.testing.expectEqual(@as(usize, 2), rig.boneCount());
-    const weights = try @import("rig_weights.zig").auto(a, mesh.positions, &rig, &doc);
+    const weights = try @import("rig_weights.zig").auto(a, &mesh, &rig, &doc);
     defer a.free(weights);
     _ = try doc.anim.data.setBendKey(.{ a1, b1 }, 1, .{ 0, standardBend(), 0 });
     var result = try pose(a, &doc, &mesh, &rig, weights, 1.0);

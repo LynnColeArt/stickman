@@ -19,6 +19,16 @@ pub const Panel = struct {
     bend_entries: [3]?*c.GtkWidget = @splat(null),
     weight_entry: ?*c.GtkWidget = null,
     loop_toggle: ?*c.GtkWidget = null,
+    play_button: ?*c.GtkWidget = null,
+    play_icon: ?*c.GtkWidget = null,
+    start_entry: ?*c.GtkWidget = null,
+    end_entry: ?*c.GtkWidget = null,
+    row_adjustment: ?*anyopaque = null,
+    time_adjustment: ?*anyopaque = null,
+    rest_toggle: ?*c.GtkWidget = null,
+    first_row: usize = 0,
+    selected_layer: ?u32 = null,
+    rest_edit: bool = false,
     scroll_frame: u32 = 1,
     selected_row: ?usize = null,
     playhead: u32 = 1,
@@ -27,94 +37,251 @@ pub const Panel = struct {
 };
 
 const DragKey = struct { row: usize, from: u32 };
+const visible_rows = 5;
+const DisplayRow = struct { layer: ?u32 = null, track: ?usize = null, object: bool = false };
 
 /// Seconds mapping to a one-based display frame under the current fps.
 pub fn secondsForFrame(frame: u32, fps: u32) f64 {
     return @as(f64, @floatFromInt(frame - 1)) / @as(f64, @floatFromInt(@max(1, fps)));
 }
 
-pub fn createPanel() void {
-    const content = ui.page("Animation");
+pub fn createPanel(root: ?*c.GtkWidget) void {
+    const content = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 4);
+    c.gtk_container_set_border_width(content, 6);
+    ui.pack(root, content, false);
     const transport = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 6);
     ui.pack(content, transport, false);
-    _ = ui.button(transport, "Play / Pause", &playToggled);
+    const play = c.gtk_button_new();
+    const play_icon = c.gtk_image_new_from_icon_name("media-playback-start-symbolic", c.GTK_ICON_SIZE_BUTTON);
+    c.gtk_container_add(play, play_icon);
+    c.gtk_widget_set_size_request(play, 44, -1);
+    signal(play, "clicked", &playToggled);
+    ui.pack(transport, play, false);
     _ = ui.button(transport, "Stop", &stopClicked);
-    _ = ui.button(transport, "Key row", &addKeyClicked);
-    _ = ui.button(transport, "Delete key", &deleteKeyClicked);
-    const options = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8);
-    ui.pack(content, options, false);
-    const fps_label = ui.label("Frames per second");
-    ui.pack(options, fps_label, false);
-    const entry = c.gtk_entry_new();
-    c.gtk_entry_set_max_width_chars(entry, 5);
-    c.gtk_entry_set_width_chars(entry, 5);
-    c.gtk_entry_set_text(entry, "30");
-    c.gtk_widget_set_tooltip_text(entry, "Frames per second — Enter applies");
-    signal(entry, "activate", &fpsChanged);
-    ui.pack(options, entry, false);
-    const loop_toggle = c.gtk_check_button_new_with_label("Loop");
-    ui.pack(options, loop_toggle, false);
-    signal(loop_toggle, "toggled", &loopToggled);
-
-    const frame_row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 6);
-    ui.pack(content, frame_row, false);
-    ui.pack(frame_row, ui.label("Frame"), false);
-    const frame_entry = numberEntry(frame_row, "1", "Frame number — Enter to seek");
+    ui.pack(transport, ui.label("Frame"), false);
+    const frame_entry = numberEntry(transport, "1", "Frame number · Enter to seek");
     signal(frame_entry, "activate", &frameChanged);
-    _ = ui.button(frame_row, "Go", &goClicked);
+    _ = ui.button(transport, "Go", &goClicked);
+    ui.pack(transport, ui.label("FPS"), false);
+    const fps = numberEntry(transport, "30", "Frames per second · Enter to apply");
+    signal(fps, "activate", &fpsChanged);
+    const loop_toggle = c.gtk_check_button_new_with_label("Loop playback");
+    ui.pack(transport, loop_toggle, false);
+    signal(loop_toggle, "toggled", &loopToggled);
+    _ = ui.button(transport, "Add object layer", &ui.addClicked);
+    const rest = c.gtk_check_button_new_with_label("Edit rest");
+    c.gtk_widget_set_tooltip_text(rest, "Edit the base figure instead of recording pose keys");
+    ui.pack(transport, rest, false);
+    signal(rest, "toggled", &restToggled);
+    ui.pack(transport, c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0), true);
+    ui.pack(transport, ui.label("Export frames"), false);
+    const start_entry = numberEntry(transport, "1", "First exported frame");
+    const end_entry = numberEntry(transport, "1", "Last exported frame");
+    signal(start_entry, "activate", &rangeEntered);
+    signal(end_entry, "activate", &rangeEntered);
+    _ = ui.button(transport, "All", &clearExportRange);
 
-    ui.heading(content, "Bend — local XYZ degrees");
-    const bend_row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 4);
-    ui.pack(content, bend_row, false);
+    const keys = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 5);
+    ui.pack(content, keys, false);
+    _ = ui.button(keys, "Set key", &addKeyClicked);
+    _ = ui.button(keys, "Delete key", &deleteKeyClicked);
+    ui.pack(keys, ui.label("Bend °"), false);
     var bend_entries: [3]?*c.GtkWidget = undefined;
     for ([_][*:0]const u8{ "X", "Y", "Z" }, 0..) |axis, i| {
-        ui.pack(bend_row, ui.label(axis), false);
-        bend_entries[i] = numberEntry(bend_row, "0", "Bend angle in degrees");
+        ui.pack(keys, ui.label(axis), false);
+        bend_entries[i] = numberEntry(keys, "0", "Local branch bend in degrees");
     }
-    _ = ui.button(content, "Key selected branch", &keyBranchClicked);
-
-    const weight_row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 6);
-    ui.pack(content, weight_row, false);
-    ui.pack(weight_row, ui.label("Shape weight (0–1)"), false);
-    const weight_entry = numberEntry(weight_row, "0", "Weight for selected shape row");
-
-    const shapes_row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 6);
-    ui.pack(content, shapes_row, false);
+    _ = ui.button(keys, "Key branch", &keyBranchClicked);
+    ui.pack(keys, ui.label("Weight"), false);
+    const weight_entry = numberEntry(keys, "0", "Weight for selected shape row");
     const name_entry = c.gtk_entry_new();
-    c.gtk_entry_set_max_width_chars(name_entry, 20);
-    c.gtk_entry_set_width_chars(name_entry, 20);
-    c.gtk_widget_set_tooltip_text(name_entry, "Shape name for Capture");
-    ui.pack(shapes_row, name_entry, false);
-    _ = ui.button(shapes_row, "Capture shape", &captureClicked);
-    _ = ui.button(shapes_row, "Delete shape", &deleteShapeClicked);
-    ui.heading(content, "Timeline — drag the ruler or a key; orange handles set the loop");
+    c.gtk_entry_set_width_chars(name_entry, 10);
+    c.gtk_widget_set_tooltip_text(name_entry, "Name for the captured shape");
+    ui.pack(keys, name_entry, false);
+    _ = ui.button(keys, "Capture shape", &captureClicked);
+    _ = ui.button(keys, "Delete shape", &deleteShapeClicked);
+    ui.pack(keys, c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0), true);
+    _ = ui.button(keys, "‹", &pageLeft);
+    _ = ui.button(keys, "›", &pageRight);
 
-    const scroll = c.gtk_scrolled_window_new(null, null);
-    c.gtk_scrolled_window_set_policy(scroll, c.GTK_POLICY_AUTOMATIC, c.GTK_POLICY_AUTOMATIC);
+    const grid_row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0);
+    ui.pack(content, grid_row, false);
     const strip = c.gtk_drawing_area_new();
-    c.gtk_widget_set_size_request(strip, 300, @intCast(timeline.trackHeight(1) + timeline.range_height + 2));
-    c.gtk_widget_add_events(strip, c.GDK_BUTTON_PRESS_MASK | c.GDK_BUTTON_RELEASE_MASK | c.GDK_POINTER_MOTION_MASK);
+    c.gtk_widget_set_can_focus(strip, 1);
+    c.gtk_widget_set_size_request(strip, 300, timeline.trackHeight(visible_rows) + timeline.range_height + 2);
+    c.gtk_widget_add_events(strip, c.GDK_BUTTON_PRESS_MASK | c.GDK_BUTTON_RELEASE_MASK | c.GDK_POINTER_MOTION_MASK | c.GDK_SCROLL_MASK | c.GDK_SMOOTH_SCROLL_MASK);
     signal(strip, "draw", &drawStrip);
     signal(strip, "button-press-event", &stripPress);
     signal(strip, "button-release-event", &stripRelease);
     signal(strip, "motion-notify-event", &stripMotion);
-    c.gtk_container_add(scroll, strip);
-    ui.pack(content, scroll, true);
+    signal(strip, "scroll-event", &stripScroll);
+    ui.pack(grid_row, strip, true);
+    const row_adjustment = c.gtk_adjustment_new(0, 0, visible_rows, 1, visible_rows, visible_rows);
+    const scrollbar = c.gtk_scrollbar_new(c.GTK_ORIENTATION_VERTICAL, row_adjustment);
+    signal(row_adjustment, "value-changed", &scrollRows);
+    ui.pack(grid_row, scrollbar, false);
+    const time_adjustment = c.gtk_adjustment_new(1, 1, 121, 1, 30, 30);
+    const time_scrollbar = c.gtk_scrollbar_new(c.GTK_ORIENTATION_HORIZONTAL, time_adjustment);
+    signal(time_adjustment, "value-changed", &scrollTime);
+    ui.pack(content, time_scrollbar, false);
 
-    ui.app.panel = .{ .strip = strip, .box = content, .fps_entry = entry, .name_entry = name_entry, .frame_entry = frame_entry, .bend_entries = bend_entries, .weight_entry = weight_entry, .loop_toggle = loop_toggle };
+    ui.app.panel = .{
+        .strip = strip,
+        .box = content,
+        .fps_entry = fps,
+        .name_entry = name_entry,
+        .frame_entry = frame_entry,
+        .bend_entries = bend_entries,
+        .weight_entry = weight_entry,
+        .loop_toggle = loop_toggle,
+        .play_button = play,
+        .play_icon = play_icon,
+        .start_entry = start_entry,
+        .end_entry = end_entry,
+        .row_adjustment = row_adjustment,
+        .time_adjustment = time_adjustment,
+        .rest_toggle = rest,
+    };
+}
+
+const Rows = struct {
+    items: [core.document.max_points + anim_mod.max_tracks]DisplayRow = undefined,
+    count: usize = 0,
+
+    fn push(self: *Rows, row: DisplayRow) void {
+        self.items[self.count] = row;
+        self.count += 1;
+    }
+};
+
+fn displayRows() Rows {
+    const doc = &ui.app.doc;
+    const roots = doc.objectRoots();
+    const data = &doc.anim.data;
+    var motion: [core.document.max_points]?usize = @splat(null);
+    for (data.tracks[0..data.track_count], 0..) |*track, index| {
+        if (track.kind != .position) continue;
+        if (doc.index(track.point)) |point| motion[doc.index(roots[point]).?] = index;
+    }
+    var rows: Rows = .{};
+    for (doc.pointSlice(), 0..) |point, i| {
+        if (point.id != roots[i]) continue;
+        rows.push(.{ .layer = point.id, .track = motion[i], .object = true });
+        for (data.tracks[0..data.track_count], 0..) |*track, row| {
+            if (track.kind == .bend and roots[doc.index(track.edge[0]).?] == point.id) {
+                rows.push(.{ .layer = point.id, .track = row });
+            }
+        }
+    }
+    for (data.tracks[0..data.track_count], 0..) |*track, row| {
+        if (track.kind == .weight) rows.push(.{ .track = row });
+    }
+    return rows;
+}
+
+fn scrollRows(adjustment: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    if (ui.app.panel) |*panel| {
+        panel.first_row = @intFromFloat(c.gtk_adjustment_get_value(adjustment));
+        c.gtk_widget_queue_draw(panel.strip);
+    }
+}
+
+fn scrollTime(adjustment: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    if (ui.app.panel) |*panel| {
+        panel.scroll_frame = @intFromFloat(c.gtk_adjustment_get_value(adjustment));
+        c.gtk_widget_queue_draw(panel.strip);
+    }
+}
+
+fn syncTimeScroll() void {
+    const panel = thePanel();
+    const grid = gridFor(c.gtk_widget_get_allocated_width(panel.strip));
+    const page = grid.page();
+    const last = @max(currentRange().last, clock().end, panel.playhead);
+    const upper = @max(@as(u64, last) + page, @as(u64, panel.scroll_frame) + 2 * page);
+    c.gtk_adjustment_configure(panel.time_adjustment, @floatFromInt(panel.scroll_frame), 1, @floatFromInt(@min(upper, @as(u64, anim_mod.max_clip) + page)), 1, @floatFromInt(page), @floatFromInt(page));
+}
+
+pub fn revealPlayhead() void {
+    const panel = thePanel();
+    const grid = gridFor(c.gtk_widget_get_allocated_width(panel.strip));
+    if (panel.playhead < grid.first or panel.playhead > grid.visibleEnd()) {
+        panel.scroll_frame = panel.playhead;
+        syncTimeScroll();
+    }
+}
+
+fn scrollFrames(delta: i64) void {
+    const panel = thePanel();
+    panel.scroll_frame = @intCast(std.math.clamp(@as(i64, panel.scroll_frame) + delta, 1, anim_mod.max_clip));
+    syncTimeScroll();
+    c.gtk_widget_queue_draw(panel.strip);
+}
+
+fn pageLeft(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    scrollFrames(-@as(i64, gridFor(c.gtk_widget_get_allocated_width(thePanel().strip)).page()));
+}
+
+fn pageRight(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    scrollFrames(gridFor(c.gtk_widget_get_allocated_width(thePanel().strip)).page());
+}
+
+fn stripScroll(_: ?*c.GtkWidget, event: ?*c.GdkEventScroll, _: ?*anyopaque) callconv(.c) c.gboolean {
+    const e = event.?;
+    const x = switch (e.direction) {
+        2 => @as(f64, -1),
+        3 => 1,
+        else => e.delta_x,
+    };
+    const y = switch (e.direction) {
+        0 => @as(f64, -1),
+        1 => 1,
+        else => e.delta_y,
+    };
+    if (@abs(x) > @abs(y) or e.state & c.GDK_SHIFT_MASK != 0) {
+        const step = if (@abs(x) > @abs(y)) x else y;
+        if (step != 0) scrollFrames(if (step < 0) -3 else 3);
+    } else {
+        const adjustment = thePanel().row_adjustment;
+        c.gtk_adjustment_set_value(adjustment, c.gtk_adjustment_get_value(adjustment) + (if (y < 0) @as(f64, -1) else 1));
+    }
+    return 1;
+}
+
+pub fn updateTransport() void {
+    const panel = if (ui.app.panel) |*p| p else return;
+    const playing = player().playing;
+    c.gtk_image_set_from_icon_name(panel.play_icon, if (playing) "media-playback-pause-symbolic" else "media-playback-start-symbolic", c.GTK_ICON_SIZE_BUTTON);
+    c.gtk_widget_set_tooltip_text(panel.play_button, if (playing) "Pause (Space)" else "Play (Space)");
+    c.atk_object_set_name(c.gtk_widget_get_accessible(panel.play_button), if (playing) "Pause" else "Play");
+}
+
+pub fn exitRestEdit() void {
+    if (ui.app.panel) |*panel| {
+        if (panel.rest_edit) c.gtk_toggle_button_set_active(@ptrCast(panel.rest_toggle), 0);
+    }
+}
+
+fn restToggled(widget: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    thePanel().rest_edit = c.gtk_toggle_button_get_active(@ptrCast(widget)) != 0;
+    if (thePanel().rest_edit) {
+        ui.stopPlayback();
+        player().clearPose();
+        c.gtk_widget_queue_draw(ui.app.area);
+    } else setPlayheadFrame(thePanel().playhead);
 }
 
 fn numberEntry(row: ?*c.GtkWidget, initial: [*:0]const u8, tooltip: [*:0]const u8) ?*c.GtkWidget {
     const entry = c.gtk_entry_new();
     c.gtk_entry_set_width_chars(entry, 5);
-    c.gtk_entry_set_max_width_chars(entry, 7);
+    c.gtk_entry_set_max_width_chars(entry, 11);
     c.gtk_entry_set_text(entry, initial);
     c.gtk_widget_set_tooltip_text(entry, tooltip);
     ui.pack(row, entry, false);
     return entry;
 }
 
-fn signal(widget: ?*c.GtkWidget, name: [*:0]const u8, callback: anytype) void {
+fn signal(widget: anytype, name: [*:0]const u8, callback: anytype) void {
     _ = c.g_signal_connect_data(widget, name, @ptrCast(callback), null, null, 0);
 }
 
@@ -144,78 +311,84 @@ pub fn refreshPanel() void {
     if (panel.selected_row) |row| {
         if (row >= ui.app.doc.anim.data.track_count) panel.selected_row = null;
     }
+    if (panel.selected_layer) |layer| {
+        if (ui.app.doc.index(layer) == null) panel.selected_layer = null;
+    }
     c.gtk_toggle_button_set_active(@ptrCast(panel.loop_toggle), @intFromBool(clock().loop != null));
     var fps_buffer: [16]u8 = undefined;
     const fps_text = std.fmt.bufPrintSentinel(&fps_buffer, "{d}", .{frameRate()}, 0) catch unreachable;
     c.gtk_entry_set_text(panel.fps_entry, fps_text);
-    if (panel.strip) |strip| {
-        c.gtk_widget_set_size_request(strip, 300, timeline.trackHeight(ui.app.doc.anim.data.track_count) + timeline.range_height + 2);
-        c.gtk_widget_queue_draw(strip);
-    }
-}
-
-fn lastFrame() u32 {
-    const data = &ui.app.doc.anim.data;
-    var last: u32 = @max(data.clock.end, 120);
-    if (data.clock.loop) |l| last = @max(last, l.last);
-    if (ui.app.panel) |p| last = @max(last, p.playhead);
-    return last;
+    const rows = displayRows();
+    const upper = @max(visible_rows, rows.count);
+    panel.first_row = @min(panel.first_row, upper - visible_rows);
+    c.gtk_adjustment_configure(panel.row_adjustment, @floatFromInt(panel.first_row), 0, @floatFromInt(upper), 1, visible_rows, visible_rows);
+    const range = currentRange();
+    var buffer: [16]u8 = undefined;
+    c.gtk_entry_set_text(panel.start_entry, std.fmt.bufPrintSentinel(&buffer, "{d}", .{range.first}, 0) catch unreachable);
+    c.gtk_entry_set_text(panel.end_entry, std.fmt.bufPrintSentinel(&buffer, "{d}", .{range.last}, 0) catch unreachable);
+    updateTransport();
+    syncTimeScroll();
+    c.gtk_widget_queue_draw(panel.strip);
 }
 
 fn gridFor(width: c_int) timeline.Grid {
-    const panel = thePanel();
-    return timeline.Grid.init(width, @floatFromInt(panel.scroll_frame), lastFrame());
+    return timeline.Grid.init(width, @floatFromInt(thePanel().scroll_frame), anim_mod.max_clip);
 }
 
 fn currentRange() timeline.Range {
     const data = &ui.app.doc.anim.data;
-    if (data.clock.loop) |l| return .{ .first = l.first, .last = l.last };
-    return .{ .first = 1, .last = lastFrame() };
+    if (data.export_range) |range| return .{ .first = range.first, .last = range.last };
+    return .{ .first = 1, .last = data.clock.end };
 }
 
 fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboolean {
-    const panel_opt = ui.app.panel orelse return 1;
-    const panel = &panel_opt;
-    const data = &ui.app.doc.anim.data;
-    const width = c.gtk_widget_get_allocated_width(panel.strip);
-    const grid = gridFor(width);
-    const count = data.track_count;
-
-    // Build row descriptors on the stack; labels must live through painting.
-    var rows_memory: [anim_mod.max_tracks]timeline.Track = undefined;
-    var labels: [anim_mod.max_tracks][40]u8 = undefined;
-    for (data.tracks[0..count], 0..) |*track, i| {
-        const text: [:0]const u8 = switch (track.kind) {
-            .bend => std.fmt.bufPrintSentinel(&labels[i], "bend {d}.{d}", .{ track.edge[0], track.edge[1] }, 0) catch "bend",
-            .weight => blk: {
-                if (track.shape >= ui.app.doc.anim.shape_count) {
-                    break :blk std.fmt.bufPrintSentinel(&labels[i], "shape?", .{}, 0) catch "shape?";
-                }
-                const shape = &ui.app.doc.anim.shapes[track.shape];
-                break :blk std.fmt.bufPrintSentinel(&labels[i], "shape {s}", .{shape.name[0..shape.name_len]}, 0) catch "shape";
-            },
-        };
-        var row: timeline.Track = .{ .label = text, .span = null };
-        row.selected = panel.selected_row == null or panel.selected_row.? == i;
-        rows_memory[i] = row;
-    }
-    var preview = currentRange();
-    if (panel.drag) |drag| {
-        if (drag.target == .handle) preview = drag.range(grid, currentRange());
-    }
-    const painter = timeline.Painter.begin(cr, grid, rows_memory[0..count], preview);
-    for (data.tracks[0..count], 0..) |*track, i| {
-        const source = if (panel.drag_key) |key| if (key.row == i) key.from else null else null;
-        var pending: ?u32 = null;
-        if (source) |from| {
-            if (panel.drag) |drag| {
-                const to = drag.frame(grid);
-                if (from == to or track.findKey(to) == null) pending = to;
-            }
+    const panel = thePanel();
+    const doc = &ui.app.doc;
+    const data = &doc.anim.data;
+    const roots = doc.objectRoots();
+    const grid = gridFor(c.gtk_widget_get_allocated_width(panel.strip));
+    const rows = displayRows();
+    const first = @min(panel.first_row, rows.count);
+    const visible = rows.items[first..@min(first + visible_rows, rows.count)];
+    var labels: [visible_rows][64]u8 = undefined;
+    var lines: [visible_rows]timeline.Track = @splat(.{ .label = "", .selected = false });
+    for (visible, 0..) |row, i| {
+        if (row.object) {
+            lines[i] = .{
+                .label = std.fmt.bufPrintSentinel(&labels[i], "Object {d}", .{row.layer.?}, 0) catch unreachable,
+                .selected = panel.selected_layer == row.layer and panel.selected_row == row.track,
+            };
+        } else if (row.track) |index| {
+            const track = &data.tracks[index];
+            lines[i] = .{
+                .label = switch (track.kind) {
+                    .bend => std.fmt.bufPrintSentinel(&labels[i], "  Bend {d}–{d}", .{ track.edge[0], track.edge[1] }, 0) catch "Bend",
+                    .weight => std.fmt.bufPrintSentinel(&labels[i], "Shape {s}", .{doc.anim.shapes[track.shape].name[0..doc.anim.shapes[track.shape].name_len]}, 0) catch "Shape",
+                    .position => unreachable,
+                },
+                .selected = panel.selected_row == index,
+            };
         }
+    }
+    const range = currentRange();
+    const preview = if (panel.drag) |drag| drag.range(grid, range) else range;
+    const painter = timeline.Painter.begin(cr, grid, &lines, preview);
+    for (visible, 0..) |row, i| {
+        if (row.object) for (data.tracks[0..data.track_count]) |*track| {
+            if (track.kind != .bend or roots[doc.index(track.edge[0]).?] != row.layer.?) continue;
+            for (track.keys[0..track.key_count]) |key| painter.key(i, key.frame, false);
+        };
+        const index = row.track orelse continue;
+        const track = &data.tracks[index];
+        const source = if (panel.drag_key) |key| if (key.row == index) key.from else null else null;
+        var pending: ?u32 = null;
+        if (source) |from| if (panel.drag) |drag| {
+            const to = drag.frame(grid);
+            if (from == to or track.findKey(to) == null) pending = to;
+        };
         for (track.keys[0..track.key_count]) |key| {
             if (pending != null and source == key.frame) continue;
-            painter.key(i, key.frame, source == key.frame);
+            painter.key(i, key.frame, source == key.frame or (panel.selected_row == index and panel.playhead == key.frame));
         }
         if (pending) |to| painter.key(i, to, true);
     }
@@ -237,16 +410,17 @@ fn commitOps(ops: []const edits.Edit) void {
 
 pub fn setPlayheadFrame(frame: u32) void {
     ui.stopPlayback();
-    const clamped = if (clock().loop) |l| std.math.clamp(frame, l.first, l.last) else std.math.clamp(frame, 1, anim_mod.max_clip);
+    const clamped = @max(1, frame);
     const panel = thePanel();
     panel.playhead = clamped;
-    player().seconds = if (clock().loop) |l| secondsForFrame(clamped - l.first + 1, frameRate()) else secondsForFrame(clamped, frameRate());
+    player().seconds = if (clock().loop) |l| secondsForFrame(@max(clamped, l.first) - l.first + 1, frameRate()) else secondsForFrame(clamped, frameRate());
     updateFrameLabel();
-    _ = player().poseAt(&ui.app.doc, &ui.app.mesh, ui.app.revision, ui.app.animation_revision, player().seconds) catch |err| {
+    refreshSelectedSample();
+    if (!panel.rest_edit) _ = player().poseFrame(&ui.app.doc, &ui.app.mesh, ui.app.revision, ui.app.animation_revision, @floatFromInt(clamped)) catch |err| {
         ui.report(err);
         player().clearPose();
     };
-    c.gtk_widget_queue_draw(ui.app.area);
+    ui.refresh();
     c.gtk_widget_queue_draw(panel.strip);
 }
 
@@ -260,6 +434,8 @@ pub fn resetDocument() void {
     if (ui.app.panel) |*panel| {
         panel.playhead = 1;
         panel.scroll_frame = 1;
+        panel.first_row = 0;
+        panel.selected_layer = null;
         panel.selected_row = null;
         panel.drag = null;
         panel.drag_key = null;
@@ -270,37 +446,41 @@ pub fn resetDocument() void {
 fn stripPress(area: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.c) c.gboolean {
     _ = area;
     const e = event.?;
+    if (e.button != 1) return 0;
     const panel = thePanel();
+    _ = c.gtk_widget_grab_focus(panel.strip);
     const grid = gridFor(c.gtk_widget_get_allocated_width(panel.strip));
-    // Loop handles win when a loop is set; otherwise everything scrubs.
-    if (clock().loop) |l| {
-        if (e.y >= @as(f64, @floatFromInt(timeline.trackHeight(rowRowCount())))) if (grid.handleAt(.{ .first = l.first, .last = l.last }, e.x)) |handle| {
+    if (e.y >= @as(f64, @floatFromInt(timeline.trackHeight(visible_rows)))) {
+        if (grid.handleAt(currentRange(), e.x)) |handle| {
             panel.drag = timeline.Drag.begin(grid, e.x, .{ .handle = handle });
             return 1;
-        };
+        }
     }
-    if (timeline.rowAt(e.y, rowRowCount())) |row| {
-        panel.selected_row = row;
-        const data = &ui.app.doc.anim.data;
-        if (row < data.track_count) {
-            const track = &data.tracks[row];
-            showSample(track, panel.playhead);
-            var nearest: ?u32 = null;
-            for (track.keys[0..track.key_count]) |key| {
-                const center = grid.left(key.frame) + timeline.cell / 2;
-                if (@abs(e.x - center) <= timeline.cell / 2) {
-                    // Overlapping keys collapse to the last match at the same
-                    // frame — validation forbids duplicates anyway.
-                    nearest = key.frame;
+    if (timeline.rowAt(e.y, visible_rows)) |visible| {
+        const rows = displayRows();
+        const index = panel.first_row + visible;
+        if (index >= rows.count) return 1;
+        const row = rows.items[index];
+        panel.selected_row = row.track;
+        panel.selected_layer = row.layer;
+        if (row.layer) |layer| {
+            ui.app.selected = layer;
+            if (!row.object) if (row.track) |track_index| {
+                const edge = ui.app.doc.anim.data.tracks[track_index].edge;
+                ui.app.branch = ui.app.doc.edgeBetween(edge[0], edge[1]);
+                ui.app.selected = edge[1];
+            };
+            ui.refresh();
+        }
+        if (grid.frameAt(e.x)) |frame| {
+            setPlayheadFrame(frame);
+            if (row.track) |track_index| {
+                const track = &ui.app.doc.anim.data.tracks[track_index];
+                showSample(track, frame);
+                if (track.findKey(frame) != null) {
+                    panel.drag_key = .{ .row = track_index, .from = frame };
+                    panel.drag = timeline.Drag.begin(grid, e.x, .{ .key = frame });
                 }
-            }
-            if (nearest != null) {
-                setPlayheadFrame(nearest.?);
-                showSample(track, nearest.?);
-                panel.drag_key = .{ .row = row, .from = nearest.? };
-                panel.drag = timeline.Drag.begin(grid, e.x, .{ .key = nearest.? });
-                c.gtk_widget_queue_draw(panel.strip);
-                return 1;
             }
         }
         c.gtk_widget_queue_draw(panel.strip);
@@ -324,10 +504,6 @@ fn nowMs() i64 {
 fn dragFrame(grid: timeline.Grid, panel: *Panel) u32 {
     if (panel.drag) |drag| return drag.frame(grid);
     return panel.playhead;
-}
-
-fn rowRowCount() usize {
-    return ui.app.doc.anim.data.track_count;
 }
 
 fn stripMotion(_: ?*c.GtkWidget, event: ?*c.GdkEventMotion, _: ?*anyopaque) callconv(.c) c.gboolean {
@@ -356,8 +532,10 @@ fn stripRelease(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) cal
             moveDraggedKey(key, drag.frame(grid));
         },
         .handle => {
-            const committed = editLoopRange(drag.range(grid, currentRange()));
-            commitOps(&committed);
+            if (drag.moved(grid)) {
+                const range = drag.range(grid, currentRange());
+                setExportRange(range);
+            }
         },
         else => {},
     }
@@ -387,8 +565,23 @@ fn moveDraggedKey(key: DragKey, to: u32) void {
     ui.commit(before);
 }
 
-fn editLoopRange(range: timeline.Range) [1]edits.Edit {
-    return .{.{ .set_loop = .{ .loop = .{ .first = @max(1, range.first), .last = @max(1, range.last) } } }};
+fn setExportRange(range: timeline.Range) void {
+    commitOps(&.{.{ .set_export_range = .{ .range = .{ .first = range.first, .last = range.last } } }});
+}
+
+fn rangeEntered(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    const panel = thePanel();
+    const start = std.fmt.parseInt(u32, std.mem.span(c.gtk_entry_get_text(panel.start_entry)), 10) catch 0;
+    const end = std.fmt.parseInt(u32, std.mem.span(c.gtk_entry_get_text(panel.end_entry)), 10) catch 0;
+    if (start == 0 or end < start) {
+        ui.status("Enter a valid first and last export frame");
+        return;
+    }
+    setExportRange(.{ .first = start, .last = end });
+}
+
+fn clearExportRange(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    commitOps(&.{.{ .set_export_range = .{ .range = null } }});
 }
 
 fn playToggled(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
@@ -436,6 +629,7 @@ fn showSample(track: *const anim_mod.Track, frame: u32) void {
     const time: f64 = @floatFromInt(frame);
     var buffer: [32]u8 = undefined;
     switch (track.kind) {
+        .position => {},
         .bend => {
             const values = track.sampleBend(time) catch return;
             for (values, thePanel().bend_entries) |radians, entry| {
@@ -462,12 +656,13 @@ fn frameChanged(entry: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
         ui.status("Enter a positive whole frame number");
         return;
     };
-    if (frame == 0 or frame > anim_mod.max_clip) {
+    if (frame == 0) {
         ui.status("Frame out of range");
         return;
     }
     setPlayheadFrame(frame);
-    thePanel().scroll_frame = thePanel().playhead;
+    revealPlayhead();
+    c.gtk_widget_queue_draw(thePanel().strip);
 }
 
 fn goClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
@@ -506,7 +701,17 @@ fn keyBranchClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
         return;
     };
     ui.stopPlayback();
-    commitOps(&.{.{ .set_bend_key = .{ .edge = .{ edge.a, edge.b }, .frame = thePanel().playhead, .radians = radians } }});
+    const endpoints = [2]u32{ edge.a, edge.b };
+    const frame = thePanel().playhead;
+    const key: edits.Edit = .{ .set_bend_key = .{ .edge = endpoints, .frame = frame, .radians = radians } };
+    if (frame > 1 and ui.app.doc.anim.data.bendTrackIndex(endpoints) == null) {
+        commitOps(&.{
+            .{ .set_bend_key = .{ .edge = endpoints, .frame = 1, .radians = .{ 0, 0, 0 } } },
+            key,
+        });
+    } else {
+        commitOps(&.{key});
+    }
     thePanel().selected_row = ui.app.doc.anim.data.bendTrackIndex(.{ edge.a, edge.b });
     setPlayheadFrame(thePanel().playhead);
 }
@@ -515,12 +720,35 @@ fn addKeyClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     const panel = thePanel();
     const data = &ui.app.doc.anim.data;
     const row = panel.selected_row orelse {
-        ui.status("Select a timeline row, or key a selected branch");
+        const layer = panel.selected_layer orelse {
+            ui.status("Select an object layer or an animation row");
+            return;
+        };
+        const before = ui.app.doc;
+        ui.app.doc.anim.data.setPositionKey(layer, panel.playhead, .{ 0, 0, 0 }) catch |err| {
+            ui.report(err);
+            return;
+        };
+        ui.commit(before);
+        panel.selected_row = ui.app.doc.anim.data.positionTrackIndex(layer);
+        setPlayheadFrame(panel.playhead);
         return;
     };
     if (row >= data.track_count) return;
     const track = &data.tracks[row];
+    if (track.kind == .position) {
+        const before = ui.app.doc;
+        const position = track.samplePosition(@floatFromInt(panel.playhead)) catch return;
+        ui.app.doc.anim.data.setPositionKey(track.point, panel.playhead, position) catch |err| {
+            ui.report(err);
+            return;
+        };
+        ui.commit(before);
+        setPlayheadFrame(panel.playhead);
+        return;
+    }
     const op: edits.Edit = switch (track.kind) {
+        .position => unreachable,
         .bend => .{ .set_bend_key = .{ .edge = track.edge, .frame = panel.playhead, .radians = bendValues() catch {
             ui.status("Enter finite bend angles in degrees");
             return;
@@ -579,7 +807,24 @@ fn deleteKeyClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
         ui.status("No key at the playhead on the selected row");
         return;
     }
+    if (track.kind == .position) {
+        const before = ui.app.doc;
+        const data_mut = &ui.app.doc.anim.data;
+        const index = panel.selected_row.?;
+        const selected = &data_mut.tracks[index];
+        _ = selected.removeKey(panel.playhead);
+        if (selected.key_count == 0) {
+            std.mem.copyForwards(anim_mod.Track, data_mut.tracks[index .. data_mut.track_count - 1], data_mut.tracks[index + 1 .. data_mut.track_count]);
+            data_mut.track_count -= 1;
+            data_mut.tracks[data_mut.track_count] = .{ .kind = .bend };
+            panel.selected_row = null;
+        }
+        data_mut.fixup();
+        ui.commit(before);
+        return;
+    }
     const op: edits.Edit = switch (track.kind) {
+        .position => unreachable,
         .bend => .{ .remove_bend_key = .{ .edge = track.edge, .frame = panel.playhead } },
         .weight => .{ .remove_weight_key = .{ .shape = track.shape, .frame = panel.playhead } },
     };
@@ -635,7 +880,11 @@ pub fn smokeDragKey(row: usize, from: u32, to: u32) !void {
     const panel = thePanel();
     panel.scroll_frame = 1;
     const grid = gridFor(c.gtk_widget_get_allocated_width(panel.strip));
-    const y: f64 = @floatFromInt(timeline.ruler_height + row * timeline.row_height + timeline.row_height / 2);
+    const rows = displayRows();
+    const visible = for (rows.items[0..rows.count], 0..) |item, i| {
+        if (item.track == row) break i;
+    } else return error.SmokeTrackMissing;
+    const y: f64 = @floatFromInt(timeline.ruler_height + visible * timeline.row_height + timeline.row_height / 2);
     var button = std.mem.zeroes(c.GdkEventButton);
     button.button = 1;
     button.x = grid.left(from) + timeline.cell / 2;
@@ -662,6 +911,7 @@ pub fn smokeEditKey(row: usize, frame: u32, value: [:0]const u8) !void {
     const entry = switch (track.kind) {
         .bend => panel.bend_entries[2],
         .weight => panel.weight_entry,
+        .position => return error.SmokeTrackMissing,
     };
     c.gtk_entry_set_text(entry, value);
     addKeyClicked(null, null);

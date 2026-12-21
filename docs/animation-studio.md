@@ -39,13 +39,42 @@ and play both, create/remove a loop, undo/redo the edit, save, reopen and
 reproduce the same pose at the same frame. No mesh generation on key-only
 edits; no stale pose after same-frame key edits or root changes.
 
+## Global timeline
+
+The timeline spans the bottom of the editor. Each connected object has an
+object layer, including single points. **Add object layer** creates an isolated
+point. Expand the scene by adding objects or extending branches from their
+points. Object rows show position keys and an overview of their branch keys.
+Bend tracks and shape-weight tracks retain their own editable key diamonds.
+
+Click the ruler to seek. Use the frame field for distant frames, the bottom
+scrollbar or page buttons for horizontal movement, and the vertical scrollbar
+for more layers. **Play** changes to **Pause** during playback. Space toggles
+playback when the viewport or timeline has focus.
+
+Away from frame 1, viewport joint drags key a branch bend and surface drags
+key the object's position. Shift-drag a joint to move its entire object.
+Once a project has animation keys, those gestures also key the first frame.
+Position fields key object movement while posing. Turn on **Edit rest** to
+change the base model. A first drag later in time establishes a rest key at
+frame 1, so the timeline interpolates to the new pose.
+
+The orange handles and **Export frames** fields choose an inclusive export
+span. Press Enter to apply the fields or **All** to restore full-clip export.
+Export samples the boundary poses and starts the output clip at time zero.
+The playback loop remains independent.
+
+Frame numbers use positive 32-bit integers and the visible grid is virtual.
+The current document storage still limits control points, populated tracks,
+and keys per track. Position tracks and export ranges are saved as v7.
+
 ## Phase 2 — animated GLB interchange
 
 The export path supports linear joint rotation and up to eight shape targets.
-Clips use seconds from the first authored frame of the timeline. The loop
-range controls editor playback. The exporter holds late-starting tracks at
-their first value from time zero, keeps the full keyed clip, and rejects step
-and cubic tracks with `UnsupportedGltfInterpolation`. Mixed-axis bends are
+Clips use seconds relative to the first exported frame. The exporter includes
+the full keyed clip by default and samples inclusive boundaries when an export
+range is set. It writes object translations alongside branch rotations and
+shape weights. Step and cubic tracks return `UnsupportedGltfInterpolation`. Mixed-axis bends are
 subdivided to approximate the editor's linear Euler interpolation with
 quaternions.
 

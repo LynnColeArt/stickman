@@ -231,10 +231,11 @@ owns clip-local samplers and accessors, combines shape tracks on a shared
 time grid, and reads the animation back into the imported asset.
 
 Stick Man composes the joint's local rest rotation with each authored bend.
-It uses a synthetic skin root at the document's root point and expresses
-top-level joint frames relative to it. Mixed-axis linear bends are sampled
-between authored keys for quaternion playback. The loop range is editor
-state. See the [interchange gate](animation-studio.md#phase-2--animated-glb-interchange)
+It uses a synthetic skin root with a joint tree for each connected object.
+An object with position keys gets a local translation channel above its
+branches. Mixed-axis linear bends are sampled between authored keys for
+quaternion playback. The orange export range trims and rebases the clip,
+while the playback loop controls the editor transport. See the [interchange gate](animation-studio.md#phase-2--animated-glb-interchange)
 for the export subset and Blender verification.
 
 ## 12. Project file compatibility
@@ -243,7 +244,7 @@ for the export subset and Blender verification.
   can open. This includes projects using Fused surfaces and custom colors or
   blends. An older v7 file with default animation state also saves as v6.
 - Projects with tracks, captured shapes, a root override, a loop, or a
-  nondefault frame rate save as v7. Removing all of that state returns the
+  nondefault frame rate save as v7. A selected export range also needs v7. Removing all of that state returns the
   project to v6 on the next save. Stick Man reads both versions.
 - The v7 animation block:
 

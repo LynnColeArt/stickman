@@ -9,9 +9,8 @@ const D = core.document.Document;
 const Slider = @import("slider.zig").Slider;
 const Property = @import("slider.zig").Property;
 const is_macos = @import("builtin").os.tag == .macos;
-const Tab = enum(c_int) { point, branch, surface, animation };
+const Tab = enum(c_int) { point, branch, surface };
 const inspector_min_width = 340;
-const animation_inspector_min_width = 600;
 pub var app: *App = undefined;
 pub const App = struct {
     a: std.mem.Allocator,
@@ -53,7 +52,11 @@ pub const App = struct {
     camera: viewport.Camera = .{},
     guides: bool = true,
     updating: bool = false,
-    drag: enum { none, move, branch, object, resize, orbit, pan, slider } = .none,
+    drag: enum { none, move, branch, object, resize, orbit, pan, slider, position_key, bend_key } = .none,
+    motion_anchor: u32 = 0,
+    bend_inverse: core.geometry.math.Mat4 = core.geometry.math.identity,
+    bend_tip: core.surface.V = .{ 0, 0, 0 },
+    bend_twist: f32 = 0,
     before: ?D = null,
     drag_branch: usize = 0,
     drag_moved: bool = false,
@@ -200,6 +203,8 @@ pub fn status(text: [*:0]const u8) void {
 }
 pub fn report(err: anyerror) void {
     const message: ?[*:0]const u8 = switch (err) {
+        error.UseEditRest => "Turn on Edit rest to change this point's size",
+        error.ConflictingObjectAnimation => "These objects already have separate position keys",
         error.AmbiguousMirrorPoint => "Several points match this X reflection. Turn off Mirror edits X to split only this branch.",
         error.GridBudgetExceeded, error.WorkBudgetExceeded => "Surface exceeds the generation limit. Increase cell size or simplify the form.",
         error.MeshBudgetExceeded => if (app.doc.generation.mode == .ordinary) "Regular surface has too many triangles. Use Smooth or simplify the structure." else "Surface has too many triangles. Increase cell size.",
@@ -261,8 +266,12 @@ pub fn refresh() void {
     c.gtk_widget_set_sensitive(app.structure_actions, @intFromBool(selection != null));
     c.gtk_widget_set_sensitive(app.point_actions, @intFromBool(selection != null));
     for ([_]Property{ .x, .y, .z, .width, .height, .depth }, 0..) |prop, k| {
-        const value: ?f64 = if (selection) |i| (if (k < 3) app.doc.points[i].position[k] else app.doc.points[i].size()[k - 3]) else null;
-        slider(prop).display(value, selection != null, app.drag == .slider);
+        const value: ?f64 = if (selection) |i| blk: {
+            if (k >= 3) break :blk app.doc.points[i].size()[k - 3];
+            if (app.player.posed) |*pose| break :blk pose.controls[i][k];
+            break :blk app.doc.points[i].position[k];
+        } else null;
+        slider(prop).display(value, selection != null and (k < 3 or !poseEditing()), app.drag == .slider);
     }
     const fused = app.doc.generation.mode == .fused;
     const can_blend = selection != null and fused;
@@ -316,7 +325,11 @@ fn refreshAnimationEdit() void {
     // Animation-only edits reuse the surface and resample any visible pose.
     app.animation_revision += 1;
     if (app.player.playing or app.player.posed != null) {
-        _ = app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds) catch |err| {
+        const updated = if (app.player.playing)
+            app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds)
+        else
+            app.player.poseFrame(&app.doc, &app.mesh, app.revision, app.animation_revision, @floatFromInt(app.panel.?.playhead));
+        _ = updated catch |err| {
             app.player.clearPose();
             report(err);
         };
@@ -453,15 +466,27 @@ fn shareLive(active: bool) void {
 fn shareLiveClicked(widget: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     shareLive(c.gtk_check_menu_item_get_active(widget) != 0);
 }
-fn draw(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboolean {
-    var view = app.mesh;
-    if (app.player.posed) |*p| {
-        // Lend posed positions and normals; the rest of the mesh is borrowed.
-        if (p.positions.len == app.mesh.positions.len and p.normals.len == app.mesh.normals.len) {
-            view = .{ .positions = p.positions, .normals = p.normals, .indices = app.mesh.indices, .colors = app.mesh.colors, .sources = app.mesh.sources, .revision = app.mesh.revision, .mode = app.mesh.mode };
+fn displayedMesh() core.surface.Mesh {
+    var mesh = app.mesh;
+    if (app.player.posed) |*pose| {
+        if (pose.positions.len == mesh.positions.len and pose.normals.len == mesh.normals.len) {
+            mesh.positions = pose.positions;
+            mesh.normals = pose.normals;
         }
     }
-    viewport.draw(app.a, cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), app.doc, view, app.camera, app.selected, app.branch, app.guides) catch |err| report(err);
+    return mesh;
+}
+
+fn displayedDocument() D {
+    var doc = app.doc;
+    if (app.player.posed) |*pose| {
+        for (doc.points[0..doc.point_count], 0..) |*point, i| point.position = pose.controls[i];
+    }
+    return doc;
+}
+
+fn draw(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboolean {
+    viewport.draw(app.a, cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), displayedDocument(), displayedMesh(), app.camera, app.selected, app.branch, app.guides) catch |err| report(err);
     return 1;
 }
 pub fn togglePlayClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
@@ -473,8 +498,14 @@ fn startPlayback() void {
         return;
     }
     if (app.doc.anim.data.track_count == 0) {
-        status("Key a bend first: the playback tick only runs when tracks exist");
+        status("Add a keyframe to play the timeline");
         return;
+    }
+    anim_ui.exitRestEdit();
+    const clock = app.doc.anim.data.clock;
+    if (clock.loop == null and app.panel.?.playhead >= clock.end) {
+        anim_ui.setPlayheadFrame(1);
+        anim_ui.revealPlayhead();
     }
     app.player.playing = true;
     app.player_last_us = c.g_get_monotonic_time();
@@ -482,10 +513,12 @@ fn startPlayback() void {
         const interval: c_uint = @intCast(@max(1, 1000 / @as(u32, @max(1, app.doc.anim.data.clock.fps))));
         app.player_source = c.g_timeout_add(interval, &playbackTick, null);
     }
+    anim_ui.updateTransport();
     status("Playing animation");
 }
 pub fn stopPlayback() void {
     app.player.playing = false;
+    anim_ui.updateTransport();
     app.player_last_us = 0;
     if (app.player_source != 0) {
         _ = c.g_source_remove(app.player_source);
@@ -494,15 +527,9 @@ pub fn stopPlayback() void {
     c.gtk_widget_queue_draw(app.area);
 }
 pub fn resetPlaybackClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
-    stopPlayback();
-    app.player.seconds = 0;
-    app.player.clearPose();
-    if (app.panel) |*panel| {
-        panel.playhead = app.doc.anim.data.clock.displayFrame(0) catch 1;
-        anim_ui.updateFrameLabel();
-        c.gtk_widget_queue_draw(panel.strip);
-    }
-    c.gtk_widget_queue_draw(app.area);
+    const clock = app.doc.anim.data.clock;
+    anim_ui.setPlayheadFrame(if (clock.loop) |range| range.first else 1);
+    anim_ui.revealPlayhead();
     status("Playback stopped");
 }
 fn playbackTick(_: ?*anyopaque) callconv(.c) c.gboolean {
@@ -541,6 +568,7 @@ fn playbackTick(_: ?*anyopaque) callconv(.c) c.gboolean {
         if (panel.playhead != frame) {
             panel.playhead = frame;
             anim_ui.updateFrameLabel();
+            anim_ui.revealPlayhead();
         }
         if (panel.strip) |strip| c.gtk_widget_queue_draw(strip);
     }
@@ -568,10 +596,25 @@ fn applyProperty(property: Property, value: f32) !void {
             const p = app.doc.points[app.doc.index(id).?];
             if (property == .point_blend) return app.doc.setPointBlend(id, value);
             if (property.isPosition()) {
+                if (poseEditing()) {
+                    const frame = app.panel.?.playhead;
+                    const anchor = app.doc.motionAnchor(id) orelse return error.InvalidSelection;
+                    const data = &app.doc.anim.data;
+                    var offset: core.surface.V = if (data.positionTrackIndex(anchor)) |i|
+                        try data.tracks[i].samplePosition(@floatFromInt(frame))
+                    else
+                        .{ 0, 0, 0 };
+                    const index = app.doc.index(id).?;
+                    const posed = if (app.player.posed) |*pose| pose.controls[index] else p.position;
+                    const axis = @intFromEnum(property);
+                    offset[axis] += value - posed[axis];
+                    return data.setPositionKey(anchor, frame, offset);
+                }
                 var position = p.position;
                 position[@intFromEnum(property)] = value;
                 return app.doc.move(id, position);
             }
+            if (poseEditing()) return error.UseEditRest;
             var dims = p.size();
             dims[@intFromEnum(property) - @intFromEnum(Property.width)] = value;
             return app.doc.dimensions(id, dims);
@@ -789,7 +832,10 @@ fn finishDrag() void {
         refresh();
         return;
     }
-    if (app.drag == .move or app.drag == .branch or app.drag == .object or app.drag == .resize) if (app.before) |before| commit(before);
+    switch (app.drag) {
+        .move, .branch, .object, .resize, .position_key, .bend_key => if (app.before) |before| commit(before),
+        else => {},
+    }
     app.drag = .none;
     app.before = null;
 }
@@ -797,14 +843,71 @@ fn cancelDrag() void {
     if (app.drag == .orbit or app.drag == .pan) app.camera = app.start_camera;
     if (app.before) |before| {
         app.doc = before;
-        rebuild() catch |err| report(err);
+        switch (app.drag) {
+            .position_key, .bend_key => refreshAnimationEdit(),
+            else => rebuild() catch |err| report(err),
+        }
     }
     app.drag = .none;
     app.before = null;
     c.gtk_widget_queue_draw(app.area);
     status("Edit cancelled");
 }
+fn poseEditing() bool {
+    const panel = app.panel orelse return false;
+    return !panel.rest_edit and (panel.playhead > 1 or app.doc.anim.data.track_count != 0);
+}
+
+fn beginPositionKey(id: u32) void {
+    const frame = app.panel.?.playhead;
+    anim_ui.setPlayheadFrame(frame);
+    const anchor = app.doc.motionAnchor(id) orelse return;
+    const data = &app.doc.anim.data;
+    const start_offset = if (data.positionTrackIndex(anchor)) |i|
+        data.tracks[i].samplePosition(@floatFromInt(frame)) catch return
+    else
+        .{ 0, 0, 0 };
+    app.selected = id;
+    app.motion_anchor = anchor;
+    app.start_position = start_offset;
+    app.drag = .position_key;
+    app.before = app.doc;
+    app.drag_moved = false;
+    refresh();
+    status("Drag to key this object's position");
+}
+
+fn beginBendKey(id: u32, edge: ?usize) !bool {
+    const frame = app.panel.?.playhead;
+    anim_ui.setPlayheadFrame(frame);
+    var derived = try core.rig.derive(app.a, &app.doc);
+    defer derived.deinit();
+    const index = for (derived.bones, 0..) |bone, i| {
+        if (bone.edge == null) continue;
+        if (if (edge) |branch| bone.edge == branch else bone.to == id) break i;
+    } else return false;
+    const bone = derived.bones[index];
+    const geometry = core.geometry.math;
+    const track = app.doc.anim.data.bendTrackConst(.{ bone.from, bone.to });
+    const bend = if (track) |t| try t.sampleBend(@floatFromInt(frame)) else .{ 0, 0, 0 };
+    const world = if (app.player.posed) |*pose| pose.bone_world[index] else derived.rest_world[index];
+    app.bend_inverse = try geometry.inverse(geometry.mul(world, try geometry.inverse(try core.playback.eulerDelta(.{ bend[0], bend[1], bend[2] }))));
+    const offset = core.surface.sub(bone.to_pos, bone.from_pos);
+    app.bend_tip = try geometry.point(world, .{ @sqrt(core.surface.dot(offset, offset)), 0, 0 });
+    app.bend_twist = bend[0];
+    app.selected = bone.to;
+    app.branch = bone.edge;
+    app.drag_branch = bone.edge.?;
+    app.drag = .bend_key;
+    app.before = app.doc;
+    app.drag_moved = false;
+    refresh();
+    status("Drag to key this branch's pose");
+    return true;
+}
+
 fn beginObjectDrag(id: u32) void {
+    if (poseEditing()) return beginPositionKey(id);
     app.selected = id;
     app.drag = .object;
     app.drag_moved = false;
@@ -828,7 +931,7 @@ fn press(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.
     const w: f32 = @floatFromInt(c.gtk_widget_get_allocated_width(app.area));
     const h: f32 = @floatFromInt(c.gtk_widget_get_allocated_height(app.area));
     const whole_object = e.state & c.GDK_SHIFT_MASK != 0;
-    if (app.guides and !whole_object) if (app.selected) |id| {
+    if (app.guides and !whole_object and !poseEditing()) if (app.selected) |id| {
         const point = app.doc.points[app.doc.index(id).?];
         if (viewport.pickResizeHandle(point, app.camera, w, h, e.x, e.y)) |handle| {
             app.drag = .resize;
@@ -842,8 +945,9 @@ fn press(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.
     var nearest: f64 = 16 * 16;
     var front = -std.math.inf(f32);
     var hit: ?u32 = null;
-    if (app.guides) for (app.doc.pointSlice()) |p| {
-        const q = app.camera.project(p.position, w, h);
+    if (app.guides) for (app.doc.pointSlice(), 0..) |p, i| {
+        const position = if (app.player.posed) |*pose| pose.controls[i] else p.position;
+        const q = app.camera.project(position, w, h);
         const distance = (q[0] - e.x) * (q[0] - e.x) + (q[1] - e.y) * (q[1] - e.y);
         if (distance < nearest or (hit != null and distance == nearest and (q[2] > front or (q[2] == front and app.selected == p.id)))) {
             nearest = distance;
@@ -852,6 +956,13 @@ fn press(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.
         }
     };
     if (hit) |id| {
+        if (poseEditing() and !whole_object) {
+            if (!(beginBendKey(id, null) catch |err| {
+                report(err);
+                return 1;
+            })) beginPositionKey(id);
+            return 1;
+        }
         if (whole_object) {
             beginObjectDrag(id);
             return 1;
@@ -863,10 +974,17 @@ fn press(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.
         app.before = app.doc;
         app.start_position = app.doc.points[app.doc.index(id).?].position;
         status("Drag point to reshape · Shift-drag to move the whole object");
-    } else if (if (app.guides) viewport.pickBranch(app.doc, app.camera, @floatCast(e.x), @floatCast(e.y), w, h) else null) |branch_hit| {
+    } else if (if (app.guides) viewport.pickBranch(displayedDocument(), app.camera, @floatCast(e.x), @floatCast(e.y), w, h) else null) |branch_hit| {
         const branch = app.doc.edges[branch_hit.index];
         if (whole_object) {
             beginObjectDrag(if (branch_hit.along <= 0.5) branch.a else branch.b);
+            return 1;
+        }
+        if (poseEditing()) {
+            if (!(beginBendKey(branch.b, branch_hit.index) catch |err| {
+                report(err);
+                return 1;
+            })) status("Drag a joint to pose a branch in the object rig");
             return 1;
         }
         // Keep a selected endpoint when possible; otherwise choose the nearer one.
@@ -879,9 +997,9 @@ fn press(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.
         app.drag_branch = branch_hit.index;
         app.drag_moved = false;
         status("Drag branch to move both endpoints · Esc cancels");
-    } else if (viewport.pickSurface(app.mesh, app.camera, @floatCast(e.x), @floatCast(e.y), w, h)) |surface| {
+    } else if (viewport.pickSurface(displayedMesh(), app.camera, @floatCast(e.x), @floatCast(e.y), w, h)) |surface| {
         if (app.mesh.revision == app.revision) {
-            if (viewport.surfacePoint(app.doc, app.mesh, surface)) |id| beginObjectDrag(id);
+            if (viewport.surfacePoint(displayedDocument(), app.mesh, surface)) |id| beginObjectDrag(id);
         } else status("Preview updating · Shift-drag a point to move its object");
     } else {
         app.drag = .orbit;
@@ -921,6 +1039,46 @@ fn motion(_: ?*c.GtkWidget, event: ?*c.GdkEventMotion, _: ?*anyopaque) callconv(
         size[app.resize_axis] = std.math.clamp(size[app.resize_axis] + 2 * app.resize_sign * (dx * sx + dy * sy) / denominator, 0.04, 6);
         app.doc.dimensions(id, size) catch return 1;
         rebuild() catch |err| report(err);
+        return 1;
+    }
+    if (app.drag == .position_key or app.drag == .bend_key) {
+        if (!app.drag_moved and dx * dx + dy * dy <= 9) return 1;
+        const camera = app.start_camera;
+        const f = camera.factor(@floatFromInt(c.gtk_widget_get_allocated_width(app.area)), @floatFromInt(c.gtk_widget_get_allocated_height(app.area)));
+        const delta = core.surface.add(core.surface.scale(camera.right(), dx / f), core.surface.scale(camera.up(), -dy / f));
+        var candidate = app.before orelse return 1;
+        const frame = app.panel.?.playhead;
+        const data = &candidate.anim.data;
+        if (app.drag == .position_key) {
+            data.setPositionKey(app.motion_anchor, frame, core.surface.add(app.start_position, delta)) catch |err| {
+                report(err);
+                return 1;
+            };
+        } else {
+            const local = core.geometry.math.point(app.bend_inverse, core.surface.add(app.bend_tip, delta)) catch return 1;
+            const length = @sqrt(core.surface.dot(local, local));
+            if (length <= 1e-6) return 1;
+            const edge = candidate.edges[app.drag_branch];
+            const endpoints = [2]u32{ edge.a, edge.b };
+            if (frame > 1 and data.bendTrackIndex(endpoints) == null) {
+                _ = data.setBendKey(endpoints, 1, .{ 0, 0, 0 }) catch |err| {
+                    report(err);
+                    return 1;
+                };
+            }
+            const bend = [3]f32{
+                app.bend_twist,
+                -std.math.asin(std.math.clamp(local[2] / length, -1, 1)),
+                std.math.atan2(local[1], local[0]),
+            };
+            _ = data.setBendKey(endpoints, frame, bend) catch |err| {
+                report(err);
+                return 1;
+            };
+        }
+        app.drag_moved = true;
+        app.doc = candidate;
+        refreshAnimationEdit();
         return 1;
     }
     if (app.drag == .branch or app.drag == .object) {
@@ -998,10 +1156,19 @@ fn extend(branch: bool) void {
     showTab(.point);
     commit(before);
 }
-fn addClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+pub fn addClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
     const before = app.doc;
-    app.selected = app.doc.add(.{ 0, 0, 0 }, 0.2) catch |err| {
+    var position: core.surface.V = .{ 0, 0, 0 };
+    for (0..core.document.max_points) |slot| {
+        position = .{ @as(f32, @floatFromInt(slot % 8)) * 0.6, 0, @as(f32, @floatFromInt(slot / 8)) * 0.6 };
+        for (app.doc.pointSlice()) |point| {
+            const offset = core.surface.sub(point.position, position);
+            const separation = point.radius + 0.22;
+            if (core.surface.dot(offset, offset) < separation * separation) break;
+        } else break;
+    }
+    app.selected = app.doc.add(position, 0.2) catch |err| {
         report(err);
         return;
     };
@@ -1262,7 +1429,12 @@ fn key(_: ?*c.GtkWidget, event: ?*c.GdkEventKey, _: ?*anyopaque) callconv(.c) c.
         return 1;
     }
     if (e.state & menu_modifier != 0) return 0; // GTK dispatches the menu shortcuts.
-    if (c.gtk_window_get_focus(@ptrCast(app.window)) != app.area) return 0;
+    const focus = c.gtk_window_get_focus(@ptrCast(app.window));
+    if (e.keyval == ' ' and (focus == app.area or focus == app.panel.?.strip)) {
+        togglePlayClicked(null, null);
+        return 1;
+    }
+    if (focus != app.area) return 0;
     switch (e.keyval) {
         c.GDK_KEY_e => extend(false),
         c.GDK_KEY_b => extend(true),
@@ -1448,7 +1620,6 @@ fn createCommands(root: ?*c.GtkWidget, night: bool) void {
     c.gtk_widget_set_tooltip_text(app.symmetry, "Mirror edits across X");
     signal(app.symmetry, "toggled", &symmetryChanged);
     pack(bar, app.symmetry, false);
-    style(button(bar, "Add isolated point", &addClicked), "suggested-action");
 }
 pub fn page(name: [*:0]const u8) ?*c.GtkWidget {
     const content = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 9);
@@ -1561,11 +1732,6 @@ fn surfaceInspector() void {
     _ = button(app.structure_actions, "Make positive", &addStructure);
     _ = button(app.structure_actions, "Make negative", &cutStructure);
 }
-fn inspectorPageChanged(_: ?*c.GtkWidget, _: ?*c.GtkWidget, page_index: c_uint, data: ?*anyopaque) callconv(.c) void {
-    const panel: ?*c.GtkWidget = @ptrCast(@alignCast(data));
-    const width: c_int = if (page_index == @intFromEnum(Tab.animation)) animation_inspector_min_width else inspector_min_width;
-    c.gtk_widget_set_size_request(panel, width, -1);
-}
 fn create(window: ?*c.GtkWidget) void {
     app.window = window;
     const night = nightPreference();
@@ -1610,8 +1776,7 @@ fn create(window: ?*c.GtkWidget) void {
     pointInspector();
     branchInspector();
     surfaceInspector();
-    anim_ui.createPanel();
-    _ = c.g_signal_connect_data(app.inspector, "switch-page", @ptrCast(&inspectorPageChanged), panel, null, 0);
+    anim_ui.createPanel(root);
     app.status = label("Blank canvas — Add isolated point to begin");
     c.gtk_widget_set_name(app.status, "status-bar");
     pack(root, app.status, false);
@@ -1664,7 +1829,7 @@ pub fn smoke(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     try start(a, io, dir);
 }
 fn smokeTick(_: ?*anyopaque) callconv(.c) c.gboolean {
-    smokeActions() catch |err| {
+    smokeSuite() catch |err| {
         app.smoke_failed = true;
         report(err);
         std.debug.print("UI smoke failed: {s}\n", .{@errorName(err)});
@@ -1672,7 +1837,13 @@ fn smokeTick(_: ?*anyopaque) callconv(.c) c.gboolean {
     _ = c.g_timeout_add(400, &captureTick, null);
     return 0;
 }
-fn smokeActions() !void {
+fn smokeSuite() !void {
+    try smokeActions();
+    try profileSmoke();
+    try playbackSmoke();
+}
+
+noinline fn smokeActions() !void {
     if (c.gtk_widget_get_sensitive(app.copy_x) != 0 or c.gtk_widget_get_sensitive(app.copy_y) != 0) return error.EmptyMirrorCopyEnabled;
     if (c.gtk_widget_get_sensitive(app.split_button) != 0 or c.gtk_widget_get_sensitive(slider(.width).scale) != 0) return error.EmptyInspectorEnabled;
     if (app.doc.generation.mode != .ordinary or c.gtk_combo_box_get_active(app.surface_mode) != 0) return error.BlankSurfaceMode;
@@ -1838,12 +2009,10 @@ fn smokeActions() !void {
     try atomicWrite(app.a, app.io, target, glb);
     newClicked(null, null);
     if (app.doc.point_count != 0 or !equalSaved()) return error.FinalBlankSmokeFailed;
-    try profileSmoke();
-    try playbackSmoke();
 }
 /// Drives the transport synchronously: the smoke runs inside one main-loop
 /// callback, so g_timeout events would not fire on their own.
-fn playbackSmoke() !void {
+noinline fn playbackSmoke() !void {
     if (app.panel == null) return error.AnimPanelMissing;
     var figure: D = .{ .symmetry = false, .segments = 12, .rings = 8 };
     const base = try figure.add(.{ 0, 0, 0 }, 0.2);
@@ -1856,7 +2025,6 @@ fn playbackSmoke() !void {
     try atomicWrite(app.a, app.io, project, bytes);
     try loadAt(project);
     try waitSurface();
-    showTab(.animation);
     try anim_ui.smokeAuthoring();
     const authored = app.doc;
     try saveAt(project);
@@ -1919,7 +2087,6 @@ fn playbackSmoke() !void {
     try saveAt(project);
     try loadAt(project);
     try waitSurface();
-    showTab(.animation);
     anim_ui.setPlayheadFrame(sample_frame);
     try expectAnimationSmokeState(&edited, edited_pose);
     if (!equalSaved()) return error.AnimReopenDirtyProject;
@@ -2219,7 +2386,7 @@ fn heightHandleSmoke() !void {
     }
     if (tested != 2) return error.MissingHeightHandles;
 }
-fn profileSmoke() !void {
+noinline fn profileSmoke() !void {
     const demo = D.carvedDemo();
     const bytes = try demo.encode(app.a);
     defer app.a.free(bytes);

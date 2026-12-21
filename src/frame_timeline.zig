@@ -220,13 +220,13 @@ pub const Painter = struct {
         if (frame < painter.grid.first or frame > painter.grid.visibleEnd()) return;
         const x = painter.grid.left(frame) + cell / 2;
         const y = ruler_height + 14 + asFloat(row) * row_height;
-        if (selected) {
-            c.cairo_set_source_rgb(cr, 1, 0.83, 0.44);
-            c.cairo_arc(cr, x, y, 5, 0, std.math.tau);
-            c.cairo_fill(cr);
-            c.cairo_set_source_rgb(cr, 0.12, 0.14, 0.16);
-        } else c.cairo_set_source_rgb(cr, 0.09, 0.15, 0.21);
-        c.cairo_arc(cr, x, y, if (selected) 3 else 3.5, 0, std.math.tau);
+        c.cairo_set_source_rgb(cr, 1, if (selected) 0.94 else 0.72, if (selected) 0.68 else 0.24);
+        const size: f64 = if (selected) 5.5 else 4.5;
+        c.cairo_move_to(cr, x, y - size);
+        c.cairo_line_to(cr, x + size, y);
+        c.cairo_line_to(cr, x, y + size);
+        c.cairo_line_to(cr, x - size, y);
+        c.cairo_close_path(cr);
         c.cairo_fill(cr);
     }
 

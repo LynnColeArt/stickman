@@ -6,15 +6,15 @@
 const std = @import("std");
 const geometry = @import("geometry");
 
-pub const max_tracks = 16;
+pub const max_tracks = 64;
 pub const max_shapes = 8;
 pub const max_keys = 128;
 pub const max_fps = 240;
-pub const max_clip = 1 << 20;
+pub const max_clip = std.math.maxInt(u32);
 
 pub const Interp = enum { step, linear, cubic };
 pub const Loop = struct { first: u32, last: u32 };
-pub const TrackKind = enum { bend, weight };
+pub const TrackKind = enum { bend, weight, position };
 
 /// Sampling error of a track with no keys.
 pub const EmptyTrack = error{EmptyTrack};
@@ -22,6 +22,7 @@ pub const EmptyTrack = error{EmptyTrack};
 pub const Value = union(enum) {
     bend: [3]f32,
     weight: f32,
+    position: [3]f32,
 };
 
 pub const Key = struct { frame: u32, value: Value };
@@ -30,6 +31,7 @@ pub const Track = struct {
     kind: TrackKind,
     edge: [2]u32 = .{ 0, 0 },
     shape: usize = 0,
+    point: u32 = 0,
     interp: Interp = .linear,
     key_count: usize = 0,
     keys: [max_keys]Key = @splat(.{ .frame = 0, .value = .{ .weight = 0 } }),
@@ -63,6 +65,10 @@ pub const Track = struct {
                 if (self.kind != .bend) return error.InvalidTrack;
                 for (radians) |r| if (!std.math.isFinite(r) or @abs(r) > 16) return error.InvalidKey;
             },
+            .position => |position| {
+                if (self.kind != .position) return error.InvalidTrack;
+                for (position) |coordinate| if (!std.math.isFinite(coordinate)) return error.InvalidKey;
+            },
             .weight => |weight| {
                 if (self.kind != .weight) return error.InvalidTrack;
                 if (!std.math.isFinite(weight) or weight < 0 or weight > 1) return error.InvalidKey;
@@ -72,7 +78,7 @@ pub const Track = struct {
 
     /// Insert or replace. Keys stay sorted with strictly increasing frames.
     pub fn setKey(self: *Track, key: Key) !void {
-        if (key.frame == 0 or key.frame > max_clip) return error.InvalidKey;
+        if (key.frame == 0) return error.InvalidKey;
         try self.checkValue(key.value);
         if (self.findKey(key.frame)) |at| {
             self.keys[at] = key;
@@ -99,7 +105,7 @@ pub const Track = struct {
     pub fn moveKey(self: *Track, from: u32, to: u32) !void {
         const start = self.findKey(from) orelse return error.MissingKey;
         if (from == to) return;
-        if (to == 0 or to > max_clip) return error.InvalidKey;
+        if (to == 0) return error.InvalidKey;
         if (self.findKey(to) != null) return error.KeyFrameOccupied;
 
         const value = self.keys[start].value;
@@ -156,6 +162,15 @@ pub const Track = struct {
         };
     }
 
+    pub fn samplePosition(self: *const Track, time: f64) ![3]f32 {
+        if (self.kind != .position) return error.InvalidTrack;
+        return .{
+            @floatCast(try self.scalarComponent(0, time)),
+            @floatCast(try self.scalarComponent(1, time)),
+            @floatCast(try self.scalarComponent(2, time)),
+        };
+    }
+
     pub fn sampleWeight(self: *const Track, time: f64) !f32 {
         if (self.kind != .weight) return error.InvalidTrack;
         if (self.key_count == 0) return 0;
@@ -165,7 +180,7 @@ pub const Track = struct {
 
 fn componentOf(value: Value, axis: usize) f64 {
     return switch (value) {
-        .bend => |radians| radians[axis],
+        .bend, .position => |vector| vector[axis],
         .weight => |weight| weight,
     };
 }
@@ -196,7 +211,7 @@ pub const Clock = struct {
     /// Ruler position matching `trackTime`.
     pub fn displayFrame(self: Clock, seconds: f64) !u32 {
         const time = try self.trackTime(seconds);
-        const frame: u32 = @intFromFloat(@floor(time));
+        const frame: u32 = @intFromFloat(@floor(@min(time, @as(f64, @floatFromInt(max_clip)))));
         return @min(if (self.loop) |l| l.last else self.end, @max(1, frame));
     }
 };
@@ -204,6 +219,7 @@ pub const Clock = struct {
 pub const Data = struct {
     clock: Clock = .{},
     root: ?u32 = null,
+    export_range: ?Loop = null,
     track_count: usize = 0,
     tracks: [max_tracks]Track = @splat(Track{ .kind = .bend }),
 
@@ -229,6 +245,27 @@ pub const Data = struct {
             if (t.kind == .bend and Track.sameEdge(t.edge, edge)) return t;
         }
         return null;
+    }
+
+    pub fn positionTrackIndex(self: *const Data, point: u32) ?usize {
+        for (self.tracks[0..self.track_count], 0..) |*t, i| {
+            if (t.kind == .position and t.point == point) return i;
+        }
+        return null;
+    }
+
+    pub fn setPositionKey(self: *Data, point: u32, frame: u32, position: [3]f32) !void {
+        if (self.positionTrackIndex(point)) |i| {
+            try self.tracks[i].setKey(.{ .frame = frame, .value = .{ .position = position } });
+        } else {
+            if (self.track_count == max_tracks) return error.TrackLimit;
+            var position_track: Track = .{ .kind = .position, .point = point };
+            if (frame > 1) try position_track.setKey(.{ .frame = 1, .value = .{ .position = .{ 0, 0, 0 } } });
+            try position_track.setKey(.{ .frame = frame, .value = .{ .position = position } });
+            self.tracks[self.track_count] = position_track;
+            self.track_count += 1;
+        }
+        self.fixup();
     }
 
     pub fn weightTrack(self: *Data, shape: usize) ?*Track {
@@ -288,36 +325,32 @@ pub const ValidateError = error{
 /// All structural guarantees the file format promises (section 12).
 pub fn validate(data: *const Data, shape_count: usize) !void {
     if (data.clock.fps == 0 or data.clock.fps > max_fps) return error.InvalidClock;
-    if (data.clock.end < 1 or data.clock.end > max_clip) return error.InvalidClock;
+    if (data.clock.end < 1) return error.InvalidClock;
     if (data.track_count > max_tracks or shape_count > max_shapes) return error.InvalidTrack;
-    if (data.clock.loop) |l| {
-        if (l.first < 1 or l.last < l.first or l.last > max_clip) return error.InvalidClock;
+    for ([_]?Loop{ data.clock.loop, data.export_range }) |range| {
+        if (range) |r| if (r.first == 0 or r.last < r.first) return error.InvalidClock;
     }
-    var seen_edges: [max_tracks][2]u32 = undefined;
-    var seen_shapes: [max_tracks]usize = undefined;
     for (data.tracks[0..data.track_count], 0..) |*t, i| {
         switch (t.kind) {
-            .bend => {
-                if (t.edge[0] == 0 or t.edge[1] == 0 or t.edge[0] == t.edge[1]) return error.InvalidTrack;
-                for (seen_edges[0..i]) |other| if (Track.sameEdge(other, t.edge)) return error.DuplicateTrack;
-                seen_edges[i] = t.edge;
-            },
-            .weight => {
-                if (t.shape >= shape_count) return error.InvalidTrack;
-                for (seen_shapes[0..i]) |other| if (other == t.shape) return error.DuplicateTrack;
-                seen_shapes[i] = t.shape;
-            },
+            .bend => if (t.edge[0] == 0 or t.edge[1] == 0 or t.edge[0] == t.edge[1]) return error.InvalidTrack,
+            .weight => if (t.shape >= shape_count) return error.InvalidTrack,
+            .position => if (t.point == 0) return error.InvalidTrack,
+        }
+        for (data.tracks[0..i]) |*other| {
+            if (other.kind != t.kind) continue;
+            const same = switch (t.kind) {
+                .bend => Track.sameEdge(other.edge, t.edge),
+                .weight => other.shape == t.shape,
+                .position => other.point == t.point,
+            };
+            if (same) return error.DuplicateTrack;
         }
         if (t.key_count > max_keys) return error.InvalidTrack;
         var prior: u32 = 0;
         for (t.keys[0..t.key_count], 0..) |key, k| {
-            if (key.frame == 0 or key.frame > max_clip or (k != 0 and key.frame <= prior)) return error.InvalidTrack;
-            if ((t.kind == .bend and key.value != .bend) or (t.kind == .weight and key.value != .weight)) return error.InvalidTrack;
+            if (key.frame == 0 or (k != 0 and key.frame <= prior)) return error.InvalidTrack;
             prior = key.frame;
-            switch (key.value) {
-                .bend => |radians| for (radians) |r| if (!std.math.isFinite(r) or @abs(r) > 16) return error.InvalidTrack,
-                .weight => |weight| if (!std.math.isFinite(weight) or weight < 0 or weight > 1) return error.InvalidTrack,
-            }
+            t.checkValue(key.value) catch return error.InvalidTrack;
         }
     }
 }
@@ -346,7 +379,7 @@ test "key moves reject collisions and preserve order, values and track settings"
     try track.setKey(.{ .frame = 12, .value = .{ .weight = 0.75 } });
     const original = track;
     try std.testing.expectError(error.KeyFrameOccupied, track.moveKey(1, 12));
-    try std.testing.expectError(error.InvalidKey, track.moveKey(6, max_clip + 1));
+    try std.testing.expectError(error.InvalidKey, track.moveKey(6, 0));
     try std.testing.expectError(error.MissingKey, track.moveKey(3, 4));
     try track.moveKey(6, 6);
     try std.testing.expectEqualDeep(original, track);
@@ -421,5 +454,5 @@ test "loop display and key bounds preserve valid frame numbers" {
     try std.testing.expectEqual(@as(u32, 11), try clock.displayFrame(0.2));
     var track = Track.bendTrack(.{ 1, 2 });
     try std.testing.expectError(error.InvalidKey, track.setKey(.{ .frame = 0, .value = .{ .bend = .{ 0, 0, 0 } } }));
-    try std.testing.expectError(error.InvalidKey, track.setKey(.{ .frame = max_clip + 1, .value = .{ .bend = .{ 0, 0, 0 } } }));
+    try track.setKey(.{ .frame = max_clip, .value = .{ .bend = .{ 0, 0, 0 } } });
 }

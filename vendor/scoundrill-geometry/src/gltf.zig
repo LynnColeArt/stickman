@@ -7,12 +7,12 @@ const V = std.json.Value;
 pub const Shape = struct { name: []const u8, deltas: []const g.Vec3, context: ?g.corrective.Context = null, revision: ?u64 = null };
 const ShapeContext = struct { context: g.corrective.Context, revision: u64 };
 pub const Skeleton = struct { parents: []const ?u32, rest_local: []const g.math.Mat4, inverse_bind: ?[]const g.math.Mat4 = null, root: ?u32 = null, name: ?[]const u8 = null };
-/// LINEAR animation. Rotation keys replace the joint's local rest rotation
+/// LINEAR animation. Translation keys are absolute local offsets. Rotation keys replace the joint's local rest rotation
 /// (glTF XYZW). Weight tracks address one shape slot in native assets. Export
 /// combines them into one glTF channel, sampling every slot at the union of
 /// their key times. Untracked slots retain their default mesh weight.
-pub const ChannelKind = enum { rotation, weights };
-pub const ChannelKey = struct { seconds: f64, rotation: ?[4]f64 = null, weight: ?f32 = null };
+pub const ChannelKind = enum { rotation, translation, weights };
+pub const ChannelKey = struct { seconds: f64, rotation: ?[4]f64 = null, translation: ?g.Vec3 = null, weight: ?f32 = null };
 pub const Channel = struct { target: u32, kind: ChannelKind, keys: []const ChannelKey, slot: u32 = 0 };
 pub const Animation = struct { name: ?[]const u8 = null, channels: []const Channel = &.{} };
 pub const Asset = struct { schema_version: u32 = 1, mesh: g.Mesh, shapes: []const Shape = &.{}, skeleton: ?Skeleton = null, name: []const u8 = "mesh", node_name: ?[]const u8 = null, scene_name: ?[]const u8 = null, shape_weights: []const f32 = &.{}, color_attribute: ?[]const u8 = null, tangent_attribute: ?[]const u8 = null, animations: []const Animation = &.{} };
@@ -177,11 +177,11 @@ fn jointTrs(matrix: g.math.Mat4) !g.animation.Trs {
     return trs;
 }
 
-fn rotationTargets(a: A, animations: []const Animation, joint_count: usize) ![]bool {
+fn animatedTargets(a: A, animations: []const Animation, joint_count: usize) ![]bool {
     const targets = try a.alloc(bool, joint_count);
     @memset(targets, false);
     for (animations) |animation| for (animation.channels) |channel| {
-        if (channel.kind != .rotation) continue;
+        if (channel.kind == .weights) continue;
         if (channel.target >= joint_count) return error.InvalidGltfAnimation;
         targets[channel.target] = true;
     };
@@ -205,10 +205,10 @@ fn validateQuaternion(quat: [4]f64) !void {
     if (!std.math.isFinite(squared) or @abs(squared - 1) > 1e-5) return error.InvalidGltfQuaternion;
 }
 
-fn appendAnimationChannel(writer: *Writer, channels: *V, samplers: *V, target: AnimTarget, times: []const f32, values: []const f32, rotation: bool) !void {
+fn appendAnimationChannel(writer: *Writer, channels: *V, samplers: *V, target: AnimTarget, times: []const f32, values: []const f32, components: usize, kind: []const u8) !void {
     const a = writer.a;
     const input = try writer.floatAccessor(times, 1, "SCALAR", true, null);
-    const output = try writer.floatAccessor(values, if (rotation) 4 else 1, if (rotation) "VEC4" else "SCALAR", false, null);
+    const output = try writer.floatAccessor(values, components, kind, false, null);
     try append(a, channels, .{ .sampler = samplers.array.items.len, .target = target });
     try append(a, samplers, .{ .input = input, .output = output, .interpolation = "LINEAR" });
 }
@@ -248,7 +248,7 @@ fn appendWeightChannel(writer: *Writer, channels: *V, samplers: *V, joined: []f3
             weights[i * tracks.len + slot] = weight;
         }
     }
-    try appendAnimationChannel(writer, channels, samplers, .{ .node = 0, .path = "weights" }, times, weights, false);
+    try appendAnimationChannel(writer, channels, samplers, .{ .node = 0, .path = "weights" }, times, weights, 1, "SCALAR");
 }
 
 fn encodeAnimations(writer: *Writer, asset: Asset) !V {
@@ -257,10 +257,12 @@ fn encodeAnimations(writer: *Writer, asset: Asset) !V {
     if (asset.animations.len == 0) return animations;
     if (asset.shape_weights.len != 0 and asset.shape_weights.len != asset.shapes.len) return error.InvalidShapeSize;
     const rotations = try a.alloc(bool, if (asset.skeleton) |sk| sk.parents.len else 0);
+    const translations = try a.alloc(bool, rotations.len);
     const weights = try a.alloc(WeightTrack, asset.shapes.len);
     for (asset.animations) |animation| {
         if (animation.channels.len == 0) return error.EmptyGltfAnimation;
         @memset(rotations, false);
+        @memset(translations, false);
         @memset(weights, .{});
         var joined: std.ArrayList(f32) = .empty;
         var samplers = array(a);
@@ -273,7 +275,7 @@ fn encodeAnimations(writer: *Writer, asset: Asset) !V {
                     rotations[channel.target] = true;
                     const quats = try a.alloc(f32, try mul(times.len, 4));
                     for (channel.keys, 0..) |key, i| {
-                        if (key.weight != null) return error.InvalidGltfAnimation;
+                        if (key.weight != null or key.translation != null) return error.InvalidGltfAnimation;
                         const quat = key.rotation orelse return error.InvalidGltfAnimation;
                         try validateQuaternion(quat);
                         const normalized = try g.animation.quaternion(quat);
@@ -283,12 +285,23 @@ fn encodeAnimations(writer: *Writer, asset: Asset) !V {
                         };
                         for (normalized, 0..) |x, j| quats[i * 4 + j] = @floatCast(if (dot < 0) -x else x);
                     }
-                    try appendAnimationChannel(writer, &channels, &samplers, .{ .node = channel.target + 1, .path = "rotation" }, times, quats, true);
+                    try appendAnimationChannel(writer, &channels, &samplers, .{ .node = channel.target + 1, .path = "rotation" }, times, quats, 4, "VEC4");
+                },
+                .translation => {
+                    if (channel.target >= translations.len or translations[channel.target]) return error.InvalidGltfAnimation;
+                    translations[channel.target] = true;
+                    const values = try a.alloc(f32, try mul(times.len, 3));
+                    for (channel.keys, 0..) |key, i| {
+                        if (key.rotation != null or key.weight != null) return error.InvalidGltfAnimation;
+                        const position = key.translation orelse return error.InvalidGltfAnimation;
+                        @memcpy(values[i * 3 ..][0..3], &position);
+                    }
+                    try appendAnimationChannel(writer, &channels, &samplers, .{ .node = channel.target + 1, .path = "translation" }, times, values, 3, "VEC3");
                 },
                 .weights => {
                     if (channel.target != 0 or channel.slot >= weights.len or weights[channel.slot].keys.len != 0) return error.InvalidGltfAnimation;
                     for (channel.keys) |key| {
-                        if (key.rotation != null) return error.InvalidGltfAnimation;
+                        if (key.rotation != null or key.translation != null) return error.InvalidGltfAnimation;
                         const weight = key.weight orelse return error.InvalidGltfAnimation;
                         if (!std.math.isFinite(weight)) return error.NonFiniteGltf;
                     }
@@ -414,7 +427,7 @@ pub fn encode(backing: A, asset: Asset) ![]u8 {
         try set(a, &mesh_node, "skin", @as(u32, 0));
         try nodes.array.append(mesh_node);
         var joints = array(a);
-        const animated_joints = try rotationTargets(a, asset.animations, skeleton.parents.len);
+        const animated_joints = try animatedTargets(a, asset.animations, skeleton.parents.len);
         for (skeleton.parents, skeleton.rest_local, 0..) |parent, matrix, i| {
             try g.math.validateAffine(matrix);
             var node = object(a);
@@ -934,9 +947,11 @@ fn decodeAnimations(reader: Reader, mesh_index: usize, shape_count: usize) ![]co
     const joints: []const usize = if (doc.skins.len == 0) &.{} else doc.skins[0].joints;
     const result = try a.alloc(Animation, doc.animations.len);
     const rotations = try a.alloc(bool, joints.len);
+    const translations = try a.alloc(bool, joints.len);
     for (doc.animations, result) |animation, *output| {
         if (animation.channels.len == 0 or animation.samplers.len == 0) return error.EmptyGltfAnimation;
         @memset(rotations, false);
+        @memset(translations, false);
         var weights_seen = false;
         var channels: std.ArrayList(Channel) = .empty;
         for (animation.channels) |channel| {
@@ -967,6 +982,17 @@ fn decodeAnimations(reader: Reader, mesh_index: usize, shape_count: usize) ![]co
                     key.* = .{ .seconds = seconds, .rotation = quat };
                 }
                 try channels.append(a, .{ .target = joint, .kind = .rotation, .keys = keys });
+            } else if (std.mem.eql(u8, channel.target.path, "translation")) {
+                const joint = try jointForNode(joints, channel.target.node);
+                if (translations[joint]) return error.InvalidGltfAnimation;
+                translations[joint] = true;
+                const values = try animationAccessor(reader, sampler.output, 3, "VEC3");
+                if (values.len != try mul(times.len, 3)) return error.InvalidGltfAnimation;
+                const keys = try a.alloc(ChannelKey, times.len);
+                for (times, keys, 0..) |seconds, *key, i| {
+                    key.* = .{ .seconds = seconds, .translation = values[i * 3 ..][0..3].* };
+                }
+                try channels.append(a, .{ .target = joint, .kind = .translation, .keys = keys });
             } else if (std.mem.eql(u8, channel.target.path, "weights")) {
                 if (channel.target.node != mesh_index or weights_seen or shape_count == 0) return error.InvalidGltfAnimation;
                 weights_seen = true;
@@ -1067,7 +1093,13 @@ test "animated GLB preserves clips, local rotations and the union of eight shape
             .{ .target = 0, .slot = 0, .kind = .weights, .keys = &.{ .{ .seconds = 0, .weight = 0 }, .{ .seconds = 1, .weight = 1 } } },
             .{ .target = 0, .slot = 7, .kind = .weights, .keys = &.{ .{ .seconds = 0.5, .weight = 0.5 }, .{ .seconds = 1, .weight = 0 } } },
         } },
-        .{ .name = "rotation only", .channels = &.{rotation} },
+        .{ .name = "joint transform", .channels = &.{
+            rotation,
+            .{ .target = 0, .kind = .translation, .keys = &.{
+                .{ .seconds = 0, .translation = .{ 2, 3, 4 } },
+                .{ .seconds = 1, .translation = .{ 2, 4, 4 } },
+            } },
+        } },
     };
     const glb = try encodeGlb(a, asset);
     defer a.free(glb);
@@ -1087,6 +1119,7 @@ test "animated GLB preserves clips, local rotations and the union of eight shape
     try std.testing.expectEqual(@as(f32, 0.5), clips[0].channels[8].keys[0].weight.?);
     try std.testing.expectEqual(@as(f64, 1), clips[1].channels[0].keys[1].seconds);
     try std.testing.expectEqual([4]f64{ 0, 0, 1, 0 }, clips[1].channels[0].keys[1].rotation.?);
+    try std.testing.expectEqual([3]f32{ 2, 4, 4 }, clips[1].channels[1].keys[1].translation.?);
     const second = try encodeGlb(a, imported.asset);
     defer a.free(second);
     var roundtrip = try decode(a, second);

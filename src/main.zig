@@ -3,7 +3,6 @@ const core = @import("core");
 const ui = @import("ui.zig");
 const view = @import("viewport.zig");
 
-
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -87,7 +86,7 @@ fn writeAnimDemos(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
         defer mesh.deinit(a);
         var rig = try core.rig.derive(a, &doc);
         defer rig.deinit();
-        const weights = try core.rig_weights.auto(a, mesh.positions, &rig, &doc);
+        const weights = try core.rig_weights.auto(a, &mesh, &rig, &doc);
         defer a.free(weights);
         const rate: f64 = @floatFromInt(@max(1, doc.anim.data.clock.fps));
         const mid_seconds = @as(f64, @floatFromInt(doc.anim.data.clock.end)) / rate / 2.0;
