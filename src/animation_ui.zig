@@ -809,30 +809,15 @@ fn deleteKeyClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
         ui.status("No key at the playhead on the selected row");
         return;
     }
-    if (track.kind == .position) {
-        const before = ui.app.doc;
-        const data_mut = &ui.app.doc.anim.data;
-        const index = panel.selected_row.?;
-        const selected = &data_mut.tracks[index];
-        _ = selected.removeKey(panel.playhead);
-        if (selected.key_count == 0) {
-            std.mem.copyForwards(anim_mod.Track, data_mut.tracks[index .. data_mut.track_count - 1], data_mut.tracks[index + 1 .. data_mut.track_count]);
-            data_mut.track_count -= 1;
-            data_mut.tracks[data_mut.track_count] = .{ .kind = .bend };
-            panel.selected_row = null;
-        }
-        data_mut.fixup();
-        ui.commit(before);
-        return;
-    }
+    const keep_selection = track.kind == .position and track.key_count > 1;
     const op: edits.Edit = switch (track.kind) {
-        .position => unreachable,
+        .position => .{ .remove_position_key = .{ .point = track.point, .frame = panel.playhead } },
         .bend => .{ .remove_bend_key = .{ .edge = track.edge, .frame = panel.playhead } },
         .weight => .{ .remove_weight_key = .{ .shape = track.shape, .frame = panel.playhead } },
     };
     const ops = [_]edits.Edit{op};
     commitOps(&ops);
-    panel.selected_row = null;
+    if (!keep_selection) panel.selected_row = null;
 }
 
 /// Exercise the real authoring callbacks on a fresh ordinary figure.
@@ -860,13 +845,7 @@ pub fn smokeAuthoring() !void {
     if (clock().loop == null) return error.SmokeLoopMissing;
     c.gtk_toggle_button_set_active(@ptrCast(panel.loop_toggle), 0);
     if (clock().loop != null) return error.SmokeLoopNotRemoved;
-    // Translate the target as a whole so its surface keeps vertex correspondence.
-    const rest = ui.app.doc;
-    var target = rest;
-    try target.translateObject(edge.a, .{ 0, 0, 0.125 });
-    _ = try target.captureShape("smoke-shape");
-    ui.app.doc.anim = target.anim;
-    ui.commit(rest);
+    try smokeCaptureShape(edge.a);
     if (ui.app.doc.anim.shape_count != 1 or ui.app.doc.anim.data.track_count != 2) return error.SmokeShapeMissing;
     panel.selected_row = 1;
     setPlayheadFrame(6);
@@ -875,6 +854,16 @@ pub fn smokeAuthoring() !void {
     const weight_track = ui.app.doc.anim.data.track(1) orelse return error.SmokeWeightTrackMissing;
     const key = weight_track.findKey(6) orelse return error.SmokeWeightKeyMissing;
     if (weight_track.keys[key].value.weight != 0.75) return error.SmokeWeightIncorrect;
+}
+
+noinline fn smokeCaptureShape(point: u32) !void {
+    // Translate the target as a whole so its surface keeps vertex correspondence.
+    const rest = ui.app.doc;
+    var target = rest;
+    try target.translateObject(point, .{ 0, 0, 0.125 });
+    _ = try target.captureShape("smoke-shape");
+    ui.app.doc.anim = target.anim;
+    ui.commit(rest);
 }
 
 pub fn smokeExportRange() !void {

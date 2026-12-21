@@ -134,6 +134,48 @@ async def check(workspace: Path) -> None:
         asset = json.loads(glb[20:20 + chunk_len])
         assert asset["animations"][0]["channels"] and asset["animations"][0]["samplers"]
 
+        # Author a timeline from scratch and check the saved native tracks.
+        clip = "timeline.stick.json"
+        keyed = (await call("create_model", path=clip, operations=[
+            {"op": "add_point", "position": [0, 0, 0]},
+            {"op": "add_point", "position": [0, 1, 0]},
+            {"op": "connect", "endpoints": [1, 2]},
+            {"op": "set_animation_root", "root": 1},
+            {"op": "set_frame_rate", "fps": 24},
+            {"op": "set_loop", "loop": {"first": 1, "last": 60}},
+            {"op": "set_export_range", "range": {"first": 5, "last": 55}},
+            {"op": "set_position_key", "point": 2, "frame": 60, "position": [1, 0, 0]},
+            {"op": "set_bend_key", "edge": [1, 2], "frame": 5, "radians": [0, 0, 0.5]},
+            {"op": "capture_shape", "name": "test"},
+            {"op": "set_weight_key", "shape": 0, "frame": 5, "weight": 0.75},
+        ])).structuredContent
+        assert keyed == (await call("inspect_model", path=clip)).structuredContent
+        data = keyed["model"]["animation"]
+        assert data["fps"] == 24 and data["loop"] == {"first": 1, "last": 60}
+        assert data["export_range"] == {"first": 5, "last": 55}
+        tracks = {t["kind"]: t["keys"] for t in data["tracks"]}
+        assert [k["frame"] for k in tracks["position"]] == [1, 60]
+        assert tracks["bend"][0]["radians"] == [0, 0, 0.5]
+        assert tracks["weight"][-1]["weight"] == 0.75
+        await call("edit_model", "InvalidSelection", path=clip, revision=keyed["revision"], operations=[
+            {"op": "remove_position_key", "point": 1, "frame": 60},
+            {"op": "set_position_key", "point": 99, "frame": 5, "position": [1, 0, 0]},
+        ])
+        assert keyed == (await call("inspect_model", path=clip)).structuredContent
+        cleared = (await call("edit_model", path=clip, revision=keyed["revision"], operations=[
+            {"op": "remove_position_key", "point": 1, "frame": 60},
+            {"op": "remove_position_key", "point": 2, "frame": 1},
+            {"op": "remove_bend_key", "edge": [1, 2], "frame": 5},
+            {"op": "remove_weight_key", "shape": 0, "frame": 5},
+            {"op": "delete_shape", "index": 0},
+            {"op": "set_animation_root", "root": None},
+            {"op": "set_loop", "loop": None},
+            {"op": "set_export_range", "range": None},
+        ])).structuredContent
+        data = cleared["model"]["animation"]
+        assert data["export_full"] and "loop" not in data and "root" not in data
+        assert data["tracks"] == [] and data["shapes"] == []
+
 
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:

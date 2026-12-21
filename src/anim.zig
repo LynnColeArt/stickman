@@ -277,11 +277,16 @@ pub const Data = struct {
         self.fixup();
     }
 
-    pub fn weightTrack(self: *Data, shape: usize) ?*Track {
-        for (self.tracks[0..self.track_count]) |*t| {
-            if (t.kind == .weight and t.shape == shape) return t;
+    pub fn weightTrackIndex(self: *const Data, shape: usize) ?usize {
+        for (self.tracks[0..self.track_count], 0..) |*t, i| {
+            if (t.kind == .weight and t.shape == shape) return i;
         }
         return null;
+    }
+
+    pub fn weightTrack(self: *Data, shape: usize) ?*Track {
+        const index = self.weightTrackIndex(shape) orelse return null;
+        return &self.tracks[index];
     }
 
     /// Insert-or-vivify is the edit surface: setting a bend key on a branch
@@ -301,6 +306,11 @@ pub const Data = struct {
     /// Removing the last key of a bend track removes the track itself.
     pub fn removeBendKey(self: *Data, edge: [2]u32, frame: u32) bool {
         const index = self.bendTrackIndex(edge) orelse return false;
+        return self.removeTrackKey(index, frame);
+    }
+
+    pub fn removeTrackKey(self: *Data, index: usize, frame: u32) bool {
+        if (index >= self.track_count) return false;
         if (!self.tracks[index].removeKey(frame)) return false;
         if (self.tracks[index].key_count == 0) {
             std.mem.copyForwards(Track, self.tracks[index .. self.track_count - 1], self.tracks[index + 1 .. self.track_count]);

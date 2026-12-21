@@ -34,6 +34,10 @@ Position = Annotated[tuple[Coordinate, Coordinate, Coordinate], Field(descriptio
 Endpoints = Annotated[tuple[PointId, PointId], Field(description="The two point IDs, in either order")]
 ColorChannel = Annotated[float, Field(strict=True, ge=0, le=1)]
 Scale = Annotated[float, Field(strict=True, ge=0.1, le=3)]
+Frame = Annotated[int, Field(strict=True, ge=1, le=2**32 - 1)]
+Angle = Annotated[float, Field(strict=True, ge=-16, le=16)]
+Offset = Annotated[float, Field(strict=True, allow_inf_nan=False)]
+ShapeIndex = Annotated[int, Field(strict=True, ge=0, le=7, description="Zero-based index in animation.shapes")]
 
 
 class Edit(BaseModel):
@@ -96,9 +100,86 @@ class SetSurface(Edit):
     refine: bool | None = None
 
 
+class FrameRange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    first: Frame
+    last: Frame
+
+
+class SetFrameRate(Edit):
+    op: Literal["set_frame_rate"]
+    fps: int = Field(strict=True, ge=1, le=240)
+
+
+class SetLoop(Edit):
+    op: Literal["set_loop"]
+    loop: FrameRange | None = Field(description="Inclusive playback range, or null to disable looping")
+
+
+class SetExportRange(Edit):
+    op: Literal["set_export_range"]
+    range: FrameRange | None = Field(description="Inclusive export range, or null for the whole clip")
+
+
+class SetPositionKey(Edit):
+    op: Literal["set_position_key"]
+    point: PointId
+    frame: Frame
+    position: tuple[Offset, Offset, Offset] = Field(description="Object offset from its rest position in meters, XYZ")
+
+
+class RemovePositionKey(Edit):
+    op: Literal["remove_position_key"]
+    point: PointId
+    frame: Frame
+
+
+class SetAnimationRoot(Edit):
+    op: Literal["set_animation_root"]
+    root: PointId | None = Field(description="Root point ID, or null for automatic selection")
+
+
+class SetBendKey(Edit):
+    op: Literal["set_bend_key"]
+    edge: Endpoints
+    frame: Frame
+    radians: tuple[Angle, Angle, Angle]
+
+
+class RemoveBendKey(Edit):
+    op: Literal["remove_bend_key"]
+    edge: Endpoints
+    frame: Frame
+
+
+class CaptureShape(Edit):
+    op: Literal["capture_shape"]
+    name: str = Field(min_length=1, max_length=48)
+
+
+class DeleteShape(Edit):
+    op: Literal["delete_shape"]
+    index: ShapeIndex
+
+
+class SetWeightKey(Edit):
+    op: Literal["set_weight_key"]
+    shape: ShapeIndex
+    frame: Frame
+    weight: float = Field(strict=True, ge=0, le=1)
+
+
+class RemoveWeightKey(Edit):
+    op: Literal["remove_weight_key"]
+    shape: ShapeIndex
+    frame: Frame
+
+
 Operation = Annotated[
     AddPoint | UpdatePoint | DeletePoint | Connect | SplitBranch | UpdateBranch
-    | Disconnect | SetObjectColor | SetSurface,
+    | Disconnect | SetObjectColor | SetSurface | SetFrameRate | SetLoop | SetExportRange
+    | SetPositionKey | RemovePositionKey | SetAnimationRoot | SetBendKey | RemoveBendKey
+    | CaptureShape | DeleteShape | SetWeightKey | RemoveWeightKey,
     Field(discriminator="op"),
 ]
 Operations = Annotated[list[Operation], Field(max_length=512)]
@@ -159,7 +240,7 @@ def live_socket(session_id: str) -> Path:
 
 def native_operations(operations: list[Edit]) -> list[dict]:
     return [
-        {operation.op: operation.model_dump(mode="json", exclude={"op"}, exclude_none=True)}
+        {operation.op: operation.model_dump(mode="json", exclude={"op"})}
         for operation in operations
     ]
 
@@ -432,6 +513,8 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
         A live batch is one undo step and leaves saving to the editor. New point IDs start at
         model.next_id. Setting a point or branch negative enables Fused mode.
+        Frames start at 1. Position keys translate the connected object relative to rest.
+        Bend keys use XYZ radians. Shape indices start at 0. Playback stays in the editor.
         """
         if match := LIVE_PATH.fullmatch(path):
             result = await live_request(match[1], "edit", revision=revision, operations=native_operations(operations))

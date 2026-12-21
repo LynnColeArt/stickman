@@ -128,10 +128,10 @@ fn collectJob(_: ?*anyopaque) callconv(.c) c.gboolean {
             if (job.request.revision == app.revision) {
                 // Move the worker-owned buffers onto the UI allocator only after completion.
                 if (copyPreview(mesh.*)) |_| {
-                    refresh();
                     var text_buffer: [96]u8 = undefined;
                     const text = std.fmt.bufPrintZ(&text_buffer, "{s} surface · {d} triangles", .{ if (app.mesh.mode == .ordinary) "Regular" else "Fused", app.mesh.indices.len / 3 }) catch "Surface ready";
                     status(text);
+                    refreshPose();
                 } else |err| report(err);
             }
         } else if (job.request.revision == app.revision) {
@@ -324,18 +324,25 @@ fn rebuild() !void {
     refresh();
 }
 fn refreshAnimationEdit() void {
-    // Animation-only edits reuse the surface and resample any visible pose.
     app.animation_revision += 1;
-    if (app.player.playing or app.player.posed != null) {
+    refreshPose();
+}
+
+fn refreshPose() void {
+    // The first live key may arrive before the first seek, or while a new
+    // surface is being built. Sample only against the matching mesh.
+    const panel = &app.panel.?;
+    if (!panel.rest_edit and app.mesh.revision == app.revision) {
         const updated = if (app.player.playing)
             app.player.poseAt(&app.doc, &app.mesh, app.revision, app.animation_revision, app.player.seconds)
         else
-            app.player.poseFrame(&app.doc, &app.mesh, app.revision, app.animation_revision, @floatFromInt(app.panel.?.playhead));
+            app.player.poseFrame(&app.doc, &app.mesh, app.revision, app.animation_revision, @floatFromInt(panel.playhead));
         _ = updated catch |err| {
             app.player.clearPose();
             report(err);
         };
     }
+    anim_ui.refreshSelectedSample();
     refresh();
 }
 
@@ -387,7 +394,7 @@ fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request
         .edit => {
             if (!matches) {
                 result.status = .conflict;
-            } else if (app.before != null or app.file_dialog) {
+            } else if (app.before != null or app.panel.?.drag != null or app.file_dialog) {
                 return .{ .status = .busy, .message = "The editor is in a gesture or dialog. Try again when it finishes." };
             } else {
                 if (request.operations.len > 512) return error.TooManyEdits;
@@ -1247,7 +1254,6 @@ fn refreshHistoryEdit(before: *const D) void {
         return;
     }
     refreshAnimationEdit();
-    anim_ui.refreshSelectedSample();
 }
 fn cancelActive() void {
     if (app.drag != .none) cancelDrag();
@@ -2085,25 +2091,30 @@ noinline fn smokeActions() !void {
     newClicked(null, null);
     if (app.doc.point_count != 0 or !equalSaved()) return error.FinalBlankSmokeFailed;
 }
-/// Drives the transport synchronously: the smoke runs inside one main-loop
-/// callback, so g_timeout events would not fire on their own.
-noinline fn playbackSmoke() !void {
-    if (app.panel == null) return error.AnimPanelMissing;
+noinline fn loadPlaybackFixture(project: []const u8) !void {
     var figure: D = .{ .symmetry = false, .segments = 12, .rings = 8 };
     const base = try figure.add(.{ 0, 0, 0 }, 0.2);
     const tip = try figure.add(.{ 0, 0.75, 0 }, 0.16);
     try figure.connect(base, tip);
     const bytes = try figure.encode(app.a);
     defer app.a.free(bytes);
-    const project = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "animation-authoring.stick.json" });
-    defer app.a.free(project);
     try atomicWrite(app.a, app.io, project, bytes);
     try loadAt(project);
     try waitSurface();
+}
+/// Drive the transport synchronously because GTK timers cannot fire inside the smoke callback.
+noinline fn playbackSmoke() !void {
+    if (app.panel == null) return error.AnimPanelMissing;
+    const project = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "animation-authoring.stick.json" });
+    defer app.a.free(project);
+    try loadPlaybackFixture(project);
     try anim_ui.smokeAuthoring();
     try anim_ui.smokeExportRange();
     undoClicked(null, null);
     if (app.doc.anim.data.export_range != null) return error.ExportRangeUndoFailed;
+    try playbackHistorySmoke(project);
+}
+noinline fn playbackHistorySmoke(project: []const u8) !void {
     const authored = app.doc;
     try saveAt(project);
     const animation_revision = app.animation_revision;
@@ -2190,10 +2201,13 @@ fn smokeLiveEdits() !void {
         .{ .add_point = .{ .position = .{ -0.5, 0, 0 }, .size = .{ 0.3, 0.3, 0.3 } } },
         .{ .add_point = .{ .position = .{ 0.5, 0, 0 }, .size = .{ 0.4, 0.4, 0.4 } } },
         .{ .connect = .{ .endpoints = .{ 1, 2 } } },
+        .{ .set_position_key = .{ .point = 1, .frame = 1, .position = .{ 0, 0.5, 0 } } },
     };
     var request: live.Request = .{ .workspace = "/", .action = .edit, .revision = &initial, .operations = &operations };
     const result = try liveRequest(server, a, request);
     if (result.status != .ok or app.doc.edge_count != 1 or app.history.undo_count != 1 or equalSaved()) return error.LiveBatchNotApplied;
+    try waitSurface();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), displayedDocument().points[1].position[1], 1e-5);
     if ((try liveRequest(server, a, request)).status != .conflict) return error.LiveRevisionNotChecked;
     undoClicked(null, null);
     server.observe(&app.doc);
@@ -2209,6 +2223,17 @@ fn smokeLiveEdits() !void {
     app.before = app.doc;
     if ((try liveRequest(server, a, request)).status != .busy) return error.LiveEditInterruptedGesture;
     app.before = null;
+    try waitSurface();
+    anim_ui.setPlayheadFrame(5);
+    request.operations = &.{.{ .set_position_key = .{ .point = 1, .frame = 9, .position = .{ 1, 0, 0 } } }};
+    if ((try liveRequest(server, a, request)).status != .ok) return error.LiveKeyFailed;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), displayedDocument().points[0].position[0], 1e-5);
+    try std.testing.expectApproxEqAbs(app.mesh.positions[0][0] + 0.5, displayedMesh().positions[0][0], 1e-5);
+    undoClicked(null, null);
+    if (app.player.posed != null or app.doc.anim.data.track_count != 0) return error.LiveKeyUndoFailed;
+    redoClicked(null, null);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), displayedDocument().points[0].position[0], 1e-5);
+    undoClicked(null, null);
     undoClicked(null, null);
     if (!equalSaved()) return error.LiveDesktopUndoFailed;
 
@@ -2465,11 +2490,20 @@ fn heightHandleSmoke() !void {
     if (tested != 2) return error.MissingHeightHandles;
 }
 noinline fn profileSmoke() !void {
+    const project = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "carved.stick.json" });
+    defer app.a.free(project);
+    // Release the edit and quality snapshots before the nested export calls.
+    try profileEditSmoke(project);
+    try qualitySmoke();
+    try profileExportSmoke(project);
+    try colorSmoke();
+    try pointBlendSmoke();
+    try branchBlendSmoke();
+}
+noinline fn profileEditSmoke(project: []const u8) !void {
     const demo = D.carvedDemo();
     const bytes = try demo.encode(app.a);
     defer app.a.free(bytes);
-    const project = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "carved.stick.json" });
-    defer app.a.free(project);
     try atomicWrite(app.a, app.io, project, bytes);
     try loadAt(project);
     c.gtk_combo_box_set_active(app.surface_mode, 0);
@@ -2526,6 +2560,8 @@ noinline fn profileSmoke() !void {
     if (app.camera.zoom == zoom_before) return error.BackgroundNavigationSmokeFailed;
     try waitSurface();
     if (app.mesh.revision != app.revision or app.mesh.mode != .fused or app.mesh.indices.len == 0) return error.LatestPreviewSmokeFailed;
+}
+noinline fn qualitySmoke() !void {
     const before_quality = app.doc;
     smoothQuality(null, null);
     try waitSurface();
@@ -2571,6 +2607,8 @@ noinline fn profileSmoke() !void {
     undoClicked(null, null); // The invalid quality setting is itself undoable.
     redoClicked(null, null);
     try waitSurface();
+}
+noinline fn profileExportSmoke(project: []const u8) !void {
     const saved = app.doc;
     try saveAt(project);
     try loadAt(project);
@@ -2592,9 +2630,6 @@ noinline fn profileSmoke() !void {
     app.selected = 1;
     refresh();
     resetCamera(null, null);
-    try colorSmoke();
-    try pointBlendSmoke();
-    try branchBlendSmoke();
 }
 fn colorSmoke() !void {
     // The existing example is one object plus a separate negative structure.

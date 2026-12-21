@@ -325,13 +325,24 @@ As built for the playback slices:
 
 ## 14. MCP / live co-editing
 
-v1 keeps live editing at the document level exactly as it is; animation state
-is document state, so it is shared, but the wire contract gains no animation
-verbs this slice. Playback is a local-UI concept. A follow-up can add
-clip-level MCP verbs (author a swim cycle, read track lists) once the format
-has settled across a release. The long-term direction: an agent constructs a
-creature, derives its rig, choreographs its clips and exports an animated game
-asset — over the document seam, without touching a single vertex.
+Enable **File → Share Live with MCP** and use the `live:` path returned by
+`list_live_models`. Read the revision and point IDs with `inspect_model`.
+An `edit_model` batch is one undo step. The timeline shows new keys and the
+viewport resamples the current frame, including after a surface rebuild.
+**Edit rest** keeps the base figure visible. Playback controls stay local.
+
+For example, this operation moves the object containing point 1 half a
+meter up at frame 9. A new position track starts at rest on frame 1.
+
+```json
+{"op":"set_position_key","point":1,"frame":9,"position":[0,0.5,0]}
+```
+
+Position keys are XYZ offsets from rest. Bend keys take an edge and XYZ
+radians. Weight keys take a zero-based shape index and a weight from 0 to 1.
+All three support setting and removing keys. The same operations work on
+saved projects. Use `set_loop` for playback and `set_export_range` for export.
+Both ranges include the first and last frames.
 
 ## 15. Tests (`zig build test`)
 
