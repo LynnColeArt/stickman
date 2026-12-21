@@ -63,6 +63,29 @@ pub fn rotation(axis: Vec3, radians: f64) !Mat4 {
     const t = 1 - c;
     return .{ .{ t * x * x + c, t * x * y - s * z, t * x * z + s * y, 0 }, .{ t * x * y + s * z, t * y * y + c, t * y * z - s * x, 0 }, .{ t * x * z - s * y, t * y * z + s * x, t * z * z + c, 0 }, .{ 0, 0, 0, 1 } };
 }
+/// Unit quaternion from a pure rotation matrix (Shepperd's method).
+pub fn rotationQuaternion(matrix: Mat4) [4]f64 {
+    const trace = matrix[0][0] + matrix[1][1] + matrix[2][2];
+    if (trace > 0) {
+        const root = @sqrt(trace + 1);
+        return .{
+            (matrix[2][1] - matrix[1][2]) / (2 * root),
+            (matrix[0][2] - matrix[2][0]) / (2 * root),
+            (matrix[1][0] - matrix[0][1]) / (2 * root),
+            root / 2,
+        };
+    }
+    var best: usize = 0;
+    if (matrix[1][1] > matrix[0][0]) best = 1;
+    if (matrix[2][2] > matrix[best][best]) best = 2;
+    const root = @sqrt(1 + matrix[best][best] - matrix[(best + 1) % 3][(best + 1) % 3] - matrix[(best + 2) % 3][(best + 2) % 3]);
+    return switch (best) {
+        0 => .{ root / 2, (matrix[0][1] + matrix[1][0]) / (2 * root), (matrix[0][2] + matrix[2][0]) / (2 * root), (matrix[2][1] - matrix[1][2]) / (2 * root) },
+        1 => .{ (matrix[0][1] + matrix[1][0]) / (2 * root), root / 2, (matrix[1][2] + matrix[2][1]) / (2 * root), (matrix[0][2] - matrix[2][0]) / (2 * root) },
+        else => .{ (matrix[0][2] + matrix[2][0]) / (2 * root), (matrix[1][2] + matrix[2][1]) / (2 * root), root / 2, (matrix[1][0] - matrix[0][1]) / (2 * root) },
+    };
+}
+
 pub fn around(matrix: Mat4, pivot: Vec3) !Mat4 {
     try validateAffine(matrix);
     return mul(try translation(pivot), mul(matrix, try translation(.{ -pivot[0], -pivot[1], -pivot[2] })));

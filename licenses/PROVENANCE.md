@@ -33,9 +33,9 @@ This file records where and how component code was brought into the repo.
 - The widget's ownership contract is unchanged: it does not own a clip, an
   edit history or a playback clock. The owning app provides those.
 
-## `vendor/scoundrill-geometry` bump for animation channels
+## `vendor/scoundrill-geometry` animation codec
 
-- Upstream `scoundrill-geometry` gained the animated interchange profile
-  (glTF animation channels: rotation on joint nodes, morph weights VEC4 on
-  the mesh node) at commit `9ec31f0`; `vendor/…/src/gltf.zig` is refreshed
-  to that source. Other vendor files are unchanged from the recorded base.
+The preview originally copied the animation codec at `9ec31f0`. The
+vendor now tracks Scoundrill Geometry commit `409109aea5e2414a396a6eca933e02744a9b0da9`.
+The refresh replaces `src/gltf.zig` and `src/math.zig` with the canonical files.
+`UPSTREAM.json` records the upstream hashes and the existing comment overrides.

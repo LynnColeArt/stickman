@@ -39,53 +39,35 @@ and play both, create/remove a loop, undo/redo the edit, save, reopen and
 reproduce the same pose at the same frame. No mesh generation on key-only
 edits; no stale pose after same-frame key edits or root changes.
 
-## Phase 2 — correct animated GLB interchange (release blocker)
+## Phase 2 — animated GLB interchange
 
-The gallery's committed GLBs currently put animation samplers on the root
-object, not in each animation object. The native decoder mirrors the mistake.
-Passing the native encoder/decoder roundtrip cannot establish compliance.
+The export path supports linear joint rotation and up to eight shape targets.
+Clips use seconds from the first authored frame of the timeline. The loop
+range controls editor playback. The exporter holds late-starting tracks at
+their first value from time zero, keeps the full keyed clip, and rejects step
+and cubic tracks with `UnsupportedGltfInterpolation`. Mixed-axis bends are
+subdivided to approximate the editor's linear Euler interpolation with
+quaternions.
 
-Reproducible independent gate (uses the existing pinned validator environment
-in Scoundrill Geometry, no new runtime dependency):
+Run the independent development gates with Zig 0.16.0, the pinned Khronos
+validator and Blender 4.5.11 LTS:
 
 ```sh
 zig build
 tools/validate-animation.sh zig-out/bin/stick-man \
   ../scoundrill-geometry/tools/asset-validation/check.mjs
+blender -b --factory-startup --python-exit-code 1 \
+  --python tools/verify-animation-blender.py -- zig-out/bin/stick-man \
+  ../scoundrill-geometry/tools/asset-validation/check.mjs
 ```
 
-Baseline, freshly generated with Stick Man at `029e8a7`, Khronos
-`gltf-validator` 2.0.0-dev.3.10:
-
-| Asset | Errors | Warnings |
-| --- | ---: | ---: |
-| Walk | 1 | 15 |
-| Swim | 1 | 6 |
-| Sway | 1 | 12 |
-
-All three fail with `UNDEFINED_PROPERTY /animations/0` (required samplers
-missing). The gate deliberately fails until the interchange implementation is
-corrected; it does not alter the committed gallery. A clean schema report alone
-will still not establish numerical playback parity.
-
-- Extend/fix the canonical scoundrill-geometry interchange implementation,
-  then vendor the verified change with provenance. Do not fork the GLB
-  postprocessor in Stickman.
-- Animation samplers belong to their animation; enforce per-animation channel
-  target uniqueness, input bounds and output accessor shape/count.
-- Animated joint nodes need TRS rather than matrix fields. Export local rest
-  rotation composed with the authored bend, not the bend delta alone;
-  verify virtual-root transforms against the same playback oracle.
-- Emit one scalar weight output stream covering all morph targets per
-  timestamp, not competing fixed-four-vector channels. Support the documented
-  eight shapes or reject unsupported combinations explicitly.
-- Define and test interpolation/loop export semantics and decoder ownership
-  (preserve supported animation data or reject unsupported profiles explicitly).
-- Inspect generated GLB with an independent Khronos validator; compare
-  sampled world transforms and morph weights with editor playback; open
-  walk, swim and sway in at least one independent consumer.
-- Regenerate gallery GLBs only after verification; do not claim compatibility
-  until independent acceptance passes.
+The tiny rig checks an offset root, the rest rotation of a vertical branch,
+a child joint, and skinned vertices. The two-shape fixture checks staggered
+weight keys and evaluated vertices. Both check five times against analytic
+expectations. The regenerated walk, swim, and sway each pass Khronos with
+zero errors and warnings and import with actions in Blender. The old committed
+gallery files predate the fix and fail Khronos validation. Regenerate them for
+the release candidate.
 
 ## Phase 3 — armature editing and a usable timeline
 

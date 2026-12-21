@@ -1,13 +1,8 @@
 # Animation: timelines over generated figures
 
-Status: implemented prototype, under hardening. The seven original slices are
-present in the repository, but they are not a finished artist-facing product.
-See [Animation studio roadmap](animation-studio.md) for verified gaps,
-completion gates and the next implementation phases. In particular, the
-interchange profile's original animated GLB output is not conformant: its
-samplers are misplaced. Do not represent that export as externally validated.
-Review feedback on morph correspondence, cache granularity and bone coordinate
-frames is incorporated in sections 5, 8 and 9.
+The animation prototype is under hardening. See the
+[Animation studio roadmap](animation-studio.md) for verified workflows and
+remaining release gates.
 
 ## 1. Summary
 
@@ -17,7 +12,7 @@ it from a frame timeline: one bend channel per animated branch, one weight
 channel per captured shape. Playback deforms the already-generated mesh with
 linear-blend skinning and morph weights; full regeneration is the test oracle,
 never the playback path. Export produces glTF 2.0 with a skin, morph targets and
-animation samplers, so a walking figure can be opened in Blender unchanged.
+animation samplers. The regenerated gallery imports with animation in Blender.
 
 Three acceptance scenarios: a stick man walks, a fish swims (spine bend chain),
 a tree sways in the wind. One timeline, three rig topologies.
@@ -104,8 +99,8 @@ needed for those tests.
   expressed in exactly this frame, and `deform.worldTransforms` /
   `deform.evaluatePalette(parents, rest_local, pose_delta)` consume it
   directly (deltas right-multiply `rest_local`).
-- Joint names are `b<point-id>` so `.stick.json`, glTF and test failures all
-  refer to the same thing.
+- Joint names are `b<parent-point-id>.<child-point-id>` so sibling branches
+  have distinct names in glTF.
 - The rig is pure and recomputed only when the geometry revision changes
   (section 9); derivation is unit-tested for determinism.
 
@@ -231,28 +226,16 @@ same-frame pose is a pure function.
 
 ## 11. Animated GLB export (upstream geometry, then vendor bump)
 
-The canonical `scoundrill-geometry` repo gains a deliberate profile extension:
+Stick Man exports through the vendored Scoundrill Geometry codec. The codec
+owns clip-local samplers and accessors, combines shape tracks on a shared
+time grid, and reads the animation back into the imported asset.
 
-- `Asset.animations`: sampler/channel arrays. Channels target joint nodes
-  (rotation, matching `pose_delta` sampling) and morph weights. Times in
-  seconds float, values rotation quaternions or weight floats — the standard
-  `KHR_animation_stack` subset, in the file's stated closed profile.
-- Decode accepts and validates animations structurally (accessor bounds,
-  channel target sanity) without applying them to nodes; a document with
-  animations passes roundtrip. The profile README/`docs/` in geometry states
-  the extension.
-- Stick Man then refreshes `vendor/scoundrill-geometry` at the recorded commit
-  and records the bump in `licenses/` and `PROVENANCE`.
-
-Alternative rejected: writing animation JSON post-hoc against Stick Man's
-encoded buffer. It forks knowledge of the private profile into a second place
-and drifts the vendored library; the upstream change is smaller than the fork.
-
-Export composition per figure: base mesh + `object-color` attribute (as today)
-+ skin + morph targets + animation samplers derived from the same tracks as
-playback (bends as quaternion samplers on joint nodes, shape weights as float
-samplers). The exporter shares the sampling code in section 10; no second
-interpretation of a track exists.
+Stick Man composes the joint's local rest rotation with each authored bend.
+It uses a synthetic skin root at the document's root point and expresses
+top-level joint frames relative to it. Mixed-axis linear bends are sampled
+between authored keys for quaternion playback. The loop range is editor
+state. See the [interchange gate](animation-studio.md#phase-2--animated-glb-interchange)
+for the export subset and Blender verification.
 
 ## 12. File format: `Disk` version 7
 
@@ -375,9 +358,9 @@ asset — over the document seam, without touching a single vertex.
 - Format: v7 roundtrip with and without `animation`, v6 decode unchanged,
   version 8 now the unsupported sentinel (updated from the existing v7 test),
   `History` roundtrip with animation edits.
-- GLB (after the geometry bump): animated GLB encode/decode roundtrip in
-  geometry's own test suite, plus a Stick Man golden-file export checked with
-  accessor-level assertions (not byte equality).
+- GLB: animated encode/decode roundtrip in geometry's test suite, independent
+  Khronos validation of generated demos, and analytic playback checks in Blender
+  for a two-joint rig and two staggered morph tracks.
 - UI smoke: extend `--ui-smoke DIR` to open the animation panel, scrub to a
   fixed frame, and capture the window; existing smoke runner already exercises
   native editor and window capture.
