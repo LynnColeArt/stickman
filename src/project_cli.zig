@@ -7,6 +7,7 @@ const atomicWrite = @import("ui.zig").atomicWrite;
 pub fn applyEdits(a: std.mem.Allocator, io: std.Io, source: []const u8, request_path: []const u8, output: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     var doc: Document = .{ .symmetry = false };
+    defer doc.deinit();
     if (!std.mem.eql(u8, source, "-")) {
         const bytes = try cwd.readFileAlloc(io, source, a, .limited(document.file_limit));
         defer a.free(bytes);

@@ -16,7 +16,9 @@ pub const RenameLayer = struct {
         const name = try anim.LayerName.init(op.name);
         if (op.point) |id| {
             const slot = doc.index(id) orelse return error.InvalidSelection;
-            const root = doc.objectRoots()[slot];
+            const roots = try doc.objectRoots(std.heap.page_allocator);
+            defer std.heap.page_allocator.free(roots);
+            const root = roots[slot];
             doc.anim.object_names[doc.index(root).?] = name;
         } else if (op.edge) |edge| {
             const track = doc.anim.data.bendTrack(edge) orelse return error.InvalidTrack;
@@ -26,7 +28,7 @@ pub const RenameLayer = struct {
             const data = &doc.anim.data;
             const track = data.weightTrack(op.shape.?) orelse blk: {
                 if (name.text().len == 0) return;
-                if (data.track_count == anim.max_tracks) return error.TrackLimit;
+                try data.reserveTracks(data.track_count + 1);
                 data.tracks[data.track_count] = anim.Track.weightTrack(op.shape.?);
                 data.track_count += 1;
                 break :blk &data.tracks[data.track_count - 1];
@@ -81,7 +83,8 @@ pub const Edit = union(enum) {
         for (scene.items[0..scene.count]) |g| if (g.locked) {
             const before = try std.heap.page_allocator.create(Document);
             defer std.heap.page_allocator.destroy(before);
-            before.* = doc.*;
+            before.* = try doc.clone();
+            defer before.deinit();
             try edit.perform(doc);
             try checkLocks(before, doc);
             return;
@@ -115,10 +118,7 @@ pub const Edit = union(enum) {
             },
             .remove_group_key => |op| try scene.remove(op.group, op.frame),
             .rename_layer => |op| try op.apply(doc),
-            .add_point => |op| {
-                const id = try doc.add(op.position, op.size[1] / 2);
-                try doc.dimensions(id, op.size);
-            },
+            .add_point => |op| _ = try doc.addSized(op.position, op.size, @import("core").color.default_srgb),
             .update_point => |op| {
                 if (doc.index(op.id) == null) return error.InvalidSelection;
                 if (op.position) |value| try doc.move(op.id, value);
@@ -135,9 +135,7 @@ pub const Edit = union(enum) {
             },
             .disconnect => |op| {
                 const edge = try branchIndex(doc, op.endpoints);
-                doc.edge_count -= 1;
-                @memmove(doc.edges[edge..doc.edge_count], doc.edges[edge + 1 .. doc.edge_count + 1]);
-                doc.pruneAnimation();
+                doc.disconnect(edge);
             },
             .set_object_color => |op| try doc.setObjectColor(op.id, op.rgb),
             .set_surface => |op| {
@@ -218,6 +216,7 @@ pub fn animationOnly(operations: []const Edit) bool {
 test "layer names follow object IDs across deletion and never create position keys" {
     const a = std.testing.allocator;
     var doc: Document = .{};
+    defer doc.deinit();
     const first = try doc.add(.{ 0, 0, 0 }, 0.2);
     const second = try doc.add(.{ 1, 0, 0 }, 0.2);
     const name = "  Blue 🪼  ";
@@ -227,6 +226,7 @@ test "layer names follow object IDs across deletion and never create position ke
     const bytes = try doc.encode(a);
     defer a.free(bytes);
     const reopened = try Document.decode(a, bytes);
+    defer reopened.deinit();
     try std.testing.expectEqualStrings("Blue 🪼", reopened.anim.object_names[0].text());
     try std.testing.expectEqualStrings("", reopened.anim.object_names[1].text());
     try std.testing.expectEqual(0, reopened.anim.data.track_count);
@@ -240,6 +240,7 @@ test "layer names follow object IDs across deletion and never create position ke
 
 test "animation edits vivify tracks and classify as animation-only" {
     var doc = Document.figure();
+    defer doc.deinit();
     const edge = doc.edges[1];
     const ops = [_]Edit{
         .{ .set_frame_rate = .{ .fps = 60 } },
@@ -325,6 +326,7 @@ test "nested groups preserve posed controls, mesh, local keys and the current po
     const core = @import("core");
     const a = std.testing.allocator;
     var doc: Document = .{ .symmetry = false };
+    defer doc.deinit();
     const ops = [_]Edit{
         .{ .add_point = .{ .position = .{ 1, 0, 0 }, .size = @splat(0.4) } },
         .{ .add_point = .{ .position = .{ -1, 0, 0 }, .size = @splat(0.4) } },
@@ -356,6 +358,7 @@ test "nested groups preserve posed controls, mesh, local keys and the current po
     const bytes = try doc.encode(a);
     defer a.free(bytes);
     const reopened = try Document.decode(a, bytes);
+    defer reopened.deinit();
     try std.testing.expect(reopened.eql(&doc));
     try std.testing.expect(history.undo(&doc));
     try std.testing.expectEqual(2, doc.anim.data.scene.count);
@@ -370,6 +373,7 @@ test "nested groups preserve posed controls, mesh, local keys and the current po
 
 test "group membership follows splits, extensions and deletion and rejects cycles and locked descendants" {
     var doc: Document = .{ .symmetry = false };
+    defer doc.deinit();
     const one = try doc.add(.{ 0, 0, 0 }, 0.2);
     const two = try doc.extend(one, .{ 1, 0, 0 });
     try (Edit{ .create_group = .{ .name = "Cane", .points = &.{two} } }).apply(&doc);
@@ -380,7 +384,8 @@ test "group membership follows splits, extensions and deletion and rejects cycle
     try (Edit{ .create_group = .{ .name = "Hand", .groups = &.{1} } }).apply(&doc);
     try (Edit{ .update_group = .{ .group = 2, .locked = true } }).apply(&doc);
     try std.testing.expectError(error.GroupLocked, (Edit{ .set_group_key = .{ .group = 1, .frame = 5 } }).apply(&doc));
-    var candidate = doc;
+    var candidate = try doc.clone();
+    defer candidate.deinit();
     try std.testing.expectError(error.GroupLocked, (Edit{ .set_position_key = .{ .point = two, .frame = 5, .position = @splat(1) } }).apply(&candidate));
     try (Edit{ .update_group = .{ .group = 2, .locked = false } }).apply(&doc);
     try std.testing.expectError(error.GroupCycle, (Edit{ .reparent = .{ .groups = &.{2}, .parent = 1 } }).apply(&doc));

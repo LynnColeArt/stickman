@@ -34,7 +34,8 @@ fn keepSlot(best: *[max_influences]Slot, weight: f32, group: u32) void {
 /// given mesh and rig.
 pub fn auto(a: std.mem.Allocator, mesh: *const surface.Mesh, rig: *const rigmod.Rig, doc: *const d.Document) ![]g.Influence {
     const positions = mesh.positions;
-    const roots = doc.objectRoots();
+    const roots = try doc.objectRoots(a);
+    defer a.free(roots);
     const vertex_roots = try a.alloc(u32, positions.len);
     defer a.free(vertex_roots);
     if (mesh.sources.len != 0) {
@@ -128,6 +129,7 @@ pub fn auto(a: std.mem.Allocator, mesh: *const surface.Mesh, rig: *const rigmod.
 test "weights are deterministic, capped at four and normalized" {
     const a = std.testing.allocator;
     var doc = d.Document.figure();
+    defer doc.deinit();
     doc.segments = 10;
     doc.rings = 6;
     doc.generation.cell_size = 0.12;

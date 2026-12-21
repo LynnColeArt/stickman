@@ -86,7 +86,8 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
     defer a.free(weights);
     const names = try a.alloc([]const u8, derived.boneCount());
     defer a.free(names);
-    var name_buffers: [rig.max_bones][80]u8 = undefined;
+    const name_buffers = try a.alloc([80]u8, derived.boneCount());
+    defer a.free(name_buffers);
     for (derived.bones, 0..) |bone, i| {
         names[i] = if (bone.group) |id| doc.anim.data.scene.get(id).?.name.text() else if (bone.edge == null)
             std.fmt.bufPrintSentinel(&name_buffers[i], "object-{d}", .{bone.layer}, 0) catch unreachable
@@ -290,6 +291,7 @@ pub fn exportGlb(a: std.mem.Allocator, doc: document.Document) ![]u8 {
 test "GLB admits a branching figure and preserves generated positions" {
     const a = std.testing.allocator;
     var doc = document.Document.figure();
+    defer doc.deinit();
     doc.generation.cell_size = 0.12;
     const bytes = try exportGlb(a, doc);
     defer a.free(bytes);
@@ -314,6 +316,7 @@ test "object color attribute is preserved by ordinary and fused GLB roundtrips" 
     const a = std.testing.allocator;
     for ([_]document.Mode{ .ordinary, .fused }) |mode| {
         var doc: document.Document = .{ .symmetry = false, .generation = .{ .mode = mode, .cell_size = 0.12 } };
+        defer doc.deinit();
         const one = try doc.add(.{ -0.8, 0, 0 }, 0.4);
         const two = try doc.add(.{ 0.8, 0, 0 }, 0.4);
         try doc.setObjectColor(one, .{ 0.15, 0.55, 0.95 });
@@ -336,6 +339,7 @@ test "object color attribute is preserved by ordinary and fused GLB roundtrips" 
 }
 fn colorAllocationProbe(a: std.mem.Allocator) !void {
     var doc: document.Document = .{ .segments = 6, .rings = 4, .generation = .{ .mode = .ordinary } };
+    defer doc.deinit();
     const center = try doc.add(.{ 0, 0, 0 }, 0.3);
     for ([_]document.Vec3{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }) |position| try doc.connect(center, try doc.add(position, 0.12));
     var mesh = try generation.generate(a, .{ .document = doc });
@@ -347,6 +351,7 @@ test "ordinary color allocation failures release the generated mesh" {
 
 test "animated export round trips with skin and channels" {
     var doc = document.Document.figure();
+    defer doc.deinit();
     var a = std.testing.allocator;
     const edge = doc.edges[0];
     _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 1, .{ 0, 0, 0 });
@@ -363,6 +368,7 @@ test "animated export round trips with skin and channels" {
 
 test "boneless documents keep the static export profile" {
     var doc: document.Document = .{ .symmetry = false };
+    defer doc.deinit();
     _ = try doc.add(.{ 0, 0, 0 }, 0.3);
     var a = std.testing.allocator;
     const bytes = try exportFigure(a, doc);
@@ -375,6 +381,7 @@ test "boneless documents keep the static export profile" {
 
 test "animated GLB holds the final pose through the default forty-frame export" {
     var doc = document.Document.figure();
+    defer doc.deinit();
     const edge = doc.edges[0];
     _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 1, .{ 0, 0, 0 });
     _ = try doc.anim.data.setBendKey(.{ edge.a, edge.b }, 13, .{ 0, 0.3, 0 });
@@ -393,6 +400,7 @@ test "animated GLB holds the final pose through the default forty-frame export" 
     const project = try doc.encode(a);
     defer a.free(project);
     const reopened = try document.Document.decode(a, project);
+    defer reopened.deinit();
     try std.testing.expect(reopened.anim.data.export_full);
     const full_clip = try exportGlb(a, reopened);
     defer a.free(full_clip);
@@ -402,11 +410,13 @@ test "animated GLB holds the final pose through the default forty-frame export" 
     try std.testing.expectApproxEqAbs(@as(f64, 0.4), keys[keys.len - 1].seconds, 1e-7);
 }
 
-test "twenty object layers keep independent positions and a distant export range" {
+test "object layers beyond the old point and bone limits animate and export independently" {
     const a = std.testing.allocator;
     var doc: document.Document = .{ .symmetry = false, .segments = 8, .rings = 6 };
-    for (0..20) |i| {
-        const x: f32 = @floatFromInt(i);
+    defer doc.deinit();
+    const layers = 192;
+    for (0..layers) |i| {
+        const x = @as(f32, @floatFromInt(i)) * 0.5;
         const point = try doc.add(.{ x, 0, 0 }, 0.15);
         try doc.anim.data.setPositionKey(point, 2_000_001, .{ 0, x, 0 });
     }
@@ -414,15 +424,16 @@ test "twenty object layers keep independent positions and a distant export range
     const project = try doc.encode(a);
     defer a.free(project);
     const loaded = try document.Document.decode(a, project);
+    defer loaded.deinit();
     try std.testing.expect(doc.eql(&loaded));
     const bytes = try exportGlb(a, loaded);
     defer a.free(bytes);
     var decoded = try geometry.gltf.decode(a, bytes);
     defer decoded.deinit();
     const channels = decoded.asset.animations[0].channels;
-    try std.testing.expectEqual(@as(usize, 20), channels.len);
+    try std.testing.expectEqual(layers, channels.len);
     for (channels, 0..) |channel, i| {
-        const y: f32 = @floatFromInt(i);
+        const y = @as(f32, @floatFromInt(i)) * 0.5;
         try std.testing.expectEqual(.translation, channel.kind);
         try std.testing.expectEqual(@as(usize, 2), channel.keys.len);
         try std.testing.expectEqual(@as(f64, 0), channel.keys[0].seconds);

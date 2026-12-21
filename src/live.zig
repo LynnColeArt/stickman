@@ -99,6 +99,7 @@ pub const Server = struct {
     }
 
     pub fn deinit(server: *Server) void {
+        if (server.snapshot) |*snapshot| snapshot.deinit();
         for (server.clients.items) |*client| client.deinit(server.a);
         server.clients.deinit(server.a);
         c.g_object_unref(server.listener);
@@ -128,9 +129,11 @@ pub const Server = struct {
         server.generation += 1;
     }
 
-    pub fn observe(server: *Server, document: *const Document) void {
+    pub fn observe(server: *Server, document: *const Document) !void {
         if (server.snapshot) |*before| if (before.eql(document)) return;
-        server.snapshot = document.*;
+        const next = try document.clone();
+        if (server.snapshot) |*old| old.deinit();
+        server.snapshot = next;
         server.generation += 1;
     }
 

@@ -6,7 +6,7 @@ const geometry = @import("geometry");
 const m = geometry.math;
 const V = m.Vec3;
 const Name = @import("anim.zig").LayerName;
-const max_points = @import("document.zig").max_points;
+const storage = @import("storage.zig");
 pub const capacity = 32;
 pub const max_keys = 512;
 pub const Transform = struct {
@@ -69,30 +69,39 @@ pub const Scene = struct {
     next_id: u32 = 1,
     count: usize = 0,
     items: [capacity]Group = @splat(.{}),
-    links: [max_points]Link = @splat(.{}),
+    links: []Link = &.{},
     key_count: usize = 0,
     keys: [max_keys]Key = @splat(.{}),
 
+    pub fn eql(self: *const Scene, other: *const Scene, points: usize) bool {
+        return self.next_id == other.next_id and
+            storage.equal(Group, self.items[0..self.count], other.items[0..other.count]) and
+            storage.equal(Key, self.keys[0..self.key_count], other.keys[0..other.key_count]) and
+            storage.equal(Link, self.links[0..points], other.links[0..points]);
+    }
+
     pub fn active(self: *const Scene) bool {
         if (self.count > 0) return true;
-        for (&self.links) |link| if (link.active()) return true;
+        for (self.links) |link| if (link.active()) return true;
         return false;
     }
     pub fn disk(self: *const Scene, doc: anytype, a: std.mem.Allocator) !Disk {
         var members: std.ArrayList(Member) = .empty;
         defer members.deinit(a);
-        const roots = doc.objectRoots();
+        const roots = try doc.objectRoots(storage.allocator);
+        defer storage.allocator.free(roots);
         for (doc.pointSlice(), 0..) |p, i| if (roots[i] == p.id and self.links[i].active()) try members.append(a, .{ .point = p.id, .link = self.links[i] });
         return .{ .next_id = self.next_id, .groups = self.items[0..self.count], .members = try members.toOwnedSlice(a), .keys = self.keys[0..self.key_count] };
     }
     pub fn load(self: *Scene, doc: anytype, data: Disk) !void {
-        if (data.groups.len > capacity or data.keys.len > max_keys or data.members.len > max_points) return error.GroupLimit;
+        if (data.groups.len > capacity or data.keys.len > max_keys or data.members.len > doc.point_count) return error.GroupLimit;
         self.next_id = data.next_id;
         self.count = data.groups.len;
         self.key_count = data.keys.len;
         @memcpy(self.items[0..self.count], data.groups);
         @memcpy(self.keys[0..self.key_count], data.keys);
-        const roots = doc.objectRoots();
+        const roots = try doc.objectRoots(storage.allocator);
+        defer storage.allocator.free(roots);
         for (data.members) |member| {
             const i = doc.index(member.point) orelse return error.InvalidSelection;
             if (!member.link.active() or roots[i] != member.point or self.links[i].active()) return error.InvalidGroup;
@@ -131,7 +140,7 @@ pub const Scene = struct {
         _ = try self.depth(id);
         if (self.flag(id, "locked")) return error.GroupLocked;
     }
-    pub fn validate(self: *const Scene, doc: anytype) !void {
+    pub fn validate(self: *const Scene, doc: anytype, roots: []const u32) !void {
         if (self.next_id == 0) return error.InvalidGroup;
         for (self.items[0..self.count], 0..) |g, i| {
             if (g.id == 0 or g.id >= self.next_id or self.index(g.id) != i or g.name.text().len == 0) return error.InvalidGroup;
@@ -139,7 +148,6 @@ pub const Scene = struct {
             _ = try self.depth(g.id);
             try g.link.validate();
         }
-        const roots = doc.objectRoots();
         for (self.links[0..doc.point_count], 0..) |link, i| {
             if (!std.meta.eql(link, self.links[doc.index(roots[i]).?])) return error.ConflictingGroups;
             _ = try self.depth(link.parent);
@@ -230,7 +238,8 @@ pub const Scene = struct {
     pub fn reparent(self: *Scene, doc: anytype, points: []const u32, groups: []const u32, parent: ?u32, frame: u32) !void {
         if (frame == 0) return error.InvalidKey;
         try self.editable(parent);
-        const roots = doc.objectRoots();
+        const roots = try doc.objectRoots(storage.allocator);
+        defer storage.allocator.free(roots);
         for (points) |id| {
             const i = doc.index(id) orelse return error.InvalidSelection;
             const link = try self.relocate(self.links[i], parent, frame);
@@ -277,7 +286,7 @@ pub const Scene = struct {
         try self.editable(id);
         const i = self.index(id).?;
         const parent = self.items[i].link.parent;
-        for (&self.links) |*link| if (link.parent == id) {
+        for (self.links) |*link| if (link.parent == id) {
             link.* = try self.relocate(link.*, parent, frame);
         };
         for (self.items[0..self.count]) |*g| if (g.link.parent == id) {

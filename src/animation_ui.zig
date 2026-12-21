@@ -11,7 +11,7 @@ const timeline = core.frame_timeline;
 const anim_mod = core.animation;
 
 const Selection = struct {
-    points: [core.document.max_points]?u32 = @splat(null),
+    points: std.ArrayList(u32) = .empty,
     groups: [anim_mod.groups.capacity]?u32 = @splat(null),
     closed: [anim_mod.groups.capacity]?u32 = @splat(null),
     active: ?u32 = null,
@@ -28,11 +28,14 @@ const Selection = struct {
     }
 
     pub fn clear(self: *Selection) void {
-        self.* = .{ .closed = self.closed };
+        self.points.clearRetainingCapacity();
+        self.* = .{ .closed = self.closed, .points = self.points };
     }
 };
 pub const Panel = struct {
     selection: Selection = .{},
+    row_buffer: std.ArrayList(DisplayRow) = .empty,
+
     group_controls: ?*c.GtkWidget = null,
     track_controls: ?*c.GtkWidget = null,
     group_entries: [10]?*c.GtkWidget = @splat(null),
@@ -64,9 +67,13 @@ pub const Panel = struct {
     playhead: u32 = 1,
     drag: ?timeline.Drag = null,
     drag_key: ?DragKey = null,
+    pub fn deinit(self: *Panel) void {
+        self.selection.points.deinit(ui.app.a);
+        self.row_buffer.deinit(ui.app.a);
+    }
 };
 
-const DragKey = struct { group: ?u32 = null, row: usize = anim_mod.max_tracks, from: u32 };
+const DragKey = struct { group: ?u32 = null, row: usize = std.math.maxInt(usize), from: u32 };
 const visible_rows = 5;
 const DisplayRow = struct { shape: ?usize = null, group: ?u32 = null, depth: usize = 0, layer: ?u32 = null, track: ?usize = null, object: bool = false };
 
@@ -219,7 +226,7 @@ pub fn createPanel(root: ?*c.GtkWidget) void {
 }
 
 const Rows = struct {
-    items: [core.document.max_points + anim_mod.max_tracks + anim_mod.groups.capacity]DisplayRow = undefined,
+    items: []DisplayRow = &.{},
     count: usize = 0,
 
     fn push(self: *Rows, row: DisplayRow) void {
@@ -230,15 +237,20 @@ const Rows = struct {
 
 fn displayRows() Rows {
     const doc = &ui.app.doc;
-    const roots = doc.objectRoots();
+    const roots = doc.objectRoots(ui.app.a) catch return .{};
+    defer ui.app.a.free(roots);
     const data = &doc.anim.data;
-    var motion: [core.document.max_points]?usize = @splat(null);
+    const motion = ui.app.a.alloc(?usize, doc.point_count) catch return .{};
+    defer ui.app.a.free(motion);
+    @memset(motion, null);
     for (data.tracks[0..data.track_count], 0..) |*track, index| {
         if (track.kind != .position) continue;
         if (doc.index(track.point)) |point| motion[doc.index(roots[point]).?] = index;
     }
-    var rows: Rows = .{};
-    appendChildren(&rows, null, 0, &roots, &motion);
+    const buffer = &thePanel().row_buffer;
+    buffer.resize(ui.app.a, doc.point_count + data.track_count + data.scene.count + doc.anim.shape_count) catch return .{};
+    var rows: Rows = .{ .items = buffer.items };
+    appendChildren(&rows, null, 0, roots, motion);
     for (0..doc.anim.shape_count) |shape| rows.push(.{ .track = data.weightTrackIndex(shape), .shape = shape });
     return rows;
 }
@@ -509,7 +521,8 @@ fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.g
     const panel = thePanel();
     const doc = &ui.app.doc;
     const data = &doc.anim.data;
-    const roots = doc.objectRoots();
+    const roots = doc.objectRoots(ui.app.a) catch return 1;
+    defer ui.app.a.free(roots);
     const grid = gridFor(c.gtk_widget_get_allocated_width(panel.strip));
     const rows = displayRows();
     const first = @min(panel.first_row, rows.count);
@@ -527,7 +540,7 @@ fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.g
             const state: []const u8 = if (g.hidden and g.locked) " [hidden, locked]" else if (g.hidden) " [hidden]" else if (g.locked) " [locked]" else "";
             lines[i] = .{ .label = std.fmt.bufPrintSentinel(&labels[i], "{s} {s}{s}{s}", .{ arrow, spaces, name, state }, 0) catch name, .selected = panel.selection.groups[slot] == id };
         } else {
-            const marked = row.object and panel.selection.points[doc.index(row.layer.?).?] == row.layer;
+            const marked = row.object and std.mem.indexOfScalar(u32, panel.selection.points.items, row.layer.?) != null;
             lines[i] = .{ .label = std.fmt.bufPrintSentinel(&labels[i], "{s}{s}", .{ spaces, name }, 0) catch name, .selected = if (row.shape) |shape| panel.selected_shape == shape else marked or (panel.selected_row == row.track and (!row.object or panel.selected_layer == row.layer)) };
         }
     }
@@ -571,14 +584,15 @@ fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.g
 
 /// Commit a batch of animation-relevant operations through the shared path.
 fn commitOps(ops: []const edits.Edit) void {
-    const before = ui.app.doc;
+    var before = ui.app.doc.clone() catch |err| return ui.report(err);
+    defer before.deinit();
     if (edits.apply(&ui.app.doc, ops)) |failure| {
-        ui.app.doc = before;
+        std.mem.swap(core.document.Document, &ui.app.doc, &before);
         ui.refresh();
         ui.report(failure.cause);
         return;
     }
-    ui.commit(before);
+    ui.commit(&before);
 }
 
 pub fn setPlayheadFrame(frame: u32) void {
@@ -606,6 +620,7 @@ pub fn updateFrameLabel() void {
 pub fn resetDocument() void {
     if (ui.app.panel) |*panel| {
         cancelRename();
+        panel.selection.points.deinit(ui.app.a);
         panel.selection = .{};
         panel.rest_edit = false;
         c.gtk_toggle_button_set_active(@ptrCast(panel.rest_toggle), 0);
@@ -654,7 +669,9 @@ fn stripPress(area: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) ca
         if (!multiple) sel.clear();
         sel.active = row.group;
         if (row.group) |id| sel.groups[scene.index(id).?] = id;
-        if (row.object) sel.points[ui.app.doc.index(row.layer.?).?] = row.layer;
+        if (row.object and std.mem.indexOfScalar(u32, sel.points.items, row.layer.?) == null) {
+            sel.points.append(ui.app.a, row.layer.?) catch return 1;
+        }
         panel.selected_shape = row.shape;
         if (row.shape != null and row.track == null) c.gtk_entry_set_text(panel.weight_entry, "0");
         panel.selected_row = row.track;
@@ -767,14 +784,16 @@ fn moveDraggedKey(key: DragKey, to: u32) void {
         if (data.scene.find(id, to) != null) return ui.status("That frame already has a key on this group");
         if (data.scene.flag(id, "locked")) return ui.status("Group locked");
         const at = data.scene.find(id, key.from) orelse return;
-        const old = ui.app.doc;
+        var old = ui.app.doc.clone() catch |err| return ui.report(err);
+        defer old.deinit();
         data.scene.keys[at].frame = to;
         data.fixup();
-        ui.commit(old);
+        ui.commit(&old);
         return;
     }
     if (key.row >= data.track_count) return;
-    const before = ui.app.doc;
+    var before = ui.app.doc.clone() catch |err| return ui.report(err);
+    defer before.deinit();
     data.tracks[key.row].moveKey(&ui.app.doc.anim.data, key.from, to) catch |err| {
         if (err == error.KeyFrameOccupied) {
             ui.status("That frame already has a key on this track");
@@ -782,7 +801,7 @@ fn moveDraggedKey(key: DragKey, to: u32) void {
         return;
     };
     data.fixup();
-    ui.commit(before);
+    ui.commit(&before);
 }
 
 fn setExportRange(range: timeline.Range) void {
@@ -952,12 +971,13 @@ fn addKeyClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
             ui.status("Select an object layer or an animation row");
             return;
         };
-        const before = ui.app.doc;
+        var before = ui.app.doc.clone() catch |err| return ui.report(err);
+        defer before.deinit();
         ui.app.doc.anim.data.setPositionKey(layer, panel.playhead, .{ 0, 0, 0 }) catch |err| {
             ui.report(err);
             return;
         };
-        ui.commit(before);
+        ui.commit(&before);
         panel.selected_row = ui.app.doc.anim.data.positionTrackIndex(layer);
         setPlayheadFrame(panel.playhead);
         return;
@@ -965,13 +985,14 @@ fn addKeyClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     if (row >= data.track_count) return;
     const track = &data.tracks[row];
     if (track.kind == .position) {
-        const before = ui.app.doc;
+        var before = ui.app.doc.clone() catch |err| return ui.report(err);
+        defer before.deinit();
         const position = track.samplePosition(&ui.app.doc.anim.data, @floatFromInt(panel.playhead)) catch return;
         ui.app.doc.anim.data.setPositionKey(track.point, panel.playhead, position) catch |err| {
             ui.report(err);
             return;
         };
-        ui.commit(before);
+        ui.commit(&before);
         setPlayheadFrame(panel.playhead);
         return;
     }
@@ -1094,12 +1115,12 @@ pub fn smokeAuthoring() !void {
 
 noinline fn smokeCaptureShape(point: u32) !void {
     // Translate the target as a whole so its surface keeps vertex correspondence.
-    const rest = ui.app.doc;
-    var target = rest;
-    try target.translateObject(point, .{ 0, 0, 0.125 });
-    _ = try target.captureShape("smoke-shape");
-    ui.app.doc.anim = target.anim;
-    ui.commit(rest);
+    var rest = try ui.app.doc.clone();
+    defer rest.deinit();
+    try ui.app.doc.translateObject(point, .{ 0, 0, 0.125 });
+    _ = try ui.app.doc.captureShape("smoke-shape");
+    @memcpy(ui.app.doc.points[0..rest.point_count], rest.pointSlice());
+    ui.commit(&rest);
 }
 
 pub fn smokeRename(visible: usize, name: [:0]const u8) !void {
@@ -1184,7 +1205,7 @@ pub fn smokeEditKey(row: usize, frame: u32, value: [:0]const u8) !void {
     addKeyClicked(null, null);
 }
 
-fn appendChildren(rows: *Rows, parent: ?u32, depth: usize, roots: *const [core.document.max_points]u32, motion: *const [core.document.max_points]?usize) void {
+fn appendChildren(rows: *Rows, parent: ?u32, depth: usize, roots: []const u32, motion: []const ?usize) void {
     const doc = &ui.app.doc;
     const data = &doc.anim.data;
     for (data.scene.items[0..data.scene.count], 0..) |g, i| {
@@ -1217,13 +1238,14 @@ fn organize(action: enum { create, into, out }) void {
     const panel = thePanel();
     const scene = &ui.app.doc.anim.data.scene;
     const target = if (action == .into) panel.selection.active orelse return ui.status("Shift-click the destination group last") else null;
-    var points: [core.document.max_points]u32 = undefined;
+    const points = ui.app.a.alloc(u32, panel.selection.points.items.len) catch |err| return ui.report(err);
+    defer ui.app.a.free(points);
     var groups: [anim_mod.groups.capacity]u32 = undefined;
     var np: usize = 0;
     var ng: usize = 0;
     var parent: ?u32 = null;
-    for (panel.selection.points, 0..) |point, i| if (point) |id| {
-        if (ui.app.doc.index(id) != i) continue;
+    for (panel.selection.points.items) |id| {
+        const i = ui.app.doc.index(id) orelse continue;
         const p = scene.links[i].parent;
         if (panel.selection.includesAncestor(p, target)) continue;
         if (np == 0) parent = p else if (parent != p) {
@@ -1231,7 +1253,7 @@ fn organize(action: enum { create, into, out }) void {
         }
         points[np] = id;
         np += 1;
-    };
+    }
     for (panel.selection.groups, 0..) |selected, i| if (selected) |id| {
         if (scene.index(id) != i or target == id) continue;
         const p = scene.items[i].link.parent;

@@ -352,7 +352,8 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
     const doc = &request.document;
     var b: Builder = .{ .a = a, .request = &request };
     defer b.deinit();
-    var ends: [d.max_edges][2]Port = undefined;
+    const ends = try a.alloc([2]Port, doc.edge_count);
+    defer a.free(ends);
     for (doc.edgeSlice(), 0..) |edge, i| {
         const first = doc.points[doc.index(edge.a).?];
         const last = doc.points[doc.index(edge.b).?];
@@ -365,12 +366,14 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
     defer for (ends[0..doc.edge_count]) |*pair| {
         for (pair) |*p| p.ring.deinit(a);
     };
-    var sources: [d.max_points + d.max_edges]s.Mesh.Source = undefined;
+    const sources = try a.alloc(s.Mesh.Source, doc.point_count + doc.edge_count);
+    defer a.free(sources);
+    const incident = try a.alloc(*Port, doc.edge_count);
+    defer a.free(incident);
     for (doc.pointSlice(), 0..) |point, i_point| {
         try request.checkCancelled();
         sources[i_point] = .{ .first_vertex = b.positions.items.len, .point = point.id };
         const joint = Joint.init(point);
-        var incident: [d.max_points]*Port = undefined;
         var count: usize = 0;
         for (doc.edgeSlice(), 0..) |edge, i| {
             if (edge.a == point.id or edge.b == point.id) {
@@ -439,6 +442,7 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
 
 test "regular graph skin joins forks and loops and keeps coincident arms closed" {
     var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 8 };
+    defer doc.deinit();
     const hub = try doc.add(.{ 0, 0, 0 }, 0.23);
     try doc.dimensions(hub, .{ 0.9, 0.18, 0.42 });
     for ([_]s.V{ .{ 1, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }) |v| try doc.connect(hub, try doc.add(v, 0.1));
@@ -453,6 +457,7 @@ test "regular graph skin joins forks and loops and keeps coincident arms closed"
 }
 test "regular crossing limbs keep distinct surfaces and colors" {
     var doc: d.Document = .{ .segments = 12, .rings = 8 };
+    defer doc.deinit();
     for ([_]s.V{ .{ -1, 0, 0 }, .{ 1, 0, 0 }, .{ 0, -1, 0 }, .{ 0, 1, 0 } }) |v| _ = try doc.add(v, 0.2);
     try doc.connect(1, 2);
     try doc.connect(3, 4);
@@ -469,6 +474,7 @@ test "regular crossing limbs keep distinct surfaces and colors" {
 }
 test "regular branch scale changes the middle of the span and keeps the narrow tip" {
     var doc: d.Document = .{ .segments = 16, .rings = 16 };
+    defer doc.deinit();
     try doc.connect(try doc.add(.{ 0, -1, 0 }, 0.3), try doc.add(.{ 0, 1, 0 }, 0.025));
     try doc.branchScale(0, 2, 0.5);
     var mesh = try generate(std.testing.allocator, .{ .document = doc });

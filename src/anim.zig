@@ -1,14 +1,11 @@
 //! Pure animation model: clock, tracks, keys, sampling and validation.
-//! Everything here is value-copyable: fixed capacities, no heap pointers,
-//! so `Document` snapshots (history) and `.stick.json` roundtrips stay exact.
 //! Borrowed time-base conventions: frames are one-based; owners translate
 //! their own seconds to and from frames.
 const std = @import("std");
 const geometry = @import("geometry");
 
-// One descriptor per possible target. Keys are packed by track in a
-// document-wide pool, so unused targets consume no key storage.
-pub const max_tracks = @import("document.zig").max_points + @import("document.zig").max_edges + max_shapes;
+const storage = @import("storage.zig");
+// Track descriptors grow with actual targets. Only key storage is shared.
 pub const max_shapes = 8;
 pub const max_keys = 8192;
 pub const max_fps = 240;
@@ -280,13 +277,31 @@ pub const Data = struct {
     export_range: ?Loop = null,
     export_full: bool = false,
     track_count: usize = 0,
-    tracks: [max_tracks]Track = @splat(Track{ .kind = .bend }),
+    tracks: []Track = &.{},
+
+    pub fn reserveTracks(self: *Data, count: usize) !void {
+        try storage.reserve(Track, &self.tracks, count);
+    }
+
+    pub fn deinit(self: *const Data) void {
+        storage.allocator.free(self.tracks);
+        storage.allocator.free(self.scene.links);
+    }
+
+    pub fn eql(self: *const Data, other: *const Data, points: usize) bool {
+        return self.used == other.used and self.track_count == other.track_count and
+            self.root == other.root and self.export_full == other.export_full and
+            std.meta.eql(self.export_range, other.export_range) and std.meta.eql(self.clock, other.clock) and
+            storage.equal(Key, self.pool[0..self.used], other.pool[0..other.used]) and
+            storage.equal(Track, self.tracks[0..self.track_count], other.tracks[0..other.track_count]) and
+            self.scene.eql(&other.scene, points);
+    }
 
     pub fn setWeightKey(self: *Data, shape: usize, frame: u32, weight: f32) !void {
         if (self.weightTrack(shape)) |t| {
             try t.setKey(self, .{ .frame = frame, .value = .{ .weight = weight } });
         } else {
-            if (self.track_count == max_tracks) return error.TrackLimit;
+            try self.reserveTracks(self.track_count + 1);
             var t = Track.weightTrack(shape);
             if (frame > 1 and self.used + 2 > max_keys) return error.TrackFull;
             try t.setKey(self, .{ .frame = frame, .value = .{ .weight = weight } });
@@ -339,7 +354,7 @@ pub const Data = struct {
         if (self.positionTrackIndex(point)) |i| {
             try self.tracks[i].setKey(self, .{ .frame = frame, .value = .{ .position = position } });
         } else {
-            if (self.track_count == max_tracks) return error.TrackLimit;
+            try self.reserveTracks(self.track_count + 1);
             if (frame > 1 and self.used + 2 > max_keys) return error.TrackFull;
             var position_track: Track = .{ .kind = .position, .point = point };
             try position_track.setKey(self, .{ .frame = frame, .value = .{ .position = position } });
@@ -371,7 +386,7 @@ pub const Data = struct {
             self.fixup();
             return existing;
         }
-        if (self.track_count == max_tracks) return error.TrackLimit;
+        try self.reserveTracks(self.track_count + 1);
         var fresh = Track.bendTrack(doc_edge);
         try fresh.setKey(self, key);
         self.tracks[self.track_count] = fresh;
@@ -423,7 +438,7 @@ pub const ValidateError = error{
 pub fn validate(data: *const Data, shape_count: usize) !void {
     if (data.clock.fps == 0 or data.clock.fps > max_fps) return error.InvalidClock;
     if (data.clock.end < 1) return error.InvalidClock;
-    if (data.track_count > max_tracks or shape_count > max_shapes) return error.InvalidTrack;
+    if (data.track_count > data.tracks.len or shape_count > max_shapes) return error.InvalidTrack;
     if (data.export_full and data.export_range != null) return error.InvalidClock;
     for ([_]?Loop{ data.clock.loop, data.export_range }) |range| {
         if (range) |r| if (r.first == 0 or r.last < r.first) return error.InvalidClock;
@@ -459,6 +474,7 @@ pub fn validate(data: *const Data, shape_count: usize) !void {
 
 test "bend keys stay sorted, replace in place and count against the cap" {
     var pool: Data = .{};
+    defer pool.deinit();
     var track = Track.bendTrack(.{ 1, 2 });
     try track.setKey(&pool, .{ .frame = 30, .value = .{ .bend = .{ 0, 0.4, 0 } } });
     try track.setKey(&pool, .{ .frame = 1, .value = .{ .bend = .{ 0, 0, 0 } } });
@@ -477,6 +493,7 @@ test "bend keys stay sorted, replace in place and count against the cap" {
 
 test "key moves reject collisions and preserve order, values and track settings" {
     var pool: Data = .{};
+    defer pool.deinit();
     var track = Track.weightTrack(3);
     track.interp = .cubic;
     try track.setKey(&pool, .{ .frame = 1, .value = .{ .weight = 0 } });
@@ -501,6 +518,7 @@ test "key moves reject collisions and preserve order, values and track settings"
 
 test "removing the last key drops the whole bend track" {
     var data: Data = .{};
+    defer data.deinit();
     _ = try data.setBendKey(.{ 5, 6 }, 4, .{ 0, 0, 0 });
     try std.testing.expectEqual(@as(usize, 1), data.track_count);
     try std.testing.expect(data.removeBendKey(.{ 6, 5 }, 4));
@@ -511,6 +529,7 @@ test "removing the last key drops the whole bend track" {
 
 test "samples match full-track interpolation and clamped ends" {
     var pool: Data = .{};
+    defer pool.deinit();
     var track = Track.bendTrack(.{ 1, 2 });
     try track.setKey(&pool, .{ .frame = 1, .value = .{ .bend = .{ 0, 0, 0 } } });
     try track.setKey(&pool, .{ .frame = 9, .value = .{ .bend = .{ 0, 2, 0 } } });
@@ -547,6 +566,7 @@ test "seam behavior: loop.last is the instant before the wrap to loop.first" {
     try std.testing.expectEqual(@as(f64, 8), try looping.trackTime(3.0 / 30.0));
     try std.testing.expectEqual(@as(f64, 5), try looping.trackTime(4.0 / 30.0));
     var pool: Data = .{};
+    defer pool.deinit();
     var track = Track.bendTrack(.{ 1, 2 });
     try track.setKey(&pool, .{ .frame = 5, .value = .{ .bend = .{ 0, 1, 0 } } });
     try track.setKey(&pool, .{ .frame = 8, .value = .{ .bend = .{ 0, 2, 0 } } });
@@ -560,6 +580,7 @@ test "loop display and key bounds preserve valid frame numbers" {
     try std.testing.expectEqual(@as(u32, 5), try clock.displayFrame(0));
     try std.testing.expectEqual(@as(u32, 11), try clock.displayFrame(0.2));
     var pool: Data = .{};
+    defer pool.deinit();
     var track = Track.bendTrack(.{ 1, 2 });
     try std.testing.expectError(error.InvalidKey, track.setKey(&pool, .{ .frame = 0, .value = .{ .bend = .{ 0, 0, 0 } } }));
     try track.setKey(&pool, .{ .frame = max_clip, .value = .{ .bend = .{ 0, 0, 0 } } });

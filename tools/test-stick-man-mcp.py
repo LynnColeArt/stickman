@@ -210,16 +210,17 @@ async def check(workspace: Path) -> None:
         assert len(hierarchy["groups"]) == len(hierarchy["keys"]) == 1
         assert hierarchy["members"][0]["link"]["parent"] == 2
 
-        # More than 64 tracks and more than 128 keys in a single track.
+        # Cross the old point boundary with independent tracks and a long first track.
         dense = (await call("create_model", path="many.stick.json", operations=[
-            *({"op": "add_point", "position": [i / 4, 0, 0]} for i in range(80)),
+            *({"op": "add_point", "position": [i / 4, 0, 0]} for i in range(160)),
             *({"op": "set_position_key", "point": i, "frame": 9, "position": [0, 1, 0]}
-              for i in range(1, 81)),
+              for i in range(1, 161)),
             *({"op": "set_position_key", "point": 1, "frame": f, "position": [0, 2, 0]}
               for f in range(10, 180)),
         ])).structuredContent
         tracks = dense["model"]["animation"]["tracks"]
-        assert len(tracks) == 80 and len(tracks[0]["keys"]) == 172
+        assert len(dense["model"]["points"]) == len(tracks) == 160
+        assert tracks[-1]["point"] == 160 and len(tracks[0]["keys"]) == 172
         assert dense == (await call("inspect_model", path="many.stick.json")).structuredContent
 
 

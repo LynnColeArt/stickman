@@ -7,7 +7,7 @@ const m = geometry.math;
 
 pub const Vec3 = [3]f32;
 
-pub const max_bones = d.max_points + d.anim.groups.capacity;
+const Bits = std.DynamicBitSetUnmanaged;
 pub const Bone = struct {
     group: ?u32 = null,
     edge: ?usize,
@@ -25,10 +25,12 @@ pub const Rig = struct {
     parents: []?u32,
     rest_local: []m.Mat4,
     rest_world: []m.Mat4,
-    motion_joints: [d.max_points]?u32,
-    motion_anchors: std.StaticBitSet(d.max_points),
+    motion_joints: []?u32,
+    motion_anchors: Bits,
 
     pub fn deinit(self: *Rig) void {
+        self.a.free(self.motion_joints);
+        self.motion_anchors.deinit(self.a);
         self.a.free(self.bones);
         self.a.free(self.parents);
         self.a.free(self.rest_local);
@@ -91,19 +93,17 @@ fn branchFrame(from_pos: Vec3, to_pos: Vec3) !m.Mat4 {
     };
 }
 
-pub fn motionAnchors(doc: *const d.Document) std.StaticBitSet(d.max_points) {
-    var result = std.StaticBitSet(d.max_points).initEmpty();
-    for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
-        if (track.kind == .position) {
-            if (doc.index(track.point)) |index| result.set(index);
-        }
-    }
+pub fn motionAnchors(a: std.mem.Allocator, doc: *const d.Document, roots: []const u32) !Bits {
+    var result = try Bits.initEmpty(a, doc.point_count);
     const scene = &doc.anim.data.scene;
-    if (scene.active()) {
-        const roots = doc.objectRoots();
-        for (doc.pointSlice(), 0..) |p, i| {
-            if (roots[i] == p.id and scene.links[i].active() and doc.motionAnchor(p.id) == p.id) result.set(i);
-        }
+    for (doc.pointSlice(), 0..) |p, i| {
+        if (roots[i] == p.id and scene.links[i].active()) result.set(i);
+    }
+    for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
+        if (track.kind != .position) continue;
+        const index = doc.index(track.point) orelse continue;
+        result.unset(doc.index(roots[index]).?);
+        result.set(index);
     }
     return result;
 }
@@ -126,11 +126,17 @@ pub fn delta(doc: *const d.Document, bone: Bone, time: f64) !m.Mat4 {
 pub fn derive(a: std.mem.Allocator, doc: *const d.Document) !Rig {
     if (doc.point_count == 0) return error.EmptySkeleton;
     const points = doc.pointSlice();
-    const roots = doc.objectRoots();
+    const roots = try doc.objectRoots(a);
+    defer a.free(roots);
     const override = if (doc.anim.data.root) |id| doc.index(id) orelse return error.InvalidRoot else null;
-    const motion = motionAnchors(doc);
-    var motion_joints: [d.max_points]?u32 = @splat(null);
-    var sizes: [d.max_points]usize = @splat(0);
+    var motion = try motionAnchors(a, doc, roots);
+    errdefer motion.deinit(a);
+    const motion_joints = try a.alloc(?u32, points.len);
+    errdefer a.free(motion_joints);
+    @memset(motion_joints, null);
+    const sizes = try a.alloc(usize, points.len);
+    defer a.free(sizes);
+    @memset(sizes, 0);
     for (roots[0..points.len]) |root| sizes[doc.index(root).?] += 1;
     var primary: usize = 0;
     for (sizes[0..points.len], 0..) |size, i| if (size > sizes[primary]) {
@@ -152,9 +158,13 @@ pub fn derive(a: std.mem.Allocator, doc: *const d.Document) !Rig {
             try parents.append(a, if (g.link.parent) |id| joints[scene.index(id).?] else null);
         }
     }
-    var ending: [d.max_points]?u32 = @splat(null);
-    var visited = std.StaticBitSet(d.max_points).initEmpty();
-    var queue: [d.max_points]usize = undefined;
+    const ending = try a.alloc(?u32, points.len);
+    defer a.free(ending);
+    @memset(ending, null);
+    var visited = try Bits.initEmpty(a, points.len);
+    defer visited.deinit(a);
+    const queue = try a.alloc(usize, points.len);
+    defer a.free(queue);
     for (points, 0..) |root, i| {
         if (root.id != roots[i]) continue;
         const seed = if (override != null and roots[override.?] == root.id) override.? else i;
@@ -214,6 +224,7 @@ pub fn derive(a: std.mem.Allocator, doc: *const d.Document) !Rig {
 test "derivation is deterministic and parents chains along the figure spine" {
     const a = std.testing.allocator;
     var doc = d.Document.figure();
+    defer doc.deinit();
     var one = try derive(a, &doc);
     defer one.deinit();
     var two = try derive(a, &doc);
@@ -231,6 +242,7 @@ test "derivation is deterministic and parents chains along the figure spine" {
 test "a cycle contributes its spanning tree only" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false };
+    defer doc.deinit();
     const center = try doc.add(.{ 0, 0, 0 }, 0.3);
     const ring_a = try doc.add(.{ 1, 0, 0 }, 0.1);
     const ring_b = try doc.add(.{ 0, 1, 0 }, 0.1);
@@ -246,6 +258,7 @@ test "a cycle contributes its spanning tree only" {
 test "two components keep both bone trees and the override chooses the primary root" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false };
+    defer doc.deinit();
     // Small component (2 points).
     const s1 = try doc.add(.{ -3, 0, 0 }, 0.2);
     const s2 = try doc.add(.{ -2, 0, 0 }, 0.2);
@@ -272,6 +285,7 @@ test "two components keep both bone trees and the override chooses the primary r
 test "branch frames put X along the branch and survive vertical branches" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false };
+    defer doc.deinit();
     const base = try doc.add(.{ 0, 0, 0 }, 0.2);
     const up = try doc.add(.{ 0, 1, 0 }, 0.2); // vertical: Z needs the fallback
     try doc.connect(base, up);

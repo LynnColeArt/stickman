@@ -57,7 +57,7 @@ pub const Slot = struct {
                 slot.close();
                 continue;
             };
-            app.doc = doc;
+            app.doc.replace(doc);
             app.selected = if (doc.point_count > 0) doc.points[0].id else null;
             slot.recovered = true;
             return slot;

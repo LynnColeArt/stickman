@@ -155,6 +155,7 @@ pub fn generate(a: std.mem.Allocator, doc: d.Document) !Mesh {
 test "bounded deterministic surface has outward triangles and unit normals" {
     const a = std.testing.allocator;
     var doc = d.Document.figure();
+    defer doc.deinit();
     doc.segments = 12;
     doc.rings = 8;
     var mesh = try generate(a, doc);
@@ -169,7 +170,9 @@ test "bounded deterministic surface has outward triangles and unit normals" {
     }
 }
 fn allocationProbe(a: std.mem.Allocator) !void {
-    var mesh = try generate(a, d.Document.figure());
+    const doc = d.Document.figure();
+    defer doc.deinit();
+    var mesh = try generate(a, doc);
     defer mesh.deinit(a);
 }
 test "surface allocation failures free partial buffers" {

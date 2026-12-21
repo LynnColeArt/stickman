@@ -128,8 +128,8 @@ needed for those tests.
   comments). Interpolation via `geometry.animation` (`step`/`linear`/`cubic`;
   default `linear`).
 - `weight` track — one per shape (section 8). Value is `f32` clamped 0..1.
-- No point-offset tracks in v1 (non-goal); bends and shape weights cover the
-  three scenarios.
+- A position track translates a connected object relative to its rest
+  position. Each isolated point can have its own position track.
 - Keys are sorted by frame. A track with no keys contributes its rest value
   (bend: identity, weight: 0). A one-key track is constant. Looping is a hard
   snap at the seam: sampling at `loop.last` yields that key's value, and the
@@ -145,9 +145,10 @@ needed for those tests.
 
 - A shape is `{ name, target, digest }` where `target` is a full document
   snapshot of `points` and `edges` captured by the user at authoring time and
-  `digest` is a wyhash over the canonical JSON of the snapshot, recorded at
-  capture. Documents are capped at 128 points / 256 edges, so snapshots are
-  trivial.
+  `digest` is a Wyhash over the ordered control fields. Points and edges
+  grow on demand. Adding geometry extends each target with the new rest
+  controls. Removing geometry removes those controls from the targets.
+  Both operations update the digest and preserve existing shape edits.
 - Capture validation: topology must match the base document — same point
   count, same ids, same edges (`{a, b}` set equality). Only positions, sizes,
   negatives, colors and blends may differ. Capture rejects topology changes
@@ -243,13 +244,12 @@ for the export subset and Blender verification.
 
 ## 12. Project file compatibility
 
-- Projects with default animation state save as v6, which Stick Man 0.3.0
-  can open. This includes projects using Fused surfaces and custom colors or
-  blends. An older v7 file with default animation state also saves as v6.
+- Projects with default animation state, at most 128 points and at most
+  256 branches save as v6 for Stick Man 0.3.0. Larger projects use v7,
+  even with no animation. The editor reads both versions.
 - Projects with tracks, captured shapes, a root override, a loop, or a
   nondefault frame rate save as v7. An export range preference also needs v7.
-  Removing all of that state returns the
-  project to v6 on the next save. Stick Man reads both versions.
+  Removing this state returns a project to v6 once its geometry fits.
 - The v7 animation block:
 
 ```json
@@ -409,7 +409,7 @@ menu ends document sharing.
 - `playback`: rest frame equals the generated mesh exactly; single-bone bend
   equals a rigid rotation of that bone's assigned surface; mid-document-edit
   pause preserves playhead and state.
-- Format: static v7 projects save as v6 with their control data intact.
+- Format: static v7 projects that fit the legacy limits save as v6.
   Animated v7 projects retain their settings and tracks through save/reopen
   and history. MCP integration inspects, edits, renders and exports both
   versions.

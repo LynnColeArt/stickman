@@ -37,8 +37,8 @@ pub fn bakeShape(a: std.mem.Allocator, doc: *const d.Document, mesh: *const s.Me
     var target = doc.*;
     target.point_count = snap.point_count;
     target.edge_count = snap.edge_count;
-    @memcpy(target.points[0..snap.point_count], snap.points[0..snap.point_count]);
-    @memcpy(target.edges[0..snap.edge_count], snap.edges[0..snap.edge_count]);
+    target.points = snap.points;
+    target.edges = snap.edges;
     try target.validate();
     var baked = try generation.generate(a, .{ .document = target });
     defer baked.deinit(a);
@@ -73,10 +73,12 @@ pub const Pose = struct {
     a: std.mem.Allocator,
     positions: []Vec3,
     normals: []Vec3,
-    controls: [d.max_points]Vec3 = undefined,
-    bone_world: [rig_mod.max_bones]m.Mat4 = undefined,
+    controls: []Vec3 = &.{},
+    bone_world: []m.Mat4 = &.{},
 
     pub fn deinit(self: *Pose) void {
+        self.a.free(self.controls);
+        self.a.free(self.bone_world);
         self.a.free(self.positions);
         if (self.normals.len != 0) self.a.free(self.normals);
     }
@@ -103,13 +105,17 @@ pub fn poseInto(
         out.* = null;
     };
     if (out.*) |*existing| {
-        if (existing.positions.len != mesh.positions.len or existing.normals.len != mesh.normals.len) {
+        if (existing.controls.len != doc.point_count or existing.bone_world.len != rig.boneCount() or existing.positions.len != mesh.positions.len or existing.normals.len != mesh.normals.len) {
             existing.deinit();
             out.* = null;
         }
     }
     if (out.* == null) {
-        out.* = .{ .a = a, .positions = try a.alloc(Vec3, mesh.positions.len), .normals = try a.alloc(Vec3, mesh.normals.len) };
+        out.* = .{ .a = a, .positions = &.{}, .normals = &.{} };
+        out.*.?.positions = try a.alloc(Vec3, mesh.positions.len);
+        out.*.?.normals = try a.alloc(Vec3, mesh.normals.len);
+        out.*.?.controls = try a.alloc(Vec3, doc.point_count);
+        out.*.?.bone_world = try a.alloc(m.Mat4, rig.boneCount());
     }
     if (scratch.len != mesh.positions.len) {
         if (scratch.len != 0) a.free(scratch.*);
@@ -298,7 +304,13 @@ pub const Player = struct {
     }
 
     fn ensureRig(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, geometry_revision: u64) !void {
-        if (self.rig != null and self.geometry_revision == geometry_revision and self.rig_root == doc.anim.data.root and self.rig.?.matches(doc) and self.rig.?.motion_anchors.eql(rig_mod.motionAnchors(doc))) return;
+        if (self.rig != null and self.geometry_revision == geometry_revision and self.rig_root == doc.anim.data.root and self.rig.?.matches(doc)) {
+            const roots = try doc.objectRoots(self.a);
+            defer self.a.free(roots);
+            var anchors = try rig_mod.motionAnchors(self.a, doc, roots);
+            defer anchors.deinit(self.a);
+            if (self.rig.?.motion_anchors.eql(anchors)) return;
+        }
         self.dropRig();
         self.dropPosed();
         self.rig = try rig_mod.derive(self.a, doc);
@@ -326,7 +338,8 @@ pub const Player = struct {
             self.dropPosed();
             return null;
         }
-        try self.ensureRig(doc, mesh, geometry_revision);
+        if (self.rig == null or self.geometry_revision != geometry_revision or self.animation_revision != animation_revision)
+            try self.ensureRig(doc, mesh, geometry_revision);
         if (self.posed == null or self.pose_time != time or self.animation_revision != animation_revision or self.geometry_revision != geometry_revision) {
             const layers = try self.layersFor(doc, mesh, time);
             defer self.a.free(layers);
@@ -384,6 +397,7 @@ fn approx(expected: Vec3, actual: Vec3, tolerance: f32) bool {
 test "rest pose is the generated mesh exactly" {
     const a = std.testing.allocator;
     var doc = d.Document.figure();
+    defer doc.deinit();
     doc.segments = 10;
     doc.rings = 6;
     doc.generation.cell_size = 0.12;
@@ -406,6 +420,7 @@ test "rest pose is the generated mesh exactly" {
 test "a single bone bends rigidly about its branch's parent-side joint" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false, .segments = 14, .rings = 8 };
+    defer doc.deinit();
     const base = try doc.add(.{ 0, 0, 0 }, 0.2);
     const tip = try doc.add(.{ 1, 0, 0 }, 0.2);
     try doc.connect(base, tip);
@@ -440,6 +455,7 @@ test "a single bone bends rigidly about its branch's parent-side joint" {
 test "a chain bend moves grandchildren with the parent about the same pivot" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 6 };
+    defer doc.deinit();
     const a1 = try doc.add(.{ 0, 0, 0 }, 0.15);
     const b1 = try doc.add(.{ 1, 0, 0 }, 0.15);
     const c1 = try doc.add(.{ 2, 0, 0 }, 0.15);
@@ -468,6 +484,7 @@ fn standardBend() f32 {
 test "the player caches by revisions and drops control state on edit" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 6 };
+    defer doc.deinit();
     const base = try doc.add(.{ 0, 0, 0 }, 0.2);
     const tip = try doc.add(.{ 1, 0, 0 }, 0.2);
     try doc.connect(base, tip);
@@ -493,6 +510,7 @@ test "the player caches by revisions and drops control state on edit" {
 test "shape baking and composition match the generated target" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 6 };
+    defer doc.deinit();
     const base = try doc.add(.{ 0, 0, 0 }, 0.2);
     const tip = try doc.add(.{ 1, 0, 0 }, 0.2);
     try doc.connect(base, tip);
@@ -507,8 +525,8 @@ test "shape baking and composition match the generated target" {
     const snap = &doc.anim.shapes[0].target;
     target_doc.point_count = snap.point_count;
     target_doc.edge_count = snap.edge_count;
-    @memcpy(target_doc.points[0..snap.point_count], snap.points[0..snap.point_count]);
-    @memcpy(target_doc.edges[0..snap.edge_count], snap.edges[0..snap.edge_count]);
+    target_doc.points = snap.points;
+    target_doc.edges = snap.edges;
     var target_mesh = try generation.generate(a, .{ .document = target_doc });
     defer target_mesh.deinit(a);
 
@@ -527,13 +545,16 @@ fn core_shapeDigest(target_path: *const @import("document.zig").ShapeTarget) u64
 test "baking rejects a mismatched surface" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 6 };
+    defer doc.deinit();
     const base = try doc.add(.{ 0, 0, 0 }, 0.2);
     const tip = try doc.add(.{ 1, 0, 0 }, 0.2);
     try doc.connect(base, tip);
     var mesh = try @import("generation.zig").generate(a, .{ .document = doc });
     defer mesh.deinit(a);
     _ = try doc.captureShape("anything");
-    var other_mesh = try generation.generate(a, .{ .document = d.Document.figure() });
+    const figure = d.Document.figure();
+    defer figure.deinit();
+    var other_mesh = try generation.generate(a, .{ .document = figure });
     defer other_mesh.deinit(a);
     try std.testing.expectError(error.CorrespondenceLost, bakeShape(a, &doc, &other_mesh, 0));
 }
@@ -541,6 +562,7 @@ test "baking rejects a mismatched surface" {
 test "same-frame key edits invalidate only pose, root edits rederive rig" {
     const a = std.testing.allocator;
     var doc: d.Document = .{ .symmetry = false, .segments = 12, .rings = 6 };
+    defer doc.deinit();
     const base = try doc.add(.{ 0, 0, 0 }, 0.2);
     const tip = try doc.add(.{ 1, 0, 0 }, 0.2);
     try doc.connect(base, tip);

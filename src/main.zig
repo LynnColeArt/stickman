@@ -23,6 +23,7 @@ noinline fn runCommand(init: std.process.Init, a: std.mem.Allocator, args: []con
 
     if (args.len == 3 and (std.mem.eql(u8, args[1], "--demo") or std.mem.eql(u8, args[1], "--carved-demo") or std.mem.eql(u8, args[1], "--colored-demo"))) {
         const doc = if (std.mem.eql(u8, args[1], "--colored-demo")) core.document.Document.coloredDemo() else if (std.mem.eql(u8, args[1], "--carved-demo")) core.document.Document.carvedDemo() else core.document.Document.figure();
+        defer doc.deinit();
         try std.Io.Dir.cwd().createDirPath(init.io, args[2]);
         const project = try std.fs.path.join(a, &.{ args[2], "figure.stick.json" });
         defer a.free(project);
@@ -48,6 +49,7 @@ noinline fn runCommand(init: std.process.Init, a: std.mem.Allocator, args: []con
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], a, .limited(core.document.file_limit));
     defer a.free(bytes);
     var doc = try core.document.Document.decode(a, bytes);
+    defer doc.deinit();
     const reference_mesh = std.mem.eql(u8, args[1], "--reference-mesh");
     if (reference_mesh) doc.generation.mode = .ordinary;
     if (std.mem.eql(u8, args[1], "--export")) return exportFile(a, init.io, doc, args[3]);
@@ -76,6 +78,7 @@ fn writeAnimDemos(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     };
     for (entries) |entry| {
         var doc = try entry.build(a);
+        defer doc.deinit();
         const project = try std.fs.path.join(a, &.{ dir, entry.name });
         const project_file = try std.fmt.allocPrint(a, "{s}.stick.json", .{project});
         defer a.free(project);

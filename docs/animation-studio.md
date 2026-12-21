@@ -115,12 +115,17 @@ their own counter at `animation.hierarchy.next_id`. For existing work,
 inspect the project to get IDs. Pass `frame` when moving members so the
 pose is preserved at the desired frame. MCP rotations use radians.
 
-Object and shape rows are available before the first key. Creating a
-shape consumes no key slots. Object motion, bends and shape weights use
-a shared pool of 8,192 keys with room for every target in a document
-(128 points, 256 edges and eight shapes). Up to 32 groups share another
-512 transform keys. Deleting keys frees space. Project files can be up
-to 4 MiB. Fused surfaces estimate visibility by the nearest control point.
+Points, branches and timeline rows grow as you add them. Object and shape
+rows are available before the first key. New points start in the same
+position and size across existing shapes. Each of the eight possible
+shapes stores a full copy of the controls, so adding geometry also
+increases the size of those snapshots.
+
+Object motion, bends and shape weights share 8,192 keys. Up to 32 groups
+share another 512 transform keys. Deleting keys frees space. Project
+files can be up to 4 MiB. Surface generation still has separate triangle
+and sampling budgets. Fused surfaces estimate visibility by the nearest
+control point.
 
 The editor atomically replaces a recovery copy after committed changes,
 including undo, redo and live MCP edits. Copies sit under
