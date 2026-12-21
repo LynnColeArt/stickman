@@ -42,7 +42,7 @@ pub const Slot = struct {
         defer dir.close(app.io);
         var it = dir.iterate();
         while (try it.next(app.io)) |entry| {
-            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".stick.json")) continue;
+            if (entry.kind != .file or !core.document.format.isProject(entry.name)) continue;
             var slot = acquire(base, entry.name) catch |err| switch (err) {
                 error.WouldBlock => continue,
                 else => return err,
@@ -65,7 +65,7 @@ pub const Slot = struct {
         var nonce: u128 = undefined;
         app.io.random(std.mem.asBytes(&nonce));
         var buf: [64]u8 = undefined;
-        return acquire(base, try std.fmt.bufPrint(&buf, "{x}.stick.json", .{nonce}));
+        return acquire(base, try std.fmt.bufPrint(&buf, "{x}.stick", .{nonce}));
     }
 };
 
@@ -75,7 +75,10 @@ pub fn checkpoint() void {
     const bytes = app.doc.encode(app.a) catch |err| return ui.report(err);
     defer app.a.free(bytes);
     if (app.saved) |saved| if (std.mem.eql(u8, saved, bytes)) return clear();
-    ui.atomicWrite(app.a, app.io, slot.path, bytes) catch |err| ui.report(err);
+    // Finish a recovered legacy slot in its original format until saved.
+    const compressed = if (core.document.format.compressedPath(slot.path)) core.document.format.pack(app.a, bytes) catch |err| return ui.report(err) else null;
+    defer if (compressed) |buf| app.a.free(buf);
+    ui.atomicWrite(app.a, app.io, slot.path, compressed orelse bytes) catch |err| ui.report(err);
 }
 pub fn clear() void {
     if (ui.app.recovery) |*slot| slot.clear();

@@ -215,7 +215,9 @@ pub fn status(text: [*:0]const u8) void {
 }
 pub fn report(err: anyerror) void {
     const message: ?[*:0]const u8 = switch (err) {
-        error.ProjectTooLarge => "Project exceeds the 4 MiB file limit. Reduce the geometry or number of captured shapes.",
+        error.ProjectTooLarge => "Project exceeds 64 MiB of JSON or 32 MiB compressed. Reduce geometry or captured shapes.",
+        error.InvalidStickFile => "The compressed project is incomplete or corrupt.",
+        error.UnsupportedStickFormat => "This project uses an unsupported Stick Man format.",
         error.GroupLocked => "Unlock the group before editing its members",
         error.UseEditRest => "Turn on Edit rest to change this point's size",
         error.ConflictingObjectAnimation => "These objects already have separate position keys",
@@ -253,7 +255,7 @@ fn showTab(tab: Tab) void {
 }
 fn updateHistoryMenu() void {
     const undo_enabled = @intFromBool(app.history.undo_count > 0);
-    const redo_enabled = @intFromBool(app.history.redo_count > 0);
+    const redo_enabled = @intFromBool(app.history.redoCount() > 0);
     if (is_macos) {
         c.g_simple_action_set_enabled(app.undo_action, undo_enabled);
         c.g_simple_action_set_enabled(app.redo_action, redo_enabled);
@@ -381,7 +383,13 @@ fn commitChecked(before: *D) bool {
         report(err);
         return false;
     };
-    app.a.free(encoded);
+    defer app.a.free(encoded);
+    core.document.format.checkFits(app.a, encoded) catch |err| {
+        std.mem.swap(D, &app.doc, before);
+        refresh();
+        report(err);
+        return false;
+    };
     const control_changed = !app.doc.controlEql(before);
     if (control_changed) {
         rebuild() catch |err| {
@@ -423,7 +431,7 @@ fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request
             .save_project => {
                 const path = server.project_path orelse return error.UntitledProject;
                 const canonical = try std.Io.Dir.cwd().realPathFileAlloc(app.io, path, a);
-                if (!std.mem.eql(u8, path, canonical) or !std.mem.endsWith(u8, path, ".stick.json")) return error.InvalidProjectPath;
+                if (!std.mem.eql(u8, path, canonical) or !core.document.format.isProject(path)) return error.InvalidProjectPath;
                 if ((try std.Io.Dir.cwd().statFile(app.io, path, .{})).kind != .file) return error.InvalidProjectPath;
                 try writeProject(path, .live_save);
             },
@@ -448,7 +456,6 @@ fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request
 }
 
 fn applyLiveEdits(a: std.mem.Allocator, operations: []const edits.Edit) !?[]const u8 {
-    if (operations.len > 512) return error.TooManyEdits;
     const candidate = try a.create(D);
     defer a.destroy(candidate);
     candidate.* = try app.doc.clone();
@@ -1431,12 +1438,13 @@ fn choose(save: bool, glb: bool) ?[]u8 {
     defer c.g_object_unref(dialog);
     const chooser: ?*c.GtkFileChooser = @ptrCast(dialog);
     const filter = c.gtk_file_filter_new();
-    c.gtk_file_filter_set_name(filter, if (glb) "GLB mesh (*.glb)" else "Stick Man project (*.stick.json)");
+    c.gtk_file_filter_set_name(filter, if (glb) "GLB mesh (*.glb)" else "Stick Man project (*.stick, *.stick.json)");
     c.gtk_file_filter_add_pattern(filter, if (glb) "*.glb" else "*.stick.json");
+    if (!glb) c.gtk_file_filter_add_pattern(filter, "*.stick");
     c.gtk_file_chooser_add_filter(chooser, filter);
     if (save) {
         c.gtk_file_chooser_set_do_overwrite_confirmation(chooser, 1);
-        c.gtk_file_chooser_set_current_name(chooser, if (glb) "figure.glb" else "figure.stick.json");
+        c.gtk_file_chooser_set_current_name(chooser, if (glb) "figure.glb" else "figure.stick");
     }
     app.file_dialog = true;
     defer app.file_dialog = false;
@@ -1460,6 +1468,11 @@ fn saveAt(path: []const u8) !void {
 fn writeProject(path: []const u8, mode: enum { desktop, live_save, live_create }) !void {
     const bytes = try app.doc.encode(app.a);
     errdefer app.a.free(bytes);
+    // Keep the dirty-state baseline in canonical JSON, and detect external
+    // writes against the actual bytes published to disk.
+    const compressed = if (core.document.format.compressedPath(path)) try core.document.format.pack(app.a, bytes) else null;
+    defer if (compressed) |buf| app.a.free(buf);
+    const on_disk = compressed orelse bytes;
     const owned_path = try app.a.dupe(u8, path);
     errdefer app.a.free(owned_path);
     const dir = std.Io.Dir.cwd();
@@ -1470,7 +1483,7 @@ fn writeProject(path: []const u8, mode: enum { desktop, live_save, live_create }
         errdefer app.a.free(canonical);
         var file = try dir.createFileAtomic(app.io, path, .{});
         defer file.deinit(app.io);
-        try file.file.writeStreamingAll(app.io, bytes);
+        try file.file.writeStreamingAll(app.io, on_disk);
         try file.link(app.io);
         app.live_server.?.takePath(canonical);
     } else {
@@ -1479,7 +1492,7 @@ fn writeProject(path: []const u8, mode: enum { desktop, live_save, live_create }
             defer app.a.free(previous);
             if (app.disk_digest == null or !std.meta.eql(fileDigest(previous), app.disk_digest.?)) return error.ProjectChangedOnDisk;
         }
-        try atomicWrite(app.a, app.io, path, bytes);
+        try atomicWrite(app.a, app.io, path, on_disk);
         if (mode == .desktop) {
             if (app.live_server) |*server| server.setPath(owned_path) catch closeLive();
         }
@@ -1490,7 +1503,7 @@ fn writeProject(path: []const u8, mode: enum { desktop, live_save, live_create }
     app.path = owned_path;
     app.saved = bytes;
     recovery.clear();
-    app.disk_digest = fileDigest(bytes);
+    app.disk_digest = fileDigest(on_disk);
     refresh();
     status("Project saved");
 }
@@ -2105,10 +2118,12 @@ noinline fn smokeGrowingTimeline() !void {
     for (0..128) |i| _ = try fixture.add(.{ @floatFromInt(i % 16), @floatFromInt(i / 16), 0 }, 0.1);
     const bytes = try fixture.encode(app.a);
     defer app.a.free(bytes);
-    const path = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "growing.stick.json" });
+    const path = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "growing.stick" });
     defer app.a.free(path);
-    try atomicWrite(app.a, app.io, path, bytes);
-    try loadAt(path);
+    const legacy = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "growing.stick.json" });
+    defer app.a.free(legacy);
+    try atomicWrite(app.a, app.io, legacy, bytes);
+    try loadAt(legacy);
     c.gtk_button_clicked(app.create_point);
     try waitSurface();
     if (app.doc.point_count != 129 or app.selected != 129 or app.mesh.sources.len != 129) return error.PointGrowthFailed;
@@ -2123,6 +2138,7 @@ noinline fn smokeGrowingTimeline() !void {
     try waitSurface();
     try std.testing.expectEqualStrings("Last point", app.doc.anim.object_names[128].text());
     try saveAt(path);
+    if (!equalSaved()) return error.CompressedSaveDirty;
     try loadAt(path);
     try waitSurface();
     try std.testing.expectEqualStrings("Last point", app.doc.anim.object_names[128].text());
@@ -2324,8 +2340,8 @@ noinline fn smokeControls() !void {
     _ = press(app.area, &event, null);
     _ = motion(app.area, &move, null);
     _ = release(app.area, &event, null);
-    if (app.history.undo_count == 0 or app.history.undo_items[app.history.undo_count - 1] == null) return error.DragCommitSmokeFailed;
-    if (app.doc.eql(&app.history.undo_items[app.history.undo_count - 1].?.*)) return error.DragCommitSmokeFailed;
+    if (app.history.undo_count == 0) return error.DragCommitSmokeFailed;
+    if (app.doc.eql(app.history.snapshots.at(app.history.undo_count - 1))) return error.DragCommitSmokeFailed;
     undoClicked(null, null);
     app.selected = 17;
     deleteClicked(null, null);

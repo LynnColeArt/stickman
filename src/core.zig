@@ -11,7 +11,7 @@ pub const demos = @import("demos.zig");
 pub const geometry = @import("geometry");
 const std = @import("std");
 
-fn clipFrames(data: *const animation.Data, track: *const animation.Track, range: animation.Loop, frames: *[animation.max_keys + 2]u32) []const u32 {
+fn clipFrames(data: *const animation.Data, track: *const animation.Track, range: animation.Loop, frames: []u32) []const u32 {
     frames[0] = range.first;
     var count: usize = 1;
     for (track.keys(data)) |key| {
@@ -167,8 +167,9 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
         if (track.key_count == 0) continue;
         if (track.kind == .position and doc.anim.data.scene.links[doc.index(track.point).?].bind != null) continue;
         if (track.interp != .linear) return error.UnsupportedGltfInterpolation;
-        var frame_memory: [animation.max_keys + 2]u32 = undefined;
-        const frames = clipFrames(&doc.anim.data, track, range, &frame_memory);
+        const frame_memory = try a.alloc(u32, track.key_count + 2);
+        defer a.free(frame_memory);
+        const frames = clipFrames(&doc.anim.data, track, range, frame_memory);
         channels[channel_count] = switch (track.kind) {
             .bend => blk: {
                 const bone = boneForTrack(&derived, track.edge) orelse continue;
@@ -459,7 +460,14 @@ test "object layers beyond the old point and bone limits animate and export inde
 fn transformChannels(a: std.mem.Allocator, doc: *const document.Document, skeleton: *const rig.Rig, index: usize, root: surface.V, range: animation.Loop, fps: f64, channels: *[3]geometry.gltf.Channel) !void {
     const scene = &doc.anim.data.scene;
     const bone = skeleton.bones[index];
-    var frames: [animation.max_keys + 2]u32 = undefined;
+    const count = if (bone.group) |id| blk: {
+        var total: usize = 0;
+        for (scene.keys[0..scene.key_count]) |key| {
+            if (key.group == id) total += 1;
+        }
+        break :blk total;
+    } else if (doc.anim.data.positionTrackIndex(bone.from)) |at| doc.anim.data.tracks[at].key_count else 0;
+    const frames = try a.alloc(u32, count + 2);
     frames[0] = range.first;
     var n: usize = 1;
     if (bone.group) |id| {

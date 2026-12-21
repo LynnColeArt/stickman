@@ -12,8 +12,8 @@ const anim_mod = core.animation;
 
 const Selection = struct {
     points: std.ArrayList(u32) = .empty,
-    groups: [anim_mod.groups.capacity]?u32 = @splat(null),
-    closed: [anim_mod.groups.capacity]?u32 = @splat(null),
+    groups: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    closed: std.AutoHashMapUnmanaged(u32, void) = .empty,
     active: ?u32 = null,
 
     fn includesAncestor(self: *const Selection, parent: ?u32, target: ?u32) bool {
@@ -21,7 +21,7 @@ const Selection = struct {
         var at = parent;
         while (at) |id| {
             const i = scene.index(id) orelse break;
-            if (id != target and self.groups[i] == id) return true;
+            if (id != target and self.groups.contains(id)) return true;
             at = scene.items[i].link.parent;
         }
         return false;
@@ -29,7 +29,14 @@ const Selection = struct {
 
     pub fn clear(self: *Selection) void {
         self.points.clearRetainingCapacity();
-        self.* = .{ .closed = self.closed, .points = self.points };
+        self.groups.clearRetainingCapacity();
+        self.active = null;
+    }
+
+    fn deinit(self: *Selection) void {
+        self.points.deinit(ui.app.a);
+        self.groups.deinit(ui.app.a);
+        self.closed.deinit(ui.app.a);
     }
 };
 pub const Panel = struct {
@@ -68,7 +75,7 @@ pub const Panel = struct {
     drag: ?timeline.Drag = null,
     drag_key: ?DragKey = null,
     pub fn deinit(self: *Panel) void {
-        self.selection.points.deinit(ui.app.a);
+        self.selection.deinit();
         self.row_buffer.deinit(ui.app.a);
     }
 };
@@ -250,7 +257,7 @@ fn displayRows() Rows {
     const buffer = &thePanel().row_buffer;
     buffer.resize(ui.app.a, doc.point_count + data.track_count + data.scene.count + doc.anim.shape_count) catch return .{};
     var rows: Rows = .{ .items = buffer.items };
-    appendChildren(&rows, null, 0, roots, motion);
+    appendChildren(&rows, roots, motion) catch return .{};
     for (0..doc.anim.shape_count) |shape| rows.push(.{ .track = data.weightTrackIndex(shape), .shape = shape });
     return rows;
 }
@@ -535,10 +542,9 @@ fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.g
         const spaces = (" " ** 24)[0..@min(row.depth * 3, 24)];
         if (row.group) |id| {
             const g = data.scene.get(id).?;
-            const slot = data.scene.index(id).?;
-            const arrow: []const u8 = if (panel.selection.closed[slot] == id) "▸" else "▾";
+            const arrow: []const u8 = if (panel.selection.closed.contains(id)) "▸" else "▾";
             const state: []const u8 = if (g.hidden and g.locked) " [hidden, locked]" else if (g.hidden) " [hidden]" else if (g.locked) " [locked]" else "";
-            lines[i] = .{ .label = std.fmt.bufPrintSentinel(&labels[i], "{s} {s}{s}{s}", .{ arrow, spaces, name, state }, 0) catch name, .selected = panel.selection.groups[slot] == id };
+            lines[i] = .{ .label = std.fmt.bufPrintSentinel(&labels[i], "{s} {s}{s}{s}", .{ arrow, spaces, name, state }, 0) catch name, .selected = panel.selection.groups.contains(id) };
         } else {
             const marked = row.object and std.mem.indexOfScalar(u32, panel.selection.points.items, row.layer.?) != null;
             lines[i] = .{ .label = std.fmt.bufPrintSentinel(&labels[i], "{s}{s}", .{ spaces, name }, 0) catch name, .selected = if (row.shape) |shape| panel.selected_shape == shape else marked or (panel.selected_row == row.track and (!row.object or panel.selected_layer == row.layer)) };
@@ -620,7 +626,7 @@ pub fn updateFrameLabel() void {
 pub fn resetDocument() void {
     if (ui.app.panel) |*panel| {
         cancelRename();
-        panel.selection.points.deinit(ui.app.a);
+        panel.selection.deinit();
         panel.selection = .{};
         panel.rest_edit = false;
         c.gtk_toggle_button_set_active(@ptrCast(panel.rest_toggle), 0);
@@ -660,15 +666,14 @@ fn stripPress(area: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) ca
         const scene = &ui.app.doc.anim.data.scene;
         const sel = &panel.selection;
         if (row.group) |id| if (e.x < 24) {
-            const slot = scene.index(id).?;
-            sel.closed[slot] = if (sel.closed[slot] == id) null else id;
+            if (!sel.closed.remove(id)) sel.closed.put(ui.app.a, id, {}) catch return 1;
             refreshPanel();
             return 1;
         };
         const multiple = e.state & c.GDK_SHIFT_MASK != 0 and e.x < timeline.gutter;
         if (!multiple) sel.clear();
         sel.active = row.group;
-        if (row.group) |id| sel.groups[scene.index(id).?] = id;
+        if (row.group) |id| sel.groups.put(ui.app.a, id, {}) catch return 1;
         if (row.object and std.mem.indexOfScalar(u32, sel.points.items, row.layer.?) == null) {
             sel.points.append(ui.app.a, row.layer.?) catch return 1;
         }
@@ -1205,22 +1210,38 @@ pub fn smokeEditKey(row: usize, frame: u32, value: [:0]const u8) !void {
     addKeyClicked(null, null);
 }
 
-fn appendChildren(rows: *Rows, parent: ?u32, depth: usize, roots: []const u32, motion: []const ?usize) void {
+// Use a heap stack so deeply nested projects cannot exhaust the UI thread's stack.
+fn appendChildren(rows: *Rows, roots: []const u32, motion: []const ?usize) !void {
     const doc = &ui.app.doc;
     const data = &doc.anim.data;
-    for (data.scene.items[0..data.scene.count], 0..) |g, i| {
-        if (g.link.parent != parent) continue;
-        rows.push(.{ .group = g.id, .depth = depth });
-        if (thePanel().selection.closed[i] != g.id) appendChildren(rows, g.id, depth + 1, roots, motion);
-    }
-    for (doc.pointSlice(), 0..) |point, i| {
-        if (point.id != roots[i] or data.scene.links[i].parent != parent) continue;
-        rows.push(.{ .depth = depth, .layer = point.id, .track = motion[i], .object = true });
-        for (data.tracks[0..data.track_count], 0..) |*track, row| {
-            if (track.kind == .bend and roots[doc.index(track.edge[0]).?] == point.id) {
-                rows.push(.{ .depth = depth, .layer = point.id, .track = row });
+    const Frame = struct { parent: ?u32 = null, next: usize = 0 };
+    const stack = try ui.app.a.alloc(Frame, data.scene.count + 1);
+    defer ui.app.a.free(stack);
+    var depth: usize = 0;
+    stack[0] = .{};
+    outer: while (true) {
+        const current = &stack[depth];
+        while (current.next < data.scene.count) {
+            const g = data.scene.items[current.next];
+            current.next += 1;
+            if (g.link.parent != current.parent) continue;
+            rows.push(.{ .group = g.id, .depth = depth });
+            if (thePanel().selection.closed.contains(g.id)) continue;
+            depth += 1;
+            stack[depth] = .{ .parent = g.id };
+            continue :outer;
+        }
+        for (doc.pointSlice(), 0..) |point, i| {
+            if (point.id != roots[i] or data.scene.links[i].parent != current.parent) continue;
+            rows.push(.{ .depth = depth, .layer = point.id, .track = motion[i], .object = true });
+            for (data.tracks[0..data.track_count], 0..) |*track, row| {
+                if (track.kind == .bend and roots[doc.index(track.edge[0]).?] == point.id) {
+                    rows.push(.{ .depth = depth, .layer = point.id, .track = row });
+                }
             }
         }
+        if (depth == 0) break;
+        depth -= 1;
     }
 }
 
@@ -1240,7 +1261,8 @@ fn organize(action: enum { create, into, out }) void {
     const target = if (action == .into) panel.selection.active orelse return ui.status("Shift-click the destination group last") else null;
     const points = ui.app.a.alloc(u32, panel.selection.points.items.len) catch |err| return ui.report(err);
     defer ui.app.a.free(points);
-    var groups: [anim_mod.groups.capacity]u32 = undefined;
+    const groups = ui.app.a.alloc(u32, panel.selection.groups.count()) catch |err| return ui.report(err);
+    defer ui.app.a.free(groups);
     var np: usize = 0;
     var ng: usize = 0;
     var parent: ?u32 = null;
@@ -1254,21 +1276,22 @@ fn organize(action: enum { create, into, out }) void {
         points[np] = id;
         np += 1;
     }
-    for (panel.selection.groups, 0..) |selected, i| if (selected) |id| {
-        if (scene.index(id) != i or target == id) continue;
-        const p = scene.items[i].link.parent;
+    for (scene.items[0..scene.count]) |g| {
+        const id = g.id;
+        if (!panel.selection.groups.contains(id) or target == id) continue;
+        const p = g.link.parent;
         if (panel.selection.includesAncestor(p, target)) continue;
         if (ng + np == 0) parent = p else if (parent != p) {
             parent = null;
         }
         groups[ng] = id;
         ng += 1;
-    };
+    }
     if (np + ng == 0) return ui.status("Shift-click the layer names you want to group");
     if (action != .create) {
         const dest = if (action == .into) target else if (parent) |id| scene.get(id).?.link.parent else return ui.status("Select layers in the same group");
         commitOps(&.{.{ .reparent = .{ .points = points[0..np], .groups = groups[0..ng], .parent = dest, .frame = panel.playhead } }});
-        if (dest) |id| panel.selection.closed[scene.index(id).?] = null;
+        if (dest) |id| _ = panel.selection.closed.remove(id);
         refreshPanel();
         return;
     }
@@ -1276,10 +1299,10 @@ fn organize(action: enum { create, into, out }) void {
     const id = scene.next_id;
     const name = std.fmt.bufPrint(&buf, "Group {d}", .{id}) catch unreachable;
     commitOps(&.{.{ .create_group = .{ .points = points[0..np], .groups = groups[0..ng], .name = name, .parent = parent, .frame = panel.playhead } }});
-    const slot = scene.index(id) orelse return;
+    if (scene.index(id) == null) return;
     panel.selection.clear();
     panel.selection.active = id;
-    panel.selection.groups[slot] = id;
+    panel.selection.groups.put(ui.app.a, id, {}) catch |err| return ui.report(err);
     panel.selected_shape = null;
     panel.selected_layer = null;
     panel.selected_row = null;

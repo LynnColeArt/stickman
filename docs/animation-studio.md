@@ -117,15 +117,15 @@ pose is preserved at the desired frame. MCP rotations use radians.
 
 Points, branches and timeline rows grow as you add them. Object and shape
 rows are available before the first key. New points start in the same
-position and size across existing shapes. Each of the eight possible
-shapes stores a full copy of the controls, so adding geometry also
-increases the size of those snapshots.
+position and size across existing shapes. Each shape stores a full copy
+of the controls, so adding geometry also increases the snapshot size.
 
-Object motion, bends and shape weights share 8,192 keys. Up to 32 groups
-share another 512 transform keys. Deleting keys frees space. Project
-files can be up to 4 MiB. Surface generation still has separate triangle
-and sampling budgets. Fused surfaces estimate visibility by the nearest
-control point.
+Object keys, bend keys, shapes, group layers and group transform keys
+grow on demand. Undo and redo share a 128 MiB snapshot budget.
+[Project files](project-format.md) support up to 64 MiB of decoded JSON
+and 32 MiB in a compressed `.stick` file. Surface generation has separate
+triangle and sampling budgets. Fused surfaces estimate visibility by
+the nearest control point.
 
 The editor atomically replaces a recovery copy after committed changes,
 including undo, redo and live MCP edits. Copies sit under

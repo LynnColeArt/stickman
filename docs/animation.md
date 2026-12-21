@@ -135,10 +135,9 @@ needed for those tests.
   snap at the seam: sampling at `loop.last` yields that key's value, and the
   next instant wraps to `loop.first` — authors key matching endpoint poses;
   the panel's loop handles make the seam visible.
-- Track storage is shared across the document. All available objects,
-  branches and shapes can animate, up to 8,192 keys in total. Each track
-  uses as many slots as it has keys. The shape limit is eight with names
-  up to 48 bytes. Up to 32 groups share 512 additional transform keys.
+- Position, bend and shape tracks share a dynamic key pool. Groups,
+  group transform keys and captured shapes also grow on demand.
+  Shape names accept up to 48 UTF-8 bytes.
   See [groups and recovery](animation-studio.md#groups-and-recovery).
 
 ## 8. Shapes (blendshapes at the control level)
@@ -244,6 +243,10 @@ for the export subset and Blender verification.
 
 ## 12. Project file compatibility
 
+The [native project format](project-format.md) stores the same JSON
+schema inside a compressed `.stick` file. Choose `.stick.json` for
+plain JSON or for an older reader. Both use these schema rules.
+
 - Projects with default animation state, at most 128 points and at most
   256 branches save as v6 for Stick Man 0.3.0. Larger projects use v7,
   even with no animation. The editor reads both versions.
@@ -292,9 +295,8 @@ for the export subset and Blender verification.
 - Migration ladder: versions 1–5 unchanged, version 6 parses as today plus an
   empty animation, version 7 is the new maximum. The existing test that
   asserts `{"version":7}` is `UnsupportedVersion` moves to `{"version":8}`.
-- Undo: `History` records whole documents, so animation edits ride existing
-  snapshot history unchanged; keyframe commits are single records (the
-  timeline commits on release, per its contract).
+- Undo and redo share a 128 MiB budget for independent document
+  snapshots. A keyframe drag commits one record on release.
 
 ## 13. UI (`src/animation_ui.zig`)
 
@@ -372,7 +374,7 @@ the same session ID, an updated revision, the model, its workspace-relative
 
 | Tool | Behavior |
 | --- | --- |
-| `save_project_as` | Write a new `.stick.json` at `file_path` and make it the current file. |
+| `save_project_as` | Write a new `.stick` or `.stick.json` at `file_path` and make it the current file. |
 | `save_project` | Save the current file. If it changed on disk, save a copy with a new name. |
 | `new_project` | Start a blank untitled project in the shared window. |
 | `open_project` | Load an existing project from `file_path` in the shared window. |

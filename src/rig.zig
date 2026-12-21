@@ -148,15 +148,27 @@ pub fn derive(a: std.mem.Allocator, doc: *const d.Document) !Rig {
     var parents: std.ArrayList(?u32) = .empty;
     defer parents.deinit(a);
     const scene = &doc.anim.data.scene;
-    var joints: [d.anim.groups.capacity]u32 = undefined;
+    const joints = try a.alloc(u32, scene.count);
+    defer a.free(joints);
     // Parent joints must precede their children even after reparenting.
-    for (0..scene.count) |depth| {
-        for (scene.items[0..scene.count], 0..) |g, i| {
-            if (try scene.depth(g.link.parent) != depth) continue;
-            joints[i] = @intCast(bones.items.len);
-            try bones.append(a, .{ .group = g.id, .edge = null, .layer = 0, .from = 0, .to = 0, .from_pos = g.pivot, .to_pos = g.pivot });
-            try parents.append(a, if (g.link.parent) |id| joints[scene.index(id).?] else null);
+    const Order = struct {
+        depth: usize,
+        index: usize,
+        fn earlier(_: void, lhs: @This(), rhs: @This()) bool {
+            return if (lhs.depth == rhs.depth) lhs.index < rhs.index else lhs.depth < rhs.depth;
         }
+    };
+    const order = try a.alloc(Order, scene.count);
+    defer a.free(order);
+    for (scene.items[0..scene.count], order, 0..) |g, *entry, i| {
+        entry.* = .{ .depth = try scene.depth(g.link.parent), .index = i };
+    }
+    std.mem.sort(Order, order, {}, Order.earlier);
+    for (order) |entry| {
+        const g = scene.items[entry.index];
+        joints[entry.index] = @intCast(bones.items.len);
+        try bones.append(a, .{ .group = g.id, .edge = null, .layer = 0, .from = 0, .to = 0, .from_pos = g.pivot, .to_pos = g.pivot });
+        try parents.append(a, if (g.link.parent) |id| joints[scene.index(id).?] else null);
     }
     const ending = try a.alloc(?u32, points.len);
     defer a.free(ending);

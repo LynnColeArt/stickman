@@ -24,8 +24,9 @@ from mcp.server.stdio import stdio_server
 from mcp.types import ImageContent, TextContent
 from pydantic import AnyUrl, BaseModel, ConfigDict, Field
 
-PROJECT_SUFFIX = ".stick.json"
-PROJECT_LIMIT = 4 * 1024 * 1024
+PROJECT_SUFFIX = (".stick", ".stick.json")
+PROJECT_LIMIT = 64 * 1024 * 1024
+COMPRESSED_LIMIT = 32 * 1024 * 1024
 PointId = Annotated[int, Field(strict=True, ge=1, le=2**32 - 1)]
 Coordinate = Annotated[float, Field(strict=True, ge=-100, le=100)]
 Dimension = Annotated[float, Field(strict=True, ge=0.04, le=6)]
@@ -37,7 +38,7 @@ Scale = Annotated[float, Field(strict=True, ge=0.1, le=3)]
 Frame = Annotated[int, Field(strict=True, ge=1, le=2**32 - 1)]
 Angle = Annotated[float, Field(strict=True, ge=-16, le=16)]
 Offset = Annotated[float, Field(strict=True, allow_inf_nan=False)]
-ShapeIndex = Annotated[int, Field(strict=True, ge=0, le=7, description="Zero-based index in animation.shapes")]
+ShapeIndex = Annotated[int, Field(strict=True, ge=0, description="Zero-based index in animation.shapes")]
 
 
 class Edit(BaseModel):
@@ -243,7 +244,7 @@ Operation = Annotated[
     | CaptureShape | DeleteShape | SetWeightKey | RemoveWeightKey,
     Field(discriminator="op"),
 ]
-Operations = Annotated[list[Operation], Field(max_length=512)]
+Operations = list[Operation]
 Revision = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 SESSION_ID = r"[0-9A-Za-z]{6}"
 LIVE_PATH = re.compile(rf"live:({SESSION_ID})")
@@ -331,7 +332,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         "Stick Man",
         lifespan=lifespan,
         instructions=(
-            "Create and edit native .stick.json projects. All paths are relative to the server workspace. "
+            "Create and edit compressed .stick and legacy .stick.json projects. All paths are relative to the server workspace. "
             "For unsaved edits in the desktop editor, use list_live_models and pass its live: ID as path. "
             "Use inspect_model to read point IDs and the current revision before editing. "
             "Use render_preview to see the model and export_glb to save a mesh."
@@ -344,8 +345,10 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         async def exchange() -> dict:
             reader, writer = await asyncio.open_unix_connection(socket)
             try:
-                message = json.dumps({"action": action, "workspace": str(root), **params})
-                writer.write(message.encode() + b"\n")
+                message = json.dumps({"action": action, "workspace": str(root), **params}, separators=(",", ":")).encode() + b"\n"
+                if len(message) > 256 * 1024:
+                    raise ValueError("Live requests must fit in 256 KiB. Split the edits into smaller batches.")
+                writer.write(message)
                 await writer.drain()
                 # The editor closes the connection after the response.
                 data = bytearray()
@@ -360,7 +363,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
                     await writer.wait_closed()
 
         try:
-            result = await asyncio.wait_for(exchange(), timeout=3)
+            result = await asyncio.wait_for(exchange(), timeout=30)
         except asyncio.TimeoutError as error:
             raise ValueError("The editor did not answer. Try again when it is responsive.") from error
         except (OSError, json.JSONDecodeError) as error:
@@ -476,10 +479,11 @@ def create_server(root: Path, binary: Path) -> FastMCP:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    def workspace_path(name: str, suffix: str) -> Path:
+    def workspace_path(name: str, suffix: str | tuple[str, ...]) -> Path:
         relative = Path(name)
         if relative.is_absolute() or ".." in relative.parts or not relative.name.endswith(suffix):
-            raise ValueError(f"Expected a workspace-relative path ending in {suffix}.")
+            expected = suffix if isinstance(suffix, str) else " or ".join(suffix)
+            raise ValueError(f"Expected a workspace-relative path ending in {expected}.")
         path = (root / relative).resolve()
         if not path.is_relative_to(root) or not path.name.endswith(suffix):
             raise ValueError("Path resolves outside the workspace or has an unexpected extension.")
@@ -490,10 +494,11 @@ def create_server(root: Path, binary: Path) -> FastMCP:
     def read_project(path: Path) -> bytes:
         if not path.is_file():
             raise ValueError(f"Project file does not exist: {path.relative_to(root)}")
+        limit = COMPRESSED_LIMIT if path.suffix == ".stick" else PROJECT_LIMIT
         with path.open("rb") as source:
-            data = source.read(PROJECT_LIMIT + 1)
-        if len(data) > PROJECT_LIMIT:
-            raise ValueError("Project exceeds the 4 MiB native document limit.")
+            data = source.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError(f"Project exceeds the {limit // (1024 * 1024)} MiB file limit.")
         return data
 
     @contextmanager
@@ -534,6 +539,21 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         run_native("--apply-edits", source if original is not None else "-", request, output)
         return output
 
+    def stage_project(output: Path, destination: Path) -> tuple[Path, bytes, bytes]:
+        # The editor owns the file codec. MCP returns JSON and hashes the
+        # exact bytes that will be published for optimistic concurrency.
+        data = output.read_bytes()
+        if destination.suffix != ".stick":
+            return output, data, data
+        compressed = output.with_suffix("")
+        request = output.parent / "pack.json"
+        request.write_text("[]", encoding="utf-8")
+        run_native("--apply-edits", output, request, compressed)
+        saved = compressed.read_bytes()
+        if not saved.startswith(b"STICK"):
+            raise ValueError("This Stick Man executable does not support compressed projects.")
+        return compressed, data, saved
+
     def publish_new(staged: Path, destination: Path) -> None:
         try:
             os.link(staged, destination)
@@ -542,16 +562,16 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
     @server.tool()
     def create_model(path: str, operations: Operations | None = None) -> ModelResult:
-        """Create a new .stick.json project, optionally applying an initial batch of edits.
+        """Create a new .stick or .stick.json project, optionally applying an initial batch of edits.
 
         New point IDs start at 1 and increase in order. New projects start with symmetry off.
         """
         destination = workspace_path(path, PROJECT_SUFFIX)
         with TemporaryDirectory(dir=destination.parent) as directory:
             output = apply_edits(Path(directory), None, operations or [])
-            data = output.read_bytes()
+            output, data, saved = stage_project(output, destination)
             publish_new(output, destination)
-        return model_result(path, data, data)
+        return model_result(path, data, saved)
 
     def inspect_file(path: str) -> ModelResult:
         original = read_project(workspace_path(path, PROJECT_SUFFIX))
@@ -566,17 +586,17 @@ def create_server(root: Path, binary: Path) -> FastMCP:
             raise ValueError("The project has changed. Inspect it again before editing.")
         with TemporaryDirectory(dir=project.parent) as directory:
             output = apply_edits(Path(directory), original, operations)
-            data = output.read_bytes()
+            output, data, saved = stage_project(output, project)
             with workspace_lock():
                 if read_project(project) != original:
                     raise ValueError("The project changed during the edit. Inspect it again before retrying.")
                 output.chmod(project.stat().st_mode & 0o777)
                 output.replace(project)
-        return model_result(path, data, data)
+        return model_result(path, data, saved)
 
     @server.tool()
     async def inspect_model(path: str) -> ModelResult:
-        """Read a .stick.json file or shared live: model, including its current revision."""
+        """Read a .stick or .stick.json file or shared live: model, including its current revision."""
         if match := LIVE_PATH.fullmatch(path):
             return live_model_result(path, await live_request(match[1]))
         return await asyncio.to_thread(inspect_file, path)
@@ -603,7 +623,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
     @server.tool()
     async def save_project_as(path: str, revision: Revision, file_path: str) -> ModelResult:
-        """Save the shared project under a new workspace-relative .stick.json filename."""
+        """Save the shared project under a new workspace-relative .stick or .stick.json filename."""
         return await project_command(path, revision, "save_project_as", file_path)
 
     @server.tool()
@@ -613,12 +633,12 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
     @server.tool()
     async def open_project(path: str, revision: Revision, file_path: str) -> ModelResult:
-        """Open a workspace-relative .stick.json in this live session. Save unsaved edits first."""
+        """Open a workspace-relative .stick or .stick.json in this live session. Save unsaved edits first."""
         return await project_command(path, revision, "open_project", file_path)
 
     @server.tool()
     async def edit_model(path: str, revision: Revision, operations: Operations) -> ModelResult:
-        """Apply one batch to a .stick.json file or shared live: model at its latest revision.
+        """Apply one batch to a .stick or .stick.json file or shared live: model at its latest revision.
 
         A live batch is one undo step and leaves saving to the editor. New point IDs start at
         model.next_id. Setting a point or branch negative enables Fused mode.
@@ -657,7 +677,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
     @server.tool(structured_output=False)
     async def render_preview(path: str, output: str, overwrite: bool = False) -> list[TextContent | ImageContent]:
-        """Render a .stick.json file or shared live: model as a PNG and return it inline."""
+        """Render a .stick or .stick.json file or shared live: model as a PNG and return it inline."""
         original = await read_model(path)
 
         def render() -> list[TextContent | ImageContent]:
@@ -671,7 +691,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
     @server.tool()
     async def export_glb(path: str, output: str, overwrite: bool = False) -> SavedFile:
-        """Export the surface and vertex colors from a .stick.json file or shared live: model to GLB."""
+        """Export the surface and vertex colors from a .stick or .stick.json file or shared live: model to GLB."""
         original = await read_model(path)
         await asyncio.to_thread(make_artifact, original, output, ".glb", "--export", overwrite)
         return SavedFile(path=output)

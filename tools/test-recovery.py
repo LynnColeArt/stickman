@@ -75,6 +75,8 @@ def check(root):
             {"set_group_key": {"group": 1, "frame": 5, "position": [0, 1, 0]}},
         ])
         assert changed["dirty"]
+        slots = list((root / "config/stick-man/recovery").glob("*.stick"))
+        assert len(slots) == 1 and slots[0].read_bytes().startswith(b"STICK")
         with editor(root) as second:
             assert not second()["dirty"], "A running editor's recovery file was claimed"
 
@@ -89,6 +91,21 @@ def check(root):
 
     with editor(root) as fresh:
         assert not fresh()["dirty"], "A saved copy was offered for recovery again"
+        packed = fresh("save_project_as", revision=fresh()["revision"], file_path="fresh.stick")
+        assert not packed["dirty"] and (root / "fresh.stick").read_bytes().startswith(b"STICK")
+        edited = fresh("edit", revision=packed["revision"], operations=[
+            {"add_point": {"position": [1, 0, 0], "size": [.4, .4, .4]}},
+        ])
+        saved = fresh("save_project", revision=edited["revision"])
+        assert not saved["dirty"]
+        blank = fresh("new_project", revision=saved["revision"])
+        again = fresh("open_project", revision=blank["revision"], file_path="fresh.stick")
+        assert not again["dirty"] and again["model"] == edited["model"]
+
+    slot = root / "config/stick-man/recovery/old.stick.json"
+    slot.write_bytes(original)
+    with editor(root) as legacy:
+        assert legacy()["dirty"] and json.loads(legacy()["model"]) == json.loads(original)
 
 
 if __name__ == "__main__":

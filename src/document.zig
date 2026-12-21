@@ -3,7 +3,8 @@ const color = @import("color.zig");
 pub const anim = @import("anim.zig");
 pub const Vec3 = [3]f32;
 pub const MirrorAxis = enum { x, y };
-pub const file_limit = 4 * 1024 * 1024;
+pub const format = @import("project_format.zig");
+pub const file_limit = format.decoded_limit;
 const storage = @import("storage.zig");
 const heap = storage.allocator;
 pub const Mode = enum { ordinary, fused };
@@ -34,7 +35,6 @@ const V4Point = struct { id: u32, position: Vec3, radius: f32, mirror: ?u32 = nu
 const V3Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: LegacyGeneration, points: []const V4Point, edges: []const V5Edge };
 const V4Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const V4Point, edges: []const V5Edge };
 const V5Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const V5Edge };
-pub const max_shapes: usize = anim.max_shapes;
 pub const max_shape_name: usize = 48;
 
 /// A captured control-structure target for a shape. Only the
@@ -79,7 +79,7 @@ pub const AnimState = struct {
     // alongside point slots and serialize them by stable point ID.
     object_names: []anim.LayerName = &.{},
     shape_count: usize = 0,
-    shapes: [max_shapes]Shape = undefined,
+    shapes: []Shape = &.{},
 
     pub fn eql(self: *const AnimState, other: *const AnimState, points: usize) bool {
         if (!storage.equal(anim.LayerName, self.object_names[0..points], other.object_names[0..points])) return false;
@@ -183,6 +183,10 @@ pub const Document = struct {
         result.anim.object_names = &.{};
         result.anim.data.scene.links = &.{};
         result.anim.data.tracks = &.{};
+        result.anim.data.pool = &.{};
+        result.anim.data.scene.items = &.{};
+        result.anim.data.scene.keys = &.{};
+        result.anim.shapes = &.{};
         result.anim.shape_count = 0;
         errdefer result.deinit();
         result.points = try heap.dupe(Point, self.pointSlice());
@@ -190,6 +194,11 @@ pub const Document = struct {
         result.anim.object_names = try heap.dupe(anim.LayerName, self.anim.object_names[0..self.point_count]);
         result.anim.data.scene.links = try heap.dupe(anim.groups.Link, self.anim.data.scene.links[0..self.point_count]);
         result.anim.data.tracks = try heap.dupe(anim.Track, self.anim.data.tracks[0..self.anim.data.track_count]);
+        const data = &self.anim.data;
+        result.anim.data.pool = try heap.dupe(anim.Key, data.pool[0..data.used]);
+        result.anim.data.scene.items = try heap.dupe(anim.groups.Group, data.scene.items[0..data.scene.count]);
+        result.anim.data.scene.keys = try heap.dupe(anim.groups.Key, data.scene.keys[0..data.scene.key_count]);
+        result.anim.shapes = try heap.dupe(Shape, self.anim.shapes[0..self.anim.shape_count]);
         for (self.anim.shapes[0..self.anim.shape_count], 0..) |*shape, i| {
             const t = &shape.target;
             result.anim.shapes[i].target = try ShapeTarget.init(t.points[0..t.point_count], t.edges[0..t.edge_count]);
@@ -204,6 +213,7 @@ pub const Document = struct {
         heap.free(self.anim.object_names);
         self.anim.data.deinit();
         for (self.anim.shapes[0..self.anim.shape_count]) |*shape| shape.target.deinit();
+        heap.free(self.anim.shapes);
     }
 
     pub fn replace(self: *Document, owned: Document) void {
@@ -882,15 +892,12 @@ pub const Document = struct {
         self.anim.data.fixup();
     }
 
-    /// Capture the whole control structure as a named shape target. Validity
-    /// comes from the bake-time correspondence check, not from capture (a
-    /// full snapshot at capture time is trivially the same graph); the name
-    /// and capacity rules apply here. The timeline shows an unkeyed row
-    /// until a weight is animated.
+    /// Capture a named target. The timeline shows an unkeyed row until
+    /// a weight is animated. Baking checks exact mesh correspondence.
     pub fn captureShape(self: *Document, name: []const u8) !usize {
         if (name.len == 0 or name.len > max_shape_name) return error.ShapeNameTooLong;
         if (self.anim.shapeIndex(name) != null) return error.DuplicateShapeName;
-        if (self.anim.shape_count == max_shapes) return error.ShapeLimit;
+        try storage.reserve(Shape, &self.anim.shapes, self.anim.shape_count + 1);
         const shape_at = self.anim.shape_count;
         const target = try ShapeTarget.init(self.pointSlice(), self.edgeSlice());
         self.anim.shapes[shape_at] = .{ .name_len = name.len, .name = @splat(0), .digest = shapeDigest(&target), .target = target };
@@ -1122,7 +1129,7 @@ pub const Document = struct {
             if (name.text().len == 0 or self.anim.object_names[i].text().len != 0) return error.InvalidLayerName;
             self.anim.object_names[i] = name;
         }
-        if (disk.shapes.len > max_shapes) return error.InvalidAnimation;
+        try storage.reserve(Shape, &self.anim.shapes, disk.shapes.len);
         for (disk.shapes, 0..) |sd, i| {
             if (sd.name.len == 0 or sd.name.len > max_shape_name) return error.InvalidAnimation;
             for (self.anim.shapes[0..i]) |other| {
@@ -1169,7 +1176,10 @@ pub const Document = struct {
         data.fixup();
         try anim.validate(data, self.anim.shape_count);
     }
-    pub fn decode(a: std.mem.Allocator, bytes: []const u8) !Document {
+    pub fn decode(a: std.mem.Allocator, input: []const u8) !Document {
+        const json = if (format.isCompressed(input)) try format.unpack(a, input) else null;
+        defer if (json) |buf| a.free(buf);
+        const bytes = json orelse input;
         if (bytes.len > file_limit) return error.ProjectTooLarge;
         const header = try std.json.parseFromSlice(struct { version: u32 }, a, bytes, .{ .ignore_unknown_fields = true });
         defer header.deinit();
@@ -1251,87 +1261,98 @@ pub const Document = struct {
         return doc;
     }
 };
+/// Snapshots on either side of the cursor share a memory budget. Undo and
+/// redo exchange ownership with the active document without allocating.
 pub const History = struct {
-    // Documents carry inline animation storage, so snapshots live on the
-    // heap; values are copied in and out and the ring owns its copies.
     a: std.mem.Allocator,
-    undo_items: [64]?*Document = @splat(null),
-    redo_items: [64]?*Document = @splat(null),
+    snapshots: std.Deque(*Document) = .empty,
     undo_count: usize = 0,
-    redo_count: usize = 0,
+    bytes: usize = 0,
+    budget: usize = 128 * 1024 * 1024,
 
     pub fn init(a: std.mem.Allocator) History {
         return .{ .a = a };
     }
 
+    pub fn redoCount(self: *const History) usize {
+        return self.snapshots.len - self.undo_count;
+    }
+
+    fn size(doc: *const Document) usize {
+        const data = &doc.anim.data;
+        var total: usize = @sizeOf(Document) + @sizeOf(*Document);
+        inline for (.{ doc.points, doc.edges, doc.anim.object_names, doc.anim.shapes, data.pool, data.tracks, data.scene.items, data.scene.links, data.scene.keys }) |buf| {
+            total += std.mem.sliceAsBytes(buf).len;
+        }
+        for (doc.anim.shapes[0..doc.anim.shape_count]) |*shape| {
+            total += std.mem.sliceAsBytes(shape.target.points).len + std.mem.sliceAsBytes(shape.target.edges).len;
+        }
+        return total;
+    }
+
     fn release(self: *History, snapshot: *Document) void {
+        self.bytes -= size(snapshot);
         snapshot.deinit();
         self.a.destroy(snapshot);
     }
 
-    pub fn deinit(self: *History) void {
-        for (self.undo_items[0..]) |item| if (item) |snapshot| self.release(snapshot);
-        for (self.redo_items[0..]) |item| if (item) |snapshot| self.release(snapshot);
-        self.undo_count = 0;
-        self.redo_count = 0;
-        @memset(&self.undo_items, null);
-        @memset(&self.redo_items, null);
-    }
-
-    fn push(self: *History, items: *[64]?*Document, count: *usize, doc: *const Document) void {
-        if (count.* == 64) {
-            // Bounded, best-effort: drop the oldest snapshot.
-            if (items[0]) |oldest| self.release(oldest);
-            items[0] = null;
-            std.mem.copyForwards(?*Document, items[0 .. 64 - 1], items[1..64]);
-            count.* = 63;
+    fn trim(self: *History) void {
+        while (self.bytes > self.budget) {
+            if (self.undo_count > self.redoCount()) {
+                self.release(self.snapshots.popFront().?);
+                self.undo_count -= 1;
+            } else self.release(self.snapshots.popBack().?);
         }
-        items[count.*] = self.heapCopy(doc);
-        count.* += 1;
     }
 
-    fn heapCopy(self: *History, source: *const Document) ?*Document {
-        const copy = self.a.create(Document) catch return null;
-        copy.* = source.clone() catch {
-            self.a.destroy(copy);
-            return null;
-        };
-        return copy;
+    pub fn deinit(self: *History) void {
+        while (self.snapshots.popBack()) |doc| self.release(doc);
+        self.snapshots.deinit(self.a);
+    }
+
+    fn append(self: *History, before: *const Document) !void {
+        const snapshot = try self.a.create(Document);
+        errdefer self.a.destroy(snapshot);
+        snapshot.* = try before.clone();
+        errdefer snapshot.deinit();
+        try self.snapshots.pushBack(self.a, snapshot);
+        self.bytes += size(snapshot);
+        self.undo_count += 1;
+        self.trim();
     }
 
     pub fn record(self: *History, before: *const Document) void {
-        for (self.redo_items[0..self.redo_count]) |item| if (item) |snapshot| self.release(snapshot);
-        @memset(self.redo_items[0..self.redo_count], null);
-        self.redo_count = 0;
-        self.push(&self.undo_items, &self.undo_count, before);
+        while (self.redoCount() > 0) self.release(self.snapshots.popBack().?);
+        self.append(before) catch {
+            // Never undo across an edit whose snapshot could not be kept.
+            while (self.snapshots.popBack()) |doc| self.release(doc);
+            self.undo_count = 0;
+        };
+    }
+
+    fn exchange(self: *History, doc: *Document, index: usize) void {
+        const other = self.snapshots.at(index);
+        self.bytes -= size(other);
+        std.mem.swap(Document, other, doc);
+        self.bytes += size(other);
+        self.trim();
     }
 
     pub fn undo(self: *History, doc: *Document) bool {
-        var index = self.undo_count;
-        while (index > 0 and self.undo_items[index - 1] == null) index -= 1; // skip failed copies
-        if (index == 0) return false;
-        const source = self.undo_items[index - 1];
-        self.undo_items[index - 1] = null;
-        self.undo_count = index - 1;
-        self.push(&self.redo_items, &self.redo_count, doc);
-        doc.replace(source.?.*);
-        self.a.destroy(source.?);
+        if (self.undo_count == 0) return false;
+        self.undo_count -= 1;
+        self.exchange(doc, self.undo_count);
         return true;
     }
 
     pub fn redo(self: *History, doc: *Document) bool {
-        var index = self.redo_count;
-        while (index > 0 and self.redo_items[index - 1] == null) index -= 1;
-        if (index == 0) return false;
-        const source = self.redo_items[index - 1];
-        self.redo_items[index - 1] = null;
-        self.redo_count = index - 1;
-        self.push(&self.undo_items, &self.undo_count, doc);
-        doc.replace(source.?.*);
-        self.a.destroy(source.?);
+        if (self.redoCount() == 0) return false;
+        self.undo_count += 1;
+        self.exchange(doc, self.undo_count - 1);
         return true;
     }
 };
+
 test "symmetry, branching, delete and history survive project roundtrip" {
     const a = std.testing.allocator;
     var d = Document.figure();
@@ -1931,6 +1952,7 @@ test "shapes roundtrip with digest verification" {
     defer doc.deinit();
     const target = try ShapeTarget.init(doc.pointSlice(), doc.edgeSlice());
     target.points[1].radius *= 1.5;
+    try storage.reserve(Shape, &doc.anim.shapes, 1);
     doc.anim.shapes[0] = .{ .name_len = 6, .name = @splat(0), .digest = shapeDigest(&target), .target = target };
     @memcpy(doc.anim.shapes[0].name[0..6], "flared");
     doc.anim.shape_count = 1;
@@ -1966,12 +1988,13 @@ test "capture and delete shapes ride the file and history" {
     try std.testing.expectEqual(@as(usize, 1), doc.anim.shape_count);
     try std.testing.expectEqual(@as(usize, 0), doc.anim.data.track_count);
     try std.testing.expectError(error.DuplicateShapeName, doc.captureShape("flared"));
-    var name_bufs: [max_shapes - 1][24]u8 = undefined;
-    for (1..max_shapes, 0..) |i, slot| {
+    const shape_total = 20;
+    var name_bufs: [shape_total - 1][24]u8 = undefined;
+    for (1..shape_total, 0..) |i, slot| {
         _ = try doc.captureShape(std.fmt.bufPrintSentinel(&name_bufs[slot], "shape-{d}", .{i}, 0) catch unreachable);
     }
-    try std.testing.expectEqual(@as(usize, max_shapes), doc.anim.shape_count);
-    try std.testing.expectError(error.ShapeLimit, doc.captureShape("overflow"));
+    try std.testing.expectEqual(shape_total, doc.anim.shape_count);
+    try doc.anim.data.setWeightKey(19, 5, 0.75);
     const bytes = try doc.encode(a);
     defer a.free(bytes);
     var reopened = try Document.decode(a, bytes);
@@ -1979,7 +2002,8 @@ test "capture and delete shapes ride the file and history" {
     try std.testing.expect(doc.eql(&reopened));
     try std.testing.expect(haveShape(reopened, "flared"));
     try reopened.deleteShape(0);
-    try std.testing.expectEqual(@as(usize, max_shapes - 1), reopened.anim.shape_count);
+    try std.testing.expectEqual(shape_total - 1, reopened.anim.shape_count);
+    try std.testing.expectEqual(18, reopened.anim.data.tracks[0].shape);
 }
 
 fn haveShape(doc: Document, name: []const u8) bool {
@@ -2071,4 +2095,75 @@ test "shape snapshots and history stay independent as points and edges grow" {
     try doc.validate();
     try std.testing.expect(history.redo(&doc));
     try std.testing.expect(doc.eql(&saved));
+}
+
+test "undo and redo share a byte budget and drop the farthest snapshots" {
+    var doc: Document = .{};
+    defer doc.deinit();
+    var h = History.init(std.testing.allocator);
+    defer h.deinit();
+    for (0..100) |i| {
+        h.record(&doc);
+        doc.next_id += 1;
+        try std.testing.expectEqual(i + 1, h.undo_count);
+    }
+    for (0..100) |_| try std.testing.expect(h.undo(&doc));
+    try std.testing.expectEqual(1, doc.next_id);
+    for (0..100) |_| try std.testing.expect(h.redo(&doc));
+    try std.testing.expectEqual(101, doc.next_id);
+    h.budget = 3 * History.size(&doc);
+    h.record(&doc);
+    doc.next_id += 1;
+    try std.testing.expectEqual(3, h.undo_count);
+    for (0..3) |_| try std.testing.expect(h.undo(&doc));
+    try std.testing.expectEqual(99, doc.next_id);
+    try std.testing.expect(!h.undo(&doc));
+    try std.testing.expect(h.redo(&doc));
+    h.record(&doc);
+    try std.testing.expect(!h.redo(&doc));
+    try std.testing.expectEqual(2, h.undo_count);
+    try std.testing.expect(h.bytes <= h.budget);
+}
+
+test "compressed and JSON projects preserve dynamic animation and independent undo snapshots" {
+    const a = std.testing.allocator;
+    var doc: Document = .{};
+    defer doc.deinit();
+    const point = try doc.add(.{ 0, 0, 0 }, 0.2);
+    const data = &doc.anim.data;
+    const scene = &data.scene;
+    const Op = struct { name: []const u8, parent: ?u32, groups: []const u32 = &.{}, points: []const u32 = &.{}, pivot: ?Vec3 = null, frame: u32 = 1 };
+    var parent: ?u32 = null;
+    for (0..48) |_| parent = try scene.create(&doc, Op{ .name = "Parent", .parent = parent });
+    try scene.reparent(&doc, &.{point}, &.{}, parent, 1);
+    for (1..651) |frame| try scene.set(.{ .group = parent.?, .frame = @intCast(frame) });
+    for (1..8501) |frame| try data.setPositionKey(point, @intCast(frame), .{ 0, 1, 0 });
+    for (0..12) |i| {
+        var name: [24]u8 = undefined;
+        _ = try doc.captureShape(try std.fmt.bufPrint(&name, "test-{d}", .{i}));
+    }
+    try data.setWeightKey(11, 5, 0.5);
+    const json = try doc.encode(a);
+    defer a.free(json);
+    const compressed = try format.pack(a, json);
+    defer a.free(compressed);
+    try std.testing.expect(compressed.len < json.len);
+    const restored = try Document.decode(a, compressed);
+    defer restored.deinit();
+    try std.testing.expect(doc.eql(&restored));
+    const plain = try restored.encode(a);
+    defer a.free(plain);
+    try std.testing.expectEqualStrings(json, plain);
+    var history = History.init(a);
+    defer history.deinit();
+    history.record(&doc);
+    try doc.deleteShape(0);
+    try scene.remove(parent.?, 500);
+    try data.setPositionKey(point, 8500, .{ 1, 0, 0 });
+    try std.testing.expect(history.undo(&doc));
+    try std.testing.expect(doc.eql(&restored));
+    try std.testing.expect(history.redo(&doc));
+    try std.testing.expectEqual(649, scene.key_count);
+    try std.testing.expectEqual(11, doc.anim.shape_count);
+    try std.testing.expectEqual(1, (try data.tracks[0].samplePosition(data, 8500))[0]);
 }

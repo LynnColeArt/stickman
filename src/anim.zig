@@ -6,8 +6,6 @@ const geometry = @import("geometry");
 
 const storage = @import("storage.zig");
 // Track descriptors grow with actual targets. Only key storage is shared.
-pub const max_shapes = 8;
-pub const max_keys = 8192;
 pub const max_fps = 240;
 pub const default_export_end = 40;
 pub const max_clip = std.math.maxInt(u32);
@@ -113,7 +111,7 @@ pub const Track = struct {
             data.pool[self.first + i] = key;
             return;
         }
-        if (data.used == max_keys) return error.TrackFull;
+        try storage.reserve(Key, &data.pool, data.used + 1);
         if (self.key_count == 0) {
             self.first = data.used;
             var found = false;
@@ -268,7 +266,7 @@ pub const Clock = struct {
 pub const groups = @import("groups.zig");
 const empty_key: Key = .{ .frame = 0, .value = .{ .weight = 0 } };
 pub const Data = struct {
-    pool: [max_keys]Key = @splat(empty_key),
+    pool: []Key = &.{},
     used: usize = 0,
 
     scene: groups.Scene = .{},
@@ -284,7 +282,10 @@ pub const Data = struct {
     }
 
     pub fn deinit(self: *const Data) void {
+        storage.allocator.free(self.pool);
         storage.allocator.free(self.tracks);
+        storage.allocator.free(self.scene.keys);
+        storage.allocator.free(self.scene.items);
         storage.allocator.free(self.scene.links);
     }
 
@@ -303,7 +304,7 @@ pub const Data = struct {
         } else {
             try self.reserveTracks(self.track_count + 1);
             var t = Track.weightTrack(shape);
-            if (frame > 1 and self.used + 2 > max_keys) return error.TrackFull;
+            if (frame > 1) try storage.reserve(Key, &self.pool, self.used + 2);
             try t.setKey(self, .{ .frame = frame, .value = .{ .weight = weight } });
             if (frame > 1) try t.setKey(self, .{ .frame = 1, .value = .{ .weight = 0 } });
             self.tracks[self.track_count] = t;
@@ -355,7 +356,7 @@ pub const Data = struct {
             try self.tracks[i].setKey(self, .{ .frame = frame, .value = .{ .position = position } });
         } else {
             try self.reserveTracks(self.track_count + 1);
-            if (frame > 1 and self.used + 2 > max_keys) return error.TrackFull;
+            if (frame > 1) try storage.reserve(Key, &self.pool, self.used + 2);
             var position_track: Track = .{ .kind = .position, .point = point };
             try position_track.setKey(self, .{ .frame = frame, .value = .{ .position = position } });
             if (frame > 1) try position_track.setKey(self, .{ .frame = 1, .value = .{ .position = .{ 0, 0, 0 } } });
@@ -438,7 +439,7 @@ pub const ValidateError = error{
 pub fn validate(data: *const Data, shape_count: usize) !void {
     if (data.clock.fps == 0 or data.clock.fps > max_fps) return error.InvalidClock;
     if (data.clock.end < 1) return error.InvalidClock;
-    if (data.track_count > data.tracks.len or shape_count > max_shapes) return error.InvalidTrack;
+    if (data.track_count > data.tracks.len or data.used > data.pool.len) return error.InvalidTrack;
     if (data.export_full and data.export_range != null) return error.InvalidClock;
     for ([_]?Loop{ data.clock.loop, data.export_range }) |range| {
         if (range) |r| if (r.first == 0 or r.last < r.first) return error.InvalidClock;
@@ -459,7 +460,7 @@ pub fn validate(data: *const Data, shape_count: usize) !void {
             };
             if (same) return error.DuplicateTrack;
         }
-        if (t.first > data.used or t.key_count > data.used - t.first or data.used > max_keys) return error.InvalidTrack;
+        if (t.first > data.used or t.key_count > data.used - t.first) return error.InvalidTrack;
         if (t.key_count > 0 and t.first != cursor) return error.InvalidTrack;
         cursor += t.key_count;
         var prior: u32 = 0;
@@ -472,7 +473,7 @@ pub fn validate(data: *const Data, shape_count: usize) !void {
     if (cursor != data.used) return error.InvalidTrack;
 }
 
-test "bend keys stay sorted, replace in place and count against the cap" {
+test "bend keys stay sorted, replace in place and grow beyond 8192 keys" {
     var pool: Data = .{};
     defer pool.deinit();
     var track = Track.bendTrack(.{ 1, 2 });
@@ -485,10 +486,11 @@ test "bend keys stay sorted, replace in place and count against the cap" {
     try track.setKey(&pool, .{ .frame = 7, .value = .{ .bend = .{ 0, 0.2, 0 } } });
     try std.testing.expectEqual(@as(usize, 3), track.key_count);
     try std.testing.expectEqual(@as(f32, 0.2), track.keys(&pool)[1].value.bend[1]);
+    pool.deinit();
     pool = .{};
     var full = Track.bendTrack(.{ 3, 4 });
-    for (0..max_keys) |f| try full.setKey(&pool, .{ .frame = @intCast(f + 1), .value = .{ .bend = .{ 0, 0, 0 } } });
-    try std.testing.expectError(error.TrackFull, full.setKey(&pool, .{ .frame = max_keys + 1, .value = .{ .bend = .{ 0, 0, 0 } } }));
+    for (0..9000) |f| try full.setKey(&pool, .{ .frame = @intCast(f + 1), .value = .{ .bend = .{ 0, 0, 0 } } });
+    try std.testing.expectEqual(9000, full.keys(&pool).len);
 }
 
 test "key moves reject collisions and preserve order, values and track settings" {

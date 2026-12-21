@@ -25,5 +25,7 @@ pub fn applyEdits(a: std.mem.Allocator, io: std.Io, source: []const u8, request_
 
     const bytes = try doc.encode(a);
     defer a.free(bytes);
-    try atomicWrite(a, io, output, bytes);
+    const compressed = if (document.format.compressedPath(output)) try document.format.pack(a, bytes) else null;
+    defer if (compressed) |buf| a.free(buf);
+    try atomicWrite(a, io, output, compressed orelse bytes);
 }

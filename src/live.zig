@@ -7,6 +7,7 @@ const c = @import("c.zig").api;
 const edits = @import("edits.zig");
 const Document = @import("core").document.Document;
 
+const format = @import("core").document.format;
 const request_limit = 256 * 1024;
 const max_clients = 8;
 const timeout_us = 5 * std.time.us_per_s;
@@ -39,7 +40,7 @@ pub fn relativePath(root: []const u8, path: []const u8) ?[]const u8 {
 /// including the parent of a destination that does not exist yet.
 pub fn projectPath(a: std.mem.Allocator, io: std.Io, request: Request) ![]const u8 {
     const name = request.file_path orelse return error.MissingProjectPath;
-    if (std.fs.path.isAbsolute(name) or !std.mem.endsWith(u8, name, ".stick.json") or
+    if (std.fs.path.isAbsolute(name) or !format.isProject(name) or
         std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidProjectPath;
     var parts = std.mem.splitScalar(u8, name, '/');
     while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return error.InvalidProjectPath;
@@ -49,14 +50,14 @@ pub fn projectPath(a: std.mem.Allocator, io: std.Io, request: Request) ![]const 
         const parent = try dir.realPathFileAlloc(io, std.fs.path.dirname(full) orelse return error.InvalidProjectPath, a);
         break :blk try std.fs.path.join(a, &.{ parent, std.fs.path.basename(full) });
     } else try dir.realPathFileAlloc(io, full, a);
-    if (relativePath(request.workspace, path) == null or !std.mem.endsWith(u8, path, ".stick.json")) return error.InvalidProjectPath;
+    if (relativePath(request.workspace, path) == null or !format.isProject(path)) return error.InvalidProjectPath;
     if (request.action == .open_project and (try dir.statFile(io, path, .{})).kind != .file) return error.InvalidProjectPath;
     return path;
 }
 
 const Client = struct {
     socket: *c.GSocket,
-    accepted: i64,
+    last_activity: i64,
     input: std.ArrayList(u8) = .empty,
     output: ?[]u8 = null,
     sent: usize = 0,
@@ -152,7 +153,7 @@ pub const Server = struct {
             if (c.g_socket_condition_check(server.listener, c.G_IO_IN) == 0) break;
             const socket = c.g_socket_accept(server.listener, null, null) orelse break;
             c.g_socket_set_blocking(socket, 0);
-            server.clients.append(server.a, .{ .socket = socket, .accepted = now }) catch {
+            server.clients.append(server.a, .{ .socket = socket, .last_activity = now }) catch {
                 c.g_object_unref(socket);
                 break;
             };
@@ -160,7 +161,7 @@ pub const Server = struct {
         var i: usize = 0;
         while (i < server.clients.items.len) {
             const client = &server.clients.items[i];
-            if (now - client.accepted < timeout_us and server.service(client, handle)) {
+            if (now - client.last_activity < timeout_us and server.service(client, handle)) {
                 i += 1;
             } else {
                 var closed = server.clients.swapRemove(i);
@@ -189,7 +190,11 @@ pub const Server = struct {
         }
         const pending = client.output.?[client.sent..];
         const count = c.g_socket_send(client.socket, pending.ptr, pending.len, null, null);
-        if (count > 0) client.sent += @intCast(count);
+        if (count > 0) {
+            client.sent += @intCast(count);
+            // A large response can take many ticks. Expire stalled peers only.
+            client.last_activity = c.g_get_monotonic_time();
+        }
         return client.sent < client.output.?.len;
     }
 

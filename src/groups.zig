@@ -7,8 +7,6 @@ const m = geometry.math;
 const V = m.Vec3;
 const Name = @import("anim.zig").LayerName;
 const storage = @import("storage.zig");
-pub const capacity = 32;
-pub const max_keys = 512;
 pub const Transform = struct {
     position: V = @splat(0),
     radians: V = @splat(0),
@@ -68,10 +66,10 @@ pub const Disk = struct { next_id: u32, groups: []const Group, members: []const 
 pub const Scene = struct {
     next_id: u32 = 1,
     count: usize = 0,
-    items: [capacity]Group = @splat(.{}),
+    items: []Group = &.{},
     links: []Link = &.{},
     key_count: usize = 0,
-    keys: [max_keys]Key = @splat(.{}),
+    keys: []Key = &.{},
 
     pub fn eql(self: *const Scene, other: *const Scene, points: usize) bool {
         return self.next_id == other.next_id and
@@ -94,7 +92,9 @@ pub const Scene = struct {
         return .{ .next_id = self.next_id, .groups = self.items[0..self.count], .members = try members.toOwnedSlice(a), .keys = self.keys[0..self.key_count] };
     }
     pub fn load(self: *Scene, doc: anytype, data: Disk) !void {
-        if (data.groups.len > capacity or data.keys.len > max_keys or data.members.len > doc.point_count) return error.GroupLimit;
+        if (data.members.len > doc.point_count) return error.InvalidGroup;
+        try storage.reserve(Group, &self.items, data.groups.len);
+        try storage.reserve(Key, &self.keys, data.keys.len);
         self.next_id = data.next_id;
         self.count = data.groups.len;
         self.key_count = data.keys.len;
@@ -111,6 +111,7 @@ pub const Scene = struct {
         }
     }
     pub fn index(self: *const Scene, id: u32) ?usize {
+        if (id != 0 and id <= self.count and self.items[id - 1].id == id) return id - 1;
         for (self.items[0..self.count], 0..) |g, i| if (g.id == id) return i;
         return null;
     }
@@ -153,8 +154,11 @@ pub const Scene = struct {
             _ = try self.depth(link.parent);
             try link.validate();
         }
-        for (self.keys[0..self.key_count], 0..) |k, i| {
-            if (k.frame == 0 or self.index(k.group) == null or self.find(k.group, k.frame) != i) return error.InvalidGroupKey;
+        var seen: std.AutoHashMapUnmanaged([2]u32, void) = .empty;
+        defer seen.deinit(storage.allocator);
+        try seen.ensureTotalCapacity(storage.allocator, @intCast(self.key_count));
+        for (self.keys[0..self.key_count]) |k| {
+            if (k.frame == 0 or self.index(k.group) == null or seen.getOrPutAssumeCapacity(.{ k.group, k.frame }).found_existing) return error.InvalidGroupKey;
             if (!std.math.isFinite(k.value.scale) or k.value.scale < 0.001 or k.value.scale > 1000) return error.InvalidScale;
             for (k.value.radians) |r| if (!std.math.isFinite(r) or @abs(r) > 100) return error.InvalidGroupKey;
             for (k.value.position) |x| if (!std.math.isFinite(x)) return error.InvalidGroupKey;
@@ -192,7 +196,7 @@ pub const Scene = struct {
         const anchor = key.frame > 1 and for (self.keys[0..self.key_count]) |k| {
             if (k.group == key.group) break false;
         } else true;
-        if (self.key_count + @as(usize, @intFromBool(anchor)) >= max_keys) return error.GroupKeyLimit;
+        try storage.reserve(Key, &self.keys, self.key_count + 1 + @as(usize, @intFromBool(anchor)));
         if (anchor) {
             self.keys[self.key_count] = .{ .group = key.group, .frame = 1 };
             self.key_count += 1;
@@ -256,7 +260,7 @@ pub const Scene = struct {
     }
     pub fn create(self: *Scene, doc: anytype, op: anytype) !u32 {
         try self.editable(op.parent);
-        if (self.count == capacity or self.next_id == std.math.maxInt(u32)) return error.GroupLimit;
+        if (self.next_id == std.math.maxInt(u32)) return error.GroupLimit;
         const id = self.next_id;
         const name = try Name.init(op.name);
         if (name.text().len == 0) return error.InvalidLayerName;
@@ -275,6 +279,7 @@ pub const Scene = struct {
         if (n > 0) for (&center) |*x| {
             x.* /= @floatFromInt(n);
         };
+        try storage.reserve(Group, &self.items, self.count + 1);
         self.items[self.count] = .{ .id = id, .link = .{ .parent = op.parent }, .name = name, .pivot = op.pivot orelse center };
         self.count += 1;
         self.next_id += 1;

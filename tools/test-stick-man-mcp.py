@@ -5,6 +5,7 @@
 """End-to-end stdio test against a locally built Stick Man executable."""
 import asyncio
 import base64
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -209,6 +210,40 @@ async def check(workspace: Path) -> None:
         hierarchy = moved["model"]["animation"]["hierarchy"]
         assert len(hierarchy["groups"]) == len(hierarchy["keys"]) == 1
         assert hierarchy["members"][0]["link"]["parent"] == 2
+
+        # Compressed snapshots expose the same structured data as JSON.
+        native = "moon.stick"
+        shot = (await call("create_model", path=native, operations=[
+            {"op": "add_point", "position": [0, 0, 0]},
+            *({"op": "capture_shape", "name": f"Blink {i}"} for i in range(10)),
+            {"op": "set_weight_key", "shape": 9, "frame": 11, "weight": 1},
+        ])).structuredContent
+        raw = (workspace / native).read_bytes()
+        assert raw.startswith(b"STICK") and shot["revision"] == hashlib.sha256(raw).hexdigest()
+        assert shot == (await call("inspect_model", path=native)).structuredContent
+        assert shot["model"]["animation"]["tracks"][0]["shape"] == "Blink 9"
+        await call("create_model", "already exists", path=native)
+        await call("create_model", "workspace-relative", path="../escaped.stick")
+        await call("edit_model", "InvalidSelection", path=native, revision=shot["revision"],
+                   operations=[{"op": "delete_point", "id": 999}])
+        assert (workspace / native).read_bytes() == raw
+        result = (await call("edit_model", path=native, revision=shot["revision"], operations=[
+            {"op": "delete_shape", "index": 8},
+            *({"op": "create_group", "name": f"Group {i}"} for i in range(40)),
+            {"op": "reparent", "points": [1], "parent": 40},
+            *({"op": "set_group_key", "group": 40, "frame": frame, "position": [0, 0.1, 0]}
+              for frame in range(1, 601)),
+        ])).structuredContent
+        assert result == (await call("inspect_model", path=native)).structuredContent
+        assert (workspace / native).read_bytes().startswith(b"STICK")
+        assert len(result["model"]["animation"]["hierarchy"]["groups"]) == 40
+        assert len(result["model"]["animation"]["hierarchy"]["keys"]) == 600
+        await call("edit_model", "project has changed", path=native, revision=shot["revision"], operations=[])
+        await call("render_preview", path=native, output="moon.png")
+        await call("export_glb", path=native, output="moon.glb")
+        assert (workspace / "moon.glb").read_bytes()[:4] == b"glTF"
+        (workspace / "truncated.stick").write_bytes(raw[:-1])
+        await call("inspect_model", "InvalidStickFile", path="truncated.stick")
 
         # Cross the old point boundary with independent tracks and a long first track.
         dense = (await call("create_model", path="many.stick.json", operations=[
