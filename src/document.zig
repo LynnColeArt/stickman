@@ -63,10 +63,14 @@ pub const Shape = struct {
 /// it. Fixed capacities throughout; equality only inspects used prefixes.
 pub const AnimState = struct {
     data: anim.Data = .{},
+    // Object rows exist before the first position key. Keep their labels
+    // alongside point slots and serialize them by stable point ID.
+    object_names: [max_points]anim.LayerName = @splat(.{}),
     shape_count: usize = 0,
     shapes: [max_shapes]Shape = undefined,
 
     pub fn eql(self: *const AnimState, other: *const AnimState) bool {
+        if (!std.mem.eql(u8, std.mem.asBytes(&self.object_names), std.mem.asBytes(&other.object_names))) return false;
         if (!std.meta.eql(self.data, other.data) or self.shape_count != other.shape_count) return false;
         for (self.shapes[0..self.shape_count], other.shapes[0..other.shape_count]) |a, b| {
             if (a.name_len != b.name_len or a.digest != b.digest) return false;
@@ -125,8 +129,9 @@ const InterpDisk = enum { step, linear, cubic };
 const TargetDisk = struct { points: []const Point = &.{}, edges: []const Edge = &.{} };
 const ShapeDisk = struct { name: []const u8 = "", digest: []const u8 = "", target: TargetDisk = .{} };
 const KeyDisk = struct { frame: u32 = 0, radians: ?[3]f32 = null, weight: ?f32 = null, position: ?Vec3 = null };
-const TrackDisk = struct { kind: TrackKindDisk = .bend, edge: [2]u32 = .{ 0, 0 }, shape: []const u8 = "", point: ?u32 = null, interp: InterpDisk = .linear, keys: []const KeyDisk = &.{} };
-const AnimDisk = struct { fps: u32 = 30, loop: ?LoopDisk = null, export_range: ?LoopDisk = null, export_full: ?bool = null, root: ?u32 = null, shapes: []const ShapeDisk = &.{}, tracks: []const TrackDisk = &.{} };
+const ObjectNameDisk = struct { point: u32, name: []const u8 };
+const TrackDisk = struct { kind: TrackKindDisk = .bend, label: ?[]const u8 = null, edge: [2]u32 = .{ 0, 0 }, shape: []const u8 = "", point: ?u32 = null, interp: InterpDisk = .linear, keys: []const KeyDisk = &.{} };
+const AnimDisk = struct { fps: u32 = 30, loop: ?LoopDisk = null, export_range: ?LoopDisk = null, export_full: ?bool = null, root: ?u32 = null, object_names: ?[]const ObjectNameDisk = null, shapes: []const ShapeDisk = &.{}, tracks: []const TrackDisk = &.{} };
 
 const AnimDiskOwned = struct {
     disk: AnimDisk,
@@ -136,6 +141,7 @@ const AnimDiskOwned = struct {
 };
 
 fn freeAnimDiskOwned(a: std.mem.Allocator, owned: *AnimDiskOwned) void {
+    if (owned.disk.object_names) |names| a.free(names);
     a.free(owned.shapes);
     a.free(owned.keys);
     a.free(owned.digests);
@@ -635,10 +641,12 @@ pub const Document = struct {
         const i = self.index(id) orelse return error.InvalidSelection;
         const other = if (self.symmetry) self.points[i].mirror else null;
         var n: usize = 0;
-        for (self.pointSlice()) |p| if (p.id != id and p.id != (other orelse id)) {
+        for (self.pointSlice(), 0..) |p, slot| if (p.id != id and p.id != (other orelse id)) {
             self.points[n] = p;
+            self.anim.object_names[n] = self.anim.object_names[slot];
             n += 1;
         };
+        @memset(self.anim.object_names[n..self.point_count], .{});
         self.point_count = n;
         n = 0;
         for (self.edgeSlice()) |e| if (self.index(e.a) != null and self.index(e.b) != null) {
@@ -836,9 +844,16 @@ pub const Document = struct {
     /// is exactly the default, so static models keep their clean file diffs.
     fn animDiskOwned(self: *const Document, a: std.mem.Allocator) !?AnimDiskOwned {
         const state = &self.anim;
-        if (state.data.track_count == 0 and state.shape_count == 0 and state.data.root == null and state.data.clock.fps == 30 and state.data.clock.loop == null and state.data.export_range == null and !state.data.export_full) return null;
+        var names: std.ArrayList(ObjectNameDisk) = .empty;
+        defer names.deinit(a);
+        for (self.pointSlice(), 0..) |p, i| {
+            const name = state.object_names[i].text();
+            if (name.len > 0) try names.append(a, .{ .point = p.id, .name = name });
+        }
+        if (names.items.len == 0 and state.data.track_count == 0 and state.shape_count == 0 and state.data.root == null and state.data.clock.fps == 30 and state.data.clock.loop == null and state.data.export_range == null and !state.data.export_full) return null;
         var owned: AnimDiskOwned = .{ .disk = .{}, .shapes = &.{}, .keys = &.{}, .digests = &.{} };
         errdefer freeAnimDiskOwned(a, &owned);
+        if (names.items.len != 0) owned.disk.object_names = try names.toOwnedSlice(a);
         owned.digests = try a.alloc(u8, 16 * state.shape_count);
         const shapes = try a.alloc(ShapeDisk, state.shape_count);
         owned.shapes = shapes;
@@ -878,6 +893,7 @@ pub const Document = struct {
             }
             if (track.kind == .weight) td.shape = state.shapes[track.shape].name[0..state.shapes[track.shape].name_len];
             if (track.kind == .position) td.point = track.point;
+            if (track.label.text().len != 0) td.label = track.label.text();
         }
         owned.disk.tracks = tracks;
         owned.disk.fps = state.data.clock.fps;
@@ -896,6 +912,12 @@ pub const Document = struct {
         data.root = disk.root;
         if (disk.export_range) |r| data.export_range = .{ .first = r.first, .last = r.last };
         data.export_full = disk.export_full orelse false;
+        for (disk.object_names orelse &.{}) |entry| {
+            const i = self.index(entry.point) orelse return error.InvalidSelection;
+            const name = try anim.LayerName.init(entry.name);
+            if (name.text().len == 0 or self.anim.object_names[i].text().len != 0) return error.InvalidLayerName;
+            self.anim.object_names[i] = name;
+        }
         if (disk.shapes.len > max_shapes) return error.InvalidAnimation;
         for (disk.shapes, 0..) |sd, i| {
             if (sd.name.len == 0 or sd.name.len > max_shape_name) return error.InvalidAnimation;
@@ -925,6 +947,10 @@ pub const Document = struct {
                     break :blk anim.Track.weightTrack(shape_at);
                 },
             };
+            if (td.label) |label| {
+                if (track.kind == .position) return error.InvalidLayerName;
+                track.label = try anim.LayerName.init(label);
+            }
             track.interp = switch (td.interp) {
                 .step => .step,
                 .linear => .linear,

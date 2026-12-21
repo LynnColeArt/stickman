@@ -5,7 +5,7 @@ const std = @import("std");
 const c = @import("gtk");
 
 pub const cell = 12;
-pub const gutter = 86;
+pub const gutter = 156;
 pub const ruler_height = 26;
 pub const row_height = 26;
 pub const range_height = 17;
@@ -162,13 +162,20 @@ pub const Painter = struct {
         c.cairo_save(cr);
         const painter = Painter{ .cr = cr, .grid = grid, .height = asFloat(trackHeight(tracks.len)) };
         rect(cr, 0, 0, asFloat(grid.width), painter.height + range_height, .{ 0.13, 0.14, 0.16 });
+        const layout = c.pango_cairo_create_layout(cr);
+        defer c.g_object_unref(layout);
+        const font = c.pango_font_description_from_string("Sans 12px");
+        defer c.pango_font_description_free(font);
+        c.pango_layout_set_font_description(layout, font);
+        c.pango_layout_set_width(layout, (gutter - 16) * c.PANGO_SCALE);
+        c.pango_layout_set_ellipsize(layout, c.PANGO_ELLIPSIZE_END);
         for (tracks, 0..) |track, i| {
             const y = ruler_height + row_height * asFloat(i);
             if (track.selected) rect(cr, 0, y, gutter, row_height, .{ 0.20, 0.24, 0.29 });
             c.cairo_set_source_rgb(cr, 0.85, 0.88, 0.92);
-            c.cairo_set_font_size(cr, 12);
-            c.cairo_move_to(cr, 9, y + 18);
-            c.cairo_show_text(cr, track.label.ptr);
+            c.cairo_move_to(cr, 8, y + 5);
+            c.pango_layout_set_text(layout, track.label.ptr, -1);
+            c.pango_cairo_show_layout(cr, layout);
         }
         painter.drawRange(range);
         c.cairo_rectangle(cr, gutter, 0, asFloat(@max(0, grid.width - gutter)), painter.height);

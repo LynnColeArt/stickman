@@ -71,6 +71,7 @@ pub const App = struct {
     resize_sign: f32 = 1,
     path: ?[]u8 = null,
     saved: ?[]u8 = null,
+    disk_digest: ?[32]u8 = null,
     live_server: ?live.Server = null,
     live_source: c_uint = 0,
     live_menu: ?*c.GtkWidget = null,
@@ -377,58 +378,75 @@ pub fn commit(before: D) void {
     if (app.job != null or app.queued != null) status("Generating surface…") else status(text);
 }
 fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request) !live.Response {
-    var file_path: ?[]const u8 = null;
     if (server.project_path) |path| {
-        const root = request.workspace;
-        if (std.mem.eql(u8, root, "/")) {
-            file_path = path[1..];
-        } else if (root.len > 0 and path.len > root.len and path[root.len] == '/' and std.mem.startsWith(u8, path, root)) {
-            file_path = path[root.len + 1 ..];
-        } else return .{ .status = .unavailable };
+        if (live.relativePath(request.workspace, path) == null) return .{ .status = .unavailable };
     }
     const revision = server.revision();
     const matches = std.mem.eql(u8, request.revision orelse "", &revision);
-    var result: live.Response = .{ .status = .ok, .file_path = file_path };
-    switch (request.action) {
-        .inspect => if (matches) return .{ .status = .unchanged },
-        .edit => {
-            if (!matches) {
-                result.status = .conflict;
-            } else if (app.before != null or app.panel.?.drag != null or app.file_dialog) {
-                return .{ .status = .busy, .message = "The editor is in a gesture or dialog. Try again when it finishes." };
-            } else {
-                if (request.operations.len > 512) return error.TooManyEdits;
-                var candidate = app.doc;
-                if (edits.apply(&candidate, request.operations)) |failure| {
-                    return .{ .status = .invalid, .message = try std.fmt.allocPrint(a, "Edit {d} ({s}): {s}", .{ failure.index, failure.name, @errorName(failure.cause) }) };
-                }
-                if (!candidate.eql(&app.doc)) {
-                    const before = app.doc;
-                    const previous_branch = app.branch;
-                    const previous_selection = app.selected;
-                    app.doc = candidate;
-                    app.branch = null;
-                    if (app.selected) |id| if (app.doc.index(id) == null) {
-                        app.selected = null;
-                    };
-                    commit(before);
-                    if (!candidate.eql(&app.doc)) {
-                        app.branch = previous_branch;
-                        app.selected = previous_selection;
-                        refresh();
-                        return error.LiveEditFailed;
-                    }
-                    server.observe(&app.doc);
-                }
-            }
-        },
+    if (request.action == .inspect) {
+        if (matches) return .{ .status = .unchanged };
+    } else {
+        if (!matches) return .{ .status = .conflict, .revision = try a.dupe(u8, &revision) };
+        if (app.before != null or app.drag != .none or app.panel.?.drag != null or app.panel.?.renaming != null or app.file_dialog)
+            return .{ .status = .busy, .message = "The editor is in a gesture or dialog. Try again when it finishes." };
+        switch (request.action) {
+            .inspect => unreachable,
+            .edit => if (try applyLiveEdits(a, request.operations)) |message| {
+                return .{ .status = .invalid, .message = message };
+            },
+            .save_project => {
+                const path = server.project_path orelse return error.UntitledProject;
+                const canonical = try std.Io.Dir.cwd().realPathFileAlloc(app.io, path, a);
+                if (!std.mem.eql(u8, path, canonical) or !std.mem.endsWith(u8, path, ".stick.json")) return error.InvalidProjectPath;
+                if ((try std.Io.Dir.cwd().statFile(app.io, path, .{})).kind != .file) return error.InvalidProjectPath;
+                try writeProject(path, .live_save);
+            },
+            .save_project_as => try writeProject(try live.projectPath(a, app.io, request), .live_create),
+            .new_project, .open_project => {
+                if (!equalSaved()) return error.UnsavedChanges;
+                const path = if (request.action == .open_project) try live.projectPath(a, app.io, request) else null;
+                try replaceProject(path, server);
+            },
+        }
+        server.observe(&app.doc);
     }
     const current = server.revision();
-    result.revision = try a.dupe(u8, &current);
-    result.model = try server.snapshot.?.encode(a);
-    return result;
+    const model = try server.snapshot.?.encode(a);
+    return .{
+        .status = .ok,
+        .file_path = if (server.project_path) |path| live.relativePath(request.workspace, path) else null,
+        .revision = try a.dupe(u8, &current),
+        .model = model,
+        .dirty = app.saved == null or !std.mem.eql(u8, app.saved.?, model),
+    };
+}
+
+fn applyLiveEdits(a: std.mem.Allocator, operations: []const edits.Edit) !?[]const u8 {
+    if (operations.len > 512) return error.TooManyEdits;
+    var candidate = app.doc;
+    if (edits.apply(&candidate, operations)) |failure| {
+        return try std.fmt.allocPrint(a, "Edit {d} ({s}): {s}", .{ failure.index, failure.name, @errorName(failure.cause) });
+    }
+    if (candidate.eql(&app.doc)) return null;
+    const before = app.doc;
+    const previous_branch = app.branch;
+    const previous_selection = app.selected;
+    app.doc = candidate;
+    app.branch = null;
+    if (app.selected) |id| if (app.doc.index(id) == null) {
+        app.selected = null;
+    };
+    commit(before);
+    if (!candidate.eql(&app.doc)) {
+        app.branch = previous_branch;
+        app.selected = previous_selection;
+        refresh();
+        return error.LiveEditFailed;
+    }
+    return null;
 }
 fn pollLive(_: ?*anyopaque) callconv(.c) c.gboolean {
+    if (app.panel == null) return 1;
     const server = &app.live_server.?;
     // While a drag is in progress the editor can still cancel back to this document.
     server.observe(if (app.before) |*before| before else &app.doc);
@@ -1256,6 +1274,7 @@ fn refreshHistoryEdit(before: *const D) void {
     refreshAnimationEdit();
 }
 fn cancelActive() void {
+    anim_ui.cancelRename();
     if (app.drag != .none) cancelDrag();
     anim_ui.cancelDrag();
 }
@@ -1312,17 +1331,50 @@ fn choose(save: bool, glb: bool) ?[]u8 {
     // Keep the chosen filename literal so overwrite confirmation covers it.
     return app.a.dupe(u8, path) catch null;
 }
+fn fileDigest(bytes: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
 fn saveAt(path: []const u8) !void {
+    try writeProject(path, .desktop);
+}
+
+fn writeProject(path: []const u8, mode: enum { desktop, live_save, live_create }) !void {
     const bytes = try app.doc.encode(app.a);
     errdefer app.a.free(bytes);
+    if (mode != .desktop and bytes.len > 1024 * 1024) return error.ProjectTooLarge;
     const owned_path = try app.a.dupe(u8, path);
     errdefer app.a.free(owned_path);
-    try atomicWrite(app.a, app.io, path, bytes);
+    const dir = std.Io.Dir.cwd();
+    if (mode == .live_create) {
+        // Allocate the server path before publishing. The socket servicing
+        // this request must survive even if the destination already exists.
+        const canonical = try app.a.dupeZ(u8, path);
+        errdefer app.a.free(canonical);
+        var file = try dir.createFileAtomic(app.io, path, .{});
+        defer file.deinit(app.io);
+        try file.file.writeStreamingAll(app.io, bytes);
+        try file.link(app.io);
+        app.live_server.?.takePath(canonical);
+    } else {
+        if (mode == .live_save) {
+            const previous = try dir.readFileAlloc(app.io, path, app.a, .limited(1024 * 1024));
+            defer app.a.free(previous);
+            if (app.disk_digest == null or !std.meta.eql(fileDigest(previous), app.disk_digest.?)) return error.ProjectChangedOnDisk;
+        }
+        try atomicWrite(app.a, app.io, path, bytes);
+        if (mode == .desktop) {
+            if (app.live_server) |*server| server.setPath(owned_path) catch closeLive();
+        }
+    }
+    if (app.live_server) |*server| server.generation += 1;
     if (app.path) |old| app.a.free(old);
     if (app.saved) |old| app.a.free(old);
     app.path = owned_path;
     app.saved = bytes;
-    if (app.live_server) |*server| server.setPath(owned_path) catch closeLive();
+    app.disk_digest = fileDigest(bytes);
     refresh();
     status("Project saved");
 }
@@ -1359,15 +1411,24 @@ fn confirmDiscard() bool {
     return response == c.GTK_RESPONSE_ACCEPT;
 }
 fn loadAt(path: []const u8) !void {
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(app.io, path, app.a, .limited(1024 * 1024));
-    defer app.a.free(bytes);
-    const doc = try D.decode(app.a, bytes);
+    try replaceProject(path, null);
+}
+
+fn replaceProject(path: ?[]const u8, session: ?*live.Server) !void {
+    const bytes = if (path) |p| try std.Io.Dir.cwd().readFileAlloc(app.io, p, app.a, .limited(1024 * 1024)) else null;
+    defer if (bytes) |data| app.a.free(data);
+    const doc = if (bytes) |data| try D.decode(app.a, data) else D{};
     const saved = try doc.encode(app.a);
     errdefer app.a.free(saved);
-    const filename = try app.a.dupe(u8, path);
-    errdefer app.a.free(filename);
-    const mesh = try core.generation.generate(app.a, .{ .document = .{} });
-    closeLive();
+    const filename = if (path) |p| try app.a.dupe(u8, p) else null;
+    errdefer if (filename) |p| app.a.free(p);
+    var mesh = try core.generation.generate(app.a, .{ .document = .{} });
+    errdefer mesh.deinit(app.a);
+    if (session) |server| {
+        try server.setPath(path);
+        // Even identical documents start a new history and invalidate old edits.
+        server.generation += 1;
+    } else closeLive();
     stopPlayback();
     app.player.invalidateControl();
     app.player.seconds = 0;
@@ -1383,9 +1444,11 @@ fn loadAt(path: []const u8) !void {
     if (app.path) |old| app.a.free(old);
     app.saved = saved;
     app.path = filename;
+    app.disk_digest = if (bytes) |data| fileDigest(data) else null;
     app.branch = null;
     showTab(.point);
     app.selected = if (doc.point_count > 0) doc.points[0].id else null;
+    if (path == null) app.camera = .{};
     refresh();
     if (doc.point_count > 0) {
         app.queued = .{ .document = doc, .revision = app.revision };
@@ -1394,6 +1457,8 @@ fn loadAt(path: []const u8) !void {
             return;
         };
         status("Project opened — generating surface…");
+    } else if (path == null) {
+        status("Blank canvas — Create an isolated point to begin");
     } else status("Project opened");
 }
 fn openClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
@@ -1406,37 +1471,7 @@ fn openClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
 fn newClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
     if (!confirmDiscard()) return;
-    const doc: D = .{};
-    const saved = doc.encode(app.a) catch |err| {
-        report(err);
-        return;
-    };
-    const mesh = core.generation.generate(app.a, .{ .document = doc }) catch |err| {
-        app.a.free(saved);
-        report(err);
-        return;
-    };
-    closeLive();
-    stopPlayback();
-    app.player.invalidateControl();
-    app.player.seconds = 0;
-    anim_ui.resetDocument();
-    invalidateJobs();
-    app.mesh.deinit(app.a);
-    app.mesh = mesh;
-    app.mesh.revision = app.revision;
-    app.doc = doc;
-    app.history.deinit();
-    app.history = core.document.History.init(app.a);
-    app.selected = null;
-    showTab(.point);
-    app.camera = .{};
-    if (app.path) |p| app.a.free(p);
-    app.path = null;
-    if (app.saved) |p| app.a.free(p);
-    app.saved = saved;
-    refresh();
-    status("Blank canvas — Add isolated point to begin");
+    replaceProject(null, null) catch |err| report(err);
 }
 fn exportClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
@@ -1850,6 +1885,10 @@ fn create(window: ?*c.GtkWidget) void {
     refresh();
     anim_ui.refreshPanel();
     c.gtk_widget_show_all(app.window);
+    if (app.live_server != null) {
+        syncLiveMenu();
+        status("Live MCP sharing enabled for this document");
+    }
     c.gtk_widget_grab_focus(app.area);
     _ = c.g_timeout_add(25, &collectJob, null);
     if (app.smoke_dir != null) _ = c.g_timeout_add(400, &smokeTick, null);
@@ -1858,10 +1897,10 @@ fn macActivate(application: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) voi
     if (app.window == null) create(c.gtk_application_window_new(application));
     c.gtk_window_present(app.window);
 }
-pub fn run(a: std.mem.Allocator, io: std.Io) !void {
-    try start(a, io, null);
+pub fn run(a: std.mem.Allocator, io: std.Io, share_live: bool) !void {
+    try start(a, io, null, share_live);
 }
-fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8) !void {
+fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8, share_live: bool) !void {
     app = try a.create(App);
     defer a.destroy(app);
     app.* = .{ .a = a, .io = io, .smoke_dir = smoke_dir, .point_color = startupPointColor(io) };
@@ -1879,6 +1918,7 @@ fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8) !void {
     app.saved = try app.doc.encode(a);
     defer shutdownJobs();
     defer stopLive();
+    if (share_live) try startLive();
     if (is_macos) {
         app.application = c.gtk_application_new("com.lynncoleart.stickman", c.G_APPLICATION_NON_UNIQUE);
         defer c.g_object_unref(app.application);
@@ -1894,7 +1934,7 @@ fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8) !void {
 }
 pub fn smoke(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, dir);
-    try start(a, io, dir);
+    try start(a, io, dir, false);
 }
 fn smokeTick(_: ?*anyopaque) callconv(.c) c.gboolean {
     smokeSuite() catch |err| {
@@ -1922,7 +1962,60 @@ noinline fn smokeStartup() !void {
     if (app.doc.point_count != 2 or app.doc.edge_count != 0 or !std.meta.eql(app.doc.points[1].color, app.doc.points[0].color)) return error.IsolatedPointDefaultMismatch;
     undoClicked(null, null);
     if (!equalSaved()) return error.StartupUndoFailed;
+    try smokeLiveProjects();
     newClicked(null, null);
+}
+
+noinline fn smokeLiveProjects() !void {
+    try startLive();
+    defer stopLive();
+    var arena = std.heap.ArenaAllocator.init(app.a);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const workspace = try std.Io.Dir.cwd().realPathFileAlloc(app.io, app.smoke_dir.?, a);
+    const server = &app.live_server.?;
+    server.observe(&app.doc);
+    const initial = server.revision();
+    var req = live.Request{ .workspace = workspace, .action = .save_project, .revision = &initial };
+    try std.testing.expectError(error.UntitledProject, liveRequest(server, a, req));
+    try anim_ui.smokeRename(0, "Bell");
+    undoClicked(null, null);
+    if (!equalSaved()) return error.RenameUndoFailed;
+    redoClicked(null, null);
+    server.observe(&app.doc);
+    req.action = .new_project;
+    if ((try liveRequest(server, a, req)).status != .conflict) return error.StaleNewAccepted;
+    const renamed = server.revision();
+    req.revision = &renamed;
+    try std.testing.expectError(error.UnsavedChanges, liveRequest(server, a, req));
+    req.action = .save_project_as;
+    req.file_path = "../escaped.stick.json";
+    try std.testing.expectError(error.InvalidProjectPath, liveRequest(server, a, req));
+    req.file_path = "startup.stick.json";
+    try std.testing.expectError(error.PathAlreadyExists, liveRequest(server, a, req));
+    req.file_path = try std.fmt.allocPrint(a, "layers-{s}.stick.json", .{initial[0..10]});
+    const saved = try liveRequest(server, a, req);
+    if (saved.dirty.? or !equalSaved()) return error.LiveSaveFailed;
+    try std.testing.expectEqualStrings(req.file_path.?, saved.file_path.?);
+    req.action = .edit;
+    req.operations = &.{.{ .rename_layer = .{ .point = 1, .name = "Jellyfish" } }};
+    req.revision = saved.revision;
+    const edited = try liveRequest(server, a, req);
+    if (!edited.dirty.?) return error.LiveRenameFailed;
+    req.revision = edited.revision;
+    req.action = .open_project;
+    try std.testing.expectError(error.UnsavedChanges, liveRequest(server, a, req));
+    req.action = .save_project;
+    req.revision = (try liveRequest(server, a, req)).revision;
+    req.action = .new_project;
+    const blank = try liveRequest(server, a, req);
+    if (blank.file_path != null or blank.dirty.? or app.doc.point_count != 0 or app.history.undo_count != 0) return error.LiveNewFailed;
+    req.action = .open_project;
+    req.revision = blank.revision;
+    const opened = try liveRequest(server, a, req);
+    if (opened.dirty.? or app.doc.point_count != 1 or app.history.undo_count != 0) return error.LiveOpenFailed;
+    try std.testing.expectEqualStrings("Jellyfish", app.doc.anim.object_names[0].text());
+    try waitSurface();
 }
 noinline fn smokeActions() !void {
     if (c.gtk_widget_get_sensitive(app.copy_x) != 0 or c.gtk_widget_get_sensitive(app.copy_y) != 0) return error.EmptyMirrorCopyEnabled;
@@ -2109,6 +2202,8 @@ noinline fn playbackSmoke() !void {
     defer app.a.free(project);
     try loadPlaybackFixture(project);
     try anim_ui.smokeAuthoring();
+    try anim_ui.smokeRename(1, "Elbow");
+    try anim_ui.smokeRename(2, "Stretch");
     try anim_ui.smokeExportRange();
     undoClicked(null, null);
     if (app.doc.anim.data.export_range != null) return error.ExportRangeUndoFailed;

@@ -15,6 +15,8 @@ pub const Panel = struct {
     box: ?*c.GtkWidget = null,
     fps_entry: ?*c.GtkWidget = null,
     name_entry: ?*c.GtkWidget = null,
+    rename_entry: ?*c.GtkWidget = null,
+    renaming: ?DisplayRow = null,
     frame_entry: ?*c.GtkWidget = null,
     bend_entries: [3]?*c.GtkWidget = @splat(null),
     weight_entry: ?*c.GtkWidget = null,
@@ -115,7 +117,20 @@ pub fn createPanel(root: ?*c.GtkWidget) void {
     signal(strip, "button-release-event", &stripRelease);
     signal(strip, "motion-notify-event", &stripMotion);
     signal(strip, "scroll-event", &stripScroll);
-    ui.pack(grid_row, strip, true);
+    const overlay = c.gtk_overlay_new();
+    c.gtk_container_add(overlay, strip);
+    const rename = c.gtk_entry_new();
+    c.gtk_widget_set_name(rename, "layer-name");
+    c.gtk_entry_set_width_chars(rename, 1);
+    c.gtk_widget_set_halign(rename, c.GTK_ALIGN_START);
+    c.gtk_widget_set_valign(rename, c.GTK_ALIGN_START);
+    c.gtk_widget_set_size_request(rename, timeline.gutter - 2, timeline.row_height - 2);
+    c.gtk_widget_set_no_show_all(rename, 1);
+    c.gtk_overlay_add_overlay(overlay, rename);
+    signal(rename, "activate", &renameEntered);
+    signal(rename, "key-press-event", &renameKey);
+    signal(rename, "focus-out-event", &renameBlur);
+    ui.pack(grid_row, overlay, true);
     const row_adjustment = c.gtk_adjustment_new(0, 0, visible_rows, 1, visible_rows, visible_rows);
     const scrollbar = c.gtk_scrollbar_new(c.GTK_ORIENTATION_VERTICAL, row_adjustment);
     signal(row_adjustment, "value-changed", &scrollRows);
@@ -130,6 +145,7 @@ pub fn createPanel(root: ?*c.GtkWidget) void {
         .box = content,
         .fps_entry = fps,
         .name_entry = name_entry,
+        .rename_entry = rename,
         .frame_entry = frame_entry,
         .bend_entries = bend_entries,
         .weight_entry = weight_entry,
@@ -181,7 +197,9 @@ fn displayRows() Rows {
 
 fn scrollRows(adjustment: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
     if (ui.app.panel) |*panel| {
-        panel.first_row = @intFromFloat(c.gtk_adjustment_get_value(adjustment));
+        const first: usize = @intFromFloat(c.gtk_adjustment_get_value(adjustment));
+        if (first != panel.first_row) cancelRename();
+        panel.first_row = first;
         c.gtk_widget_queue_draw(panel.strip);
     }
 }
@@ -263,7 +281,9 @@ pub fn exitRestEdit() void {
 }
 
 fn restToggled(widget: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
-    thePanel().rest_edit = c.gtk_toggle_button_get_active(@ptrCast(widget)) != 0;
+    const active = c.gtk_toggle_button_get_active(@ptrCast(widget)) != 0;
+    if (thePanel().rest_edit == active) return;
+    thePanel().rest_edit = active;
     if (thePanel().rest_edit) {
         ui.stopPlayback();
         player().clearPose();
@@ -340,6 +360,81 @@ fn currentRange() timeline.Range {
     return .{ .first = range.first, .last = range.last };
 }
 
+fn rowLabel(row: DisplayRow, buffer: []u8) [:0]const u8 {
+    const doc = &ui.app.doc;
+    if (row.object) {
+        const id = row.layer.?;
+        const label = doc.anim.object_names[doc.index(id).?].text();
+        if (label.len != 0) return label;
+        return std.fmt.bufPrintSentinel(buffer, "Object {d}", .{id}, 0) catch unreachable;
+    }
+    const track = &doc.anim.data.tracks[row.track.?];
+    if (track.label.text().len != 0) return track.label.text();
+    return switch (track.kind) {
+        .bend => std.fmt.bufPrintSentinel(buffer, "  Bend {d}–{d}", .{ track.edge[0], track.edge[1] }, 0) catch "Bend",
+        .weight => std.fmt.bufPrintSentinel(buffer, "Shape {s}", .{doc.anim.shapes[track.shape].name[0..doc.anim.shapes[track.shape].name_len]}, 0) catch "Shape",
+        .position => unreachable,
+    };
+}
+
+fn beginRename(row: DisplayRow, visible: usize) void {
+    const panel = thePanel();
+    panel.renaming = row;
+    const entry = panel.rename_entry;
+    var buffer: [64]u8 = undefined;
+    c.gtk_entry_set_text(entry, rowLabel(row, &buffer));
+    c.gtk_widget_set_margin_top(entry, timeline.ruler_height + timeline.row_height * @as(c_int, @intCast(visible)) + 1);
+    c.gtk_widget_set_visible(entry, 1);
+    c.gtk_widget_grab_focus(entry);
+    c.gtk_editable_select_region(entry, 0, -1);
+}
+
+pub fn cancelRename() void {
+    const panel = thePanel();
+    if (panel.renaming == null) return;
+    panel.renaming = null;
+    c.gtk_widget_set_visible(panel.rename_entry, 0);
+}
+
+fn renameBlur(_: ?*c.GtkWidget, _: ?*c.GdkEvent, _: ?*anyopaque) callconv(.c) c.gboolean {
+    cancelRename();
+    return 0;
+}
+
+fn renameKey(_: ?*c.GtkWidget, event: ?*c.GdkEventKey, _: ?*anyopaque) callconv(.c) c.gboolean {
+    if (event.?.keyval != c.GDK_KEY_Escape) return 0;
+    cancelRename();
+    c.gtk_widget_grab_focus(thePanel().strip);
+    return 1;
+}
+
+fn renameEntered(entry: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    const panel = thePanel();
+    const row = panel.renaming orelse return;
+    const name = std.mem.span(c.gtk_entry_get_text(entry));
+    var buffer: [64]u8 = undefined;
+    if (!std.mem.eql(u8, name, rowLabel(row, &buffer))) {
+        _ = anim_mod.LayerName.init(name) catch {
+            ui.status("Use a single line of up to 64 UTF-8 bytes");
+            return;
+        };
+        var op = edits.RenameLayer{ .name = name };
+        if (row.object) {
+            op.point = row.layer;
+        } else {
+            const track = &ui.app.doc.anim.data.tracks[row.track.?];
+            switch (track.kind) {
+                .bend => op.edge = track.edge,
+                .weight => op.shape = track.shape,
+                .position => unreachable,
+            }
+        }
+        commitOps(&.{.{ .rename_layer = op }});
+    }
+    cancelRename();
+    c.gtk_widget_grab_focus(panel.strip);
+}
+
 fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboolean {
     const panel = thePanel();
     const doc = &ui.app.doc;
@@ -352,22 +447,10 @@ fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.g
     var labels: [visible_rows][64]u8 = undefined;
     var lines: [visible_rows]timeline.Track = @splat(.{ .label = "", .selected = false });
     for (visible, 0..) |row, i| {
-        if (row.object) {
-            lines[i] = .{
-                .label = std.fmt.bufPrintSentinel(&labels[i], "Object {d}", .{row.layer.?}, 0) catch unreachable,
-                .selected = panel.selected_layer == row.layer and panel.selected_row == row.track,
-            };
-        } else if (row.track) |index| {
-            const track = &data.tracks[index];
-            lines[i] = .{
-                .label = switch (track.kind) {
-                    .bend => std.fmt.bufPrintSentinel(&labels[i], "  Bend {d}–{d}", .{ track.edge[0], track.edge[1] }, 0) catch "Bend",
-                    .weight => std.fmt.bufPrintSentinel(&labels[i], "Shape {s}", .{doc.anim.shapes[track.shape].name[0..doc.anim.shapes[track.shape].name_len]}, 0) catch "Shape",
-                    .position => unreachable,
-                },
-                .selected = panel.selected_row == index,
-            };
-        }
+        lines[i] = .{
+            .label = rowLabel(row, &labels[i]),
+            .selected = panel.selected_row == row.track and (!row.object or panel.selected_layer == row.layer),
+        };
     }
     const range = currentRange();
     const preview = if (panel.drag) |drag| drag.range(grid, range) else range;
@@ -431,6 +514,9 @@ pub fn updateFrameLabel() void {
 
 pub fn resetDocument() void {
     if (ui.app.panel) |*panel| {
+        cancelRename();
+        panel.rest_edit = false;
+        c.gtk_toggle_button_set_active(@ptrCast(panel.rest_toggle), 0);
         panel.playhead = 1;
         panel.scroll_frame = 1;
         panel.first_row = 0;
@@ -465,6 +551,10 @@ fn stripPress(area: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) ca
         const row = rows.items[index];
         panel.selected_row = row.track;
         panel.selected_layer = row.layer;
+        if (e.type == c.GDK_DOUBLE_BUTTON_PRESS and e.x < timeline.gutter) {
+            beginRename(row, visible);
+            return 1;
+        }
         if (row.layer) |layer| {
             ui.app.selected = layer;
             if (!row.object) if (row.track) |track_index| {
@@ -864,6 +954,30 @@ noinline fn smokeCaptureShape(point: u32) !void {
     _ = try target.captureShape("smoke-shape");
     ui.app.doc.anim = target.anim;
     ui.commit(rest);
+}
+
+pub fn smokeRename(visible: usize, name: [:0]const u8) !void {
+    const panel = thePanel();
+    var press = std.mem.zeroes(c.GdkEventButton);
+    press.type = c.GDK_DOUBLE_BUTTON_PRESS;
+    press.button = 1;
+    press.x = 30;
+    press.y = @floatFromInt(timeline.ruler_height + visible * timeline.row_height + 10);
+    var handled: c.gboolean = 0;
+    c.g_signal_emit_by_name(panel.strip, "button-press-event", &press, &handled);
+    const row = panel.renaming orelse return error.RenameEntryMissing;
+    if (c.gtk_widget_get_visible(panel.rename_entry) == 0) return error.RenameEntryHidden;
+    c.gtk_entry_set_text(panel.rename_entry, name);
+    _ = c.gtk_widget_activate(panel.rename_entry);
+    if (panel.renaming != null or c.gtk_widget_get_visible(panel.rename_entry) != 0) return error.RenameEntryStillVisible;
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(name, rowLabel(row, &buffer));
+    _ = stripPress(panel.strip, &press, null);
+    c.gtk_entry_set_text(panel.rename_entry, "cancelled");
+    var escape = std.mem.zeroes(c.GdkEventKey);
+    escape.keyval = c.GDK_KEY_Escape;
+    c.g_signal_emit_by_name(panel.rename_entry, "key-press-event", &escape, &handled);
+    try std.testing.expectEqualStrings(name, rowLabel(row, &buffer));
 }
 
 pub fn smokeExportRange() !void {

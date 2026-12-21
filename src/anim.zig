@@ -28,8 +28,26 @@ pub const Value = union(enum) {
 
 pub const Key = struct { frame: u32, value: Value };
 
+pub const LayerName = struct {
+    bytes: [64:0]u8 = @splat(0),
+
+    pub fn init(raw: []const u8) !LayerName {
+        const name = std.mem.trim(u8, raw, " ");
+        var result: LayerName = .{};
+        if (name.len > result.bytes.len or !std.unicode.utf8ValidateSlice(name)) return error.InvalidLayerName;
+        for (name) |ch| if (std.ascii.isControl(ch)) return error.InvalidLayerName;
+        @memcpy(result.bytes[0..name.len], name);
+        return result;
+    }
+
+    pub fn text(self: *const LayerName) [:0]const u8 {
+        return std.mem.sliceTo(&self.bytes, 0);
+    }
+};
+
 pub const Track = struct {
     kind: TrackKind,
+    label: LayerName = .{},
     edge: [2]u32 = .{ 0, 0 },
     shape: usize = 0,
     point: u32 = 0,

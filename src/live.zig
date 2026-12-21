@@ -13,7 +13,8 @@ const timeout_us = 5 * std.time.us_per_s;
 
 pub const Request = struct {
     workspace: []const u8,
-    action: enum { inspect, edit },
+    action: enum { inspect, edit, save_project, save_project_as, new_project, open_project },
+    file_path: ?[]const u8 = null,
     revision: ?[]const u8 = null,
     operations: []const edits.Edit = &.{},
 };
@@ -21,10 +22,37 @@ pub const Request = struct {
 pub const Response = struct {
     status: enum { ok, unchanged, conflict, busy, unavailable, invalid },
     file_path: ?[]const u8 = null,
+    dirty: ?bool = null,
     revision: ?[]const u8 = null,
     model: ?[]const u8 = null,
     message: ?[]const u8 = null,
 };
+
+pub fn relativePath(root: []const u8, path: []const u8) ?[]const u8 {
+    if (root.len == 0 or root[0] != '/' or !std.mem.startsWith(u8, path, root)) return null;
+    if (root.len == 1) return path[1..];
+    if (path.len <= root.len or path[root.len] != '/') return null;
+    return path[root.len + 1 ..];
+}
+
+/// The MCP client sends a relative name. Resolve it again at the editor,
+/// including the parent of a destination that does not exist yet.
+pub fn projectPath(a: std.mem.Allocator, io: std.Io, request: Request) ![]const u8 {
+    const name = request.file_path orelse return error.MissingProjectPath;
+    if (std.fs.path.isAbsolute(name) or !std.mem.endsWith(u8, name, ".stick.json") or
+        std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidProjectPath;
+    var parts = std.mem.splitScalar(u8, name, '/');
+    while (parts.next()) |part| if (std.mem.eql(u8, part, "..")) return error.InvalidProjectPath;
+    const full = try std.fs.path.join(a, &.{ request.workspace, name });
+    const dir = std.Io.Dir.cwd();
+    const path = if (request.action == .save_project_as) blk: {
+        const parent = try dir.realPathFileAlloc(io, std.fs.path.dirname(full) orelse return error.InvalidProjectPath, a);
+        break :blk try std.fs.path.join(a, &.{ parent, std.fs.path.basename(full) });
+    } else try dir.realPathFileAlloc(io, full, a);
+    if (relativePath(request.workspace, path) == null or !std.mem.endsWith(u8, path, ".stick.json")) return error.InvalidProjectPath;
+    if (request.action == .open_project and (try dir.statFile(io, path, .{})).kind != .file) return error.InvalidProjectPath;
+    return path;
+}
 
 const Client = struct {
     socket: *c.GSocket,
@@ -86,6 +114,10 @@ pub const Server = struct {
             try std.Io.Dir.cwd().realPathFileAlloc(server.io, value, server.a)
         else
             null;
+        server.takePath(canonical);
+    }
+
+    pub fn takePath(server: *Server, canonical: ?[:0]u8) void {
         const old_path = server.project_path orelse "";
         if (std.mem.eql(u8, old_path, canonical orelse "")) {
             if (canonical) |value| server.a.free(value);

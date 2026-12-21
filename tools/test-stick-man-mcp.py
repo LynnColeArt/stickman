@@ -36,6 +36,7 @@ async def check(workspace: Path) -> None:
         assert {tool.name for tool in (await client.list_tools()).tools} == {
             "create_model", "inspect_model", "edit_model", "render_preview", "export_glb",
             "list_live_models", "wait_for_model_change",
+            "save_project", "save_project_as", "new_project", "open_project",
         }
 
         async def call(tool: str, expected_error: str | None = None, **arguments):
@@ -148,11 +149,16 @@ async def check(workspace: Path) -> None:
             {"op": "set_bend_key", "edge": [1, 2], "frame": 5, "radians": [0, 0, 0.5]},
             {"op": "capture_shape", "name": "test"},
             {"op": "set_weight_key", "shape": 0, "frame": 5, "weight": 0.75},
+            {"op": "rename_layer", "point": 2, "name": "Blue bell"},
+            {"op": "rename_layer", "edge": [2, 1], "name": "Curl"},
+            {"op": "rename_layer", "shape": 0, "name": "Pulsation"},
         ])).structuredContent
         assert keyed == (await call("inspect_model", path=clip)).structuredContent
         data = keyed["model"]["animation"]
         assert data["fps"] == 24 and data["loop"] == {"first": 1, "last": 60}
         assert data["export_range"] == {"first": 5, "last": 55}
+        assert data["object_names"] == [{"point": 1, "name": "Blue bell"}]
+        assert [t.get("label") for t in data["tracks"]] == [None, "Curl", "Pulsation"]
         tracks = {t["kind"]: t["keys"] for t in data["tracks"]}
         assert [k["frame"] for k in tracks["position"]] == [1, 60]
         assert tracks["bend"][0]["radians"] == [0, 0, 0.5]

@@ -47,6 +47,11 @@ point. Expand the scene by adding objects or extending branches from their
 points. Object rows show position keys and an overview of their branch keys.
 Bend tracks and shape-weight tracks retain their own editable key diamonds.
 
+Double-click an object, bend, or shape label to edit it in place. Press
+**Enter** to apply the name or **Escape** to cancel. An empty name restores
+the automatic label. Each rename is undoable. Labels can contain up to 64
+UTF-8 bytes. Naming a layer saves its label in v7, even before its first key.
+
 Click the ruler to seek. Use the frame field for distant frames, the bottom
 scrollbar or page buttons for horizontal movement, and the vertical scrollbar
 for more layers. **Play** changes to **Pause** during playback. Space toggles

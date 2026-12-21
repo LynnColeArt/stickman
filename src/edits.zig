@@ -4,7 +4,32 @@ const Document = document.Document;
 const Vec3 = document.Vec3;
 const anim = document.anim;
 
+pub const RenameLayer = struct {
+    point: ?u32 = null,
+    edge: ?[2]u32 = null,
+    shape: ?usize = null,
+    name: []const u8,
+
+    fn apply(op: RenameLayer, doc: *Document) !void {
+        const count = @as(u8, @intFromBool(op.point != null)) + @as(u8, @intFromBool(op.edge != null)) + @as(u8, @intFromBool(op.shape != null));
+        if (count != 1) return error.InvalidSelection;
+        const name = try anim.LayerName.init(op.name);
+        if (op.point) |id| {
+            const slot = doc.index(id) orelse return error.InvalidSelection;
+            const root = doc.objectRoots()[slot];
+            doc.anim.object_names[doc.index(root).?] = name;
+        } else if (op.edge) |edge| {
+            const track = doc.anim.data.bendTrack(edge) orelse return error.InvalidTrack;
+            track.label = name;
+        } else {
+            const track = doc.anim.data.weightTrack(op.shape.?) orelse return error.InvalidTrack;
+            track.label = name;
+        }
+    }
+};
+
 pub const Edit = union(enum) {
+    rename_layer: RenameLayer,
     add_point: struct { position: Vec3, size: Vec3 },
     update_point: struct { id: u32, position: ?Vec3 = null, size: ?Vec3 = null, negative: ?bool = null },
     delete_point: struct { id: u32 },
@@ -39,6 +64,7 @@ pub const Edit = union(enum) {
 
     fn apply(edit: Edit, doc: *Document) !void {
         switch (edit) {
+            .rename_layer => |op| try op.apply(doc),
             .add_point => |op| {
                 const id = try doc.add(op.position, op.size[1] / 2);
                 try doc.dimensions(id, op.size);
@@ -138,10 +164,34 @@ pub const Edit = union(enum) {
 /// explicit operation batches.
 pub fn animationOnly(operations: []const Edit) bool {
     for (operations) |op| switch (op) {
+        .rename_layer => {},
         .set_frame_rate, .set_loop, .set_export_range, .set_position_key, .remove_position_key, .set_animation_root, .set_bend_key, .remove_bend_key, .capture_shape, .delete_shape, .set_weight_key, .remove_weight_key => {},
         else => return false,
     };
     return true;
+}
+
+test "layer names follow object IDs across deletion and never create position keys" {
+    const a = std.testing.allocator;
+    var doc: Document = .{};
+    const first = try doc.add(.{ 0, 0, 0 }, 0.2);
+    const second = try doc.add(.{ 1, 0, 0 }, 0.2);
+    const name = "  Blue 🪼  ";
+    try (Edit{ .rename_layer = .{ .point = second, .name = name } }).apply(&doc);
+    try doc.delete(first);
+    _ = try doc.add(.{ 2, 0, 0 }, 0.2);
+    const bytes = try doc.encode(a);
+    defer a.free(bytes);
+    const reopened = try Document.decode(a, bytes);
+    try std.testing.expectEqualStrings("Blue 🪼", reopened.anim.object_names[0].text());
+    try std.testing.expectEqualStrings("", reopened.anim.object_names[1].text());
+    try std.testing.expectEqual(0, reopened.anim.data.track_count);
+    try std.testing.expectError(error.InvalidLayerName, (Edit{ .rename_layer = .{ .point = second, .name = "a" ** 65 } }).apply(&doc));
+    try std.testing.expectError(error.InvalidSelection, (Edit{ .rename_layer = .{ .point = second, .shape = 0, .name = name } }).apply(&doc));
+    try (Edit{ .rename_layer = .{ .point = second, .name = "" } }).apply(&doc);
+    const cleared = try doc.encode(a);
+    defer a.free(cleared);
+    try std.testing.expect(std.mem.indexOf(u8, cleared, "\"animation\"") == null);
 }
 
 test "animation edits vivify tracks and classify as animation-only" {

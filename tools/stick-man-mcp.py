@@ -106,6 +106,14 @@ class FrameRange(BaseModel):
     last: Frame
 
 
+class RenameLayer(Edit):
+    op: Literal["rename_layer"]
+    name: str = Field(description="Timeline label, up to 64 UTF-8 bytes. Empty restores the default.")
+    point: PointId | None = Field(default=None, description="Any point in the object to name")
+    edge: Endpoints | None = Field(default=None, description="Existing bend row")
+    shape: ShapeIndex | None = None
+
+
 class SetFrameRate(Edit):
     op: Literal["set_frame_rate"]
     fps: int = Field(strict=True, ge=1, le=240)
@@ -177,7 +185,7 @@ class RemoveWeightKey(Edit):
 
 Operation = Annotated[
     AddPoint | UpdatePoint | DeletePoint | Connect | SplitBranch | UpdateBranch
-    | Disconnect | SetObjectColor | SetSurface | SetFrameRate | SetLoop | SetExportRange
+    | Disconnect | SetObjectColor | SetSurface | RenameLayer | SetFrameRate | SetLoop | SetExportRange
     | SetPositionKey | RemovePositionKey | SetAnimationRoot | SetBendKey | RemoveBendKey
     | CaptureShape | DeleteShape | SetWeightKey | RemoveWeightKey,
     Field(discriminator="op"),
@@ -197,10 +205,13 @@ class SavedFile(BaseModel):
 class ModelResult(SavedFile):
     revision: Revision
     model: dict[str, Any]
+    file_path: str | None = None
+    dirty: bool | None = None
 
 
 class LiveModel(SavedFile):
     file_path: str | None = None
+    dirty: bool | None = None
     revision: Revision
     resource_uri: str
 
@@ -307,11 +318,18 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         if status == "conflict":
             raise ValueError(f"The live model changed to revision {result['revision']}. Inspect it again before editing.")
         if status in {"invalid", "busy"}:
-            raise ValueError(result["message"])
+            message = result["message"]
+            raise ValueError({
+                "UntitledProject": "Use save_project_as to give this project a filename.",
+                "UnsavedChanges": "Save the current project's unsaved changes before switching projects.",
+                "PathAlreadyExists": "That project already exists. Choose a new filename.",
+                "ProjectChangedOnDisk": "The file changed on disk. Save a copy with save_project_as.",
+            }.get(message, message))
         return result
 
     def live_model_result(path: str, result: dict) -> ModelResult:
-        return ModelResult(path=path, revision=result["revision"], model=json.loads(result["model"]))
+        return ModelResult(path=path, revision=result["revision"], model=json.loads(result["model"]),
+                           file_path=result.get("file_path"), dirty=result.get("dirty"))
 
     @server.tool()
     async def list_live_models() -> LiveModels:
@@ -327,7 +345,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
                 return None
             return LiveModel(
                 path=f"live:{session_id}", file_path=result.get("file_path"),
-                revision=result["revision"], resource_uri=f"stickman://live/{session_id}",
+                revision=result["revision"], resource_uri=f"stickman://live/{session_id}", dirty=result.get("dirty"),
             )
 
         candidates = [
@@ -426,11 +444,14 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         return data
 
     @contextmanager
-    def workspace_lock():
+    def workspace_lock(*, blocking: bool = True):
         # Lock the directory inode so separate server instances share the publication lock.
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError as error:
+                raise ValueError("Another project write is in progress. Try again.") from error
             yield
         finally:
             os.close(fd)
@@ -507,6 +528,41 @@ def create_server(root: Path, binary: Path) -> FastMCP:
             return live_model_result(path, await live_request(match[1]))
         return await asyncio.to_thread(inspect_file, path)
 
+    async def project_command(path: str, revision: str, action: str, file_path: str | None = None) -> ModelResult:
+        match = LIVE_PATH.fullmatch(path)
+        if not match:
+            raise ValueError("Use a live: ID returned by list_live_models.")
+        if file_path is not None:
+            target = workspace_path(file_path, PROJECT_SUFFIX)
+            if action == "open_project" and not target.is_file():
+                raise ValueError(f"Project file does not exist: {file_path}")
+            if action == "save_project_as" and os.path.lexists(root / file_path):
+                raise ValueError(f"File already exists: {file_path}")
+            file_path = str(target.relative_to(root))
+        result = await live_request(match[1], action, revision=revision, file_path=file_path)
+        return live_model_result(path, result)
+
+    @server.tool()
+    async def save_project(path: str, revision: Revision) -> ModelResult:
+        """Save a shared editor project to its current file and mark it clean."""
+        with workspace_lock(blocking=False):
+            return await project_command(path, revision, "save_project")
+
+    @server.tool()
+    async def save_project_as(path: str, revision: Revision, file_path: str) -> ModelResult:
+        """Save the shared project under a new workspace-relative .stick.json filename."""
+        return await project_command(path, revision, "save_project_as", file_path)
+
+    @server.tool()
+    async def new_project(path: str, revision: Revision) -> ModelResult:
+        """Start a blank untitled document in this live session. Save unsaved edits first."""
+        return await project_command(path, revision, "new_project")
+
+    @server.tool()
+    async def open_project(path: str, revision: Revision, file_path: str) -> ModelResult:
+        """Open a workspace-relative .stick.json in this live session. Save unsaved edits first."""
+        return await project_command(path, revision, "open_project", file_path)
+
     @server.tool()
     async def edit_model(path: str, revision: Revision, operations: Operations) -> ModelResult:
         """Apply one batch to a .stick.json file or shared live: model at its latest revision.
@@ -515,6 +571,7 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         model.next_id. Setting a point or branch negative enables Fused mode.
         Frames start at 1. Position keys translate the connected object relative to rest.
         Bend keys use XYZ radians. Shape indices start at 0. Playback stays in the editor.
+        For rename_layer specify exactly one of point, edge or shape.
         """
         if match := LIVE_PATH.fullmatch(path):
             result = await live_request(match[1], "edit", revision=revision, operations=native_operations(operations))

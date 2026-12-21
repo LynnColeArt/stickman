@@ -6,9 +6,10 @@ const view = @import("viewport.zig");
 pub fn main(init: std.process.Init) !void {
     const a = init.gpa;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len == 1) return ui.run(a, init.io);
+    if (args.len == 1) return ui.run(a, init.io, false);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--share-live")) return ui.run(a, init.io, true);
     if (std.mem.eql(u8, args[1], "--help")) {
-        std.debug.print("Stick Man\n  stick-man                 Open the native editor\n  stick-man --demo DIR      Write a demo project, GLB and preview\n  stick-man --carved-demo DIR  Write an elliptical form with a subtractive branch\n  stick-man --colored-demo DIR  Write two colored objects and a cutter\n  stick-man --anim-demo DIR Write walk, swim and sway demos with previews\n  stick-man --export PROJECT GLB\n  stick-man --render PROJECT PNG\n  stick-man --mesh PROJECT JSON\n  stick-man --ui-smoke DIR  Exercise native editor and capture its window\n", .{});
+        std.debug.print("Stick Man\n  stick-man                 Open the native editor\n  stick-man --share-live    Open the editor with live MCP sharing enabled\n  stick-man --demo DIR      Write a demo project, GLB and preview\n  stick-man --carved-demo DIR  Write an elliptical form with a subtractive branch\n  stick-man --colored-demo DIR  Write two colored objects and a cutter\n  stick-man --anim-demo DIR Write walk, swim and sway demos with previews\n  stick-man --export PROJECT GLB\n  stick-man --render PROJECT PNG\n  stick-man --mesh PROJECT JSON\n  stick-man --ui-smoke DIR  Exercise native editor and capture its window\n", .{});
         return;
     }
     if (args.len == 3 and std.mem.eql(u8, args[1], "--anim-demo")) {

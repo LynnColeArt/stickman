@@ -18,6 +18,7 @@
 #inspector scale trough { min-height: 4px; }
 #inspector scale slider { min-width: 13px; min-height: 13px; margin: -5px; }
 #status-bar { font-size: 12px; padding: 7px 14px; border-top: 1px solid alpha(@theme_fg_color, .14); }
+#layer-name { font-size: 12px; min-height: 20px; padding: 0 6px; border-radius: 3px; }
 
 #editor.night #command-bar, #editor.night #status-bar { background-color: #202930; color: #e4edf1; border-color: #37434c; }
 #editor.night #inspector { background-color: #222c33; border-color: #37434c; }

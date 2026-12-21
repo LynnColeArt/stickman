@@ -136,7 +136,7 @@ needed for those tests.
   next instant wraps to `loop.first` — authors key matching endpoint poses;
   the panel's loop handles make the seam visible.
 - Value-copyable capacities (they ride whole-document history snapshots):
-  at most 16 tracks, 128 keys per track, 8 shapes, 48-byte shape names.
+  at most 64 tracks, 128 keys per track, 8 shapes, 48-byte shape names.
 
 ## 8. Shapes (blendshapes at the control level)
 
@@ -343,6 +343,41 @@ radians. Weight keys take a zero-based shape index and a weight from 0 to 1.
 All three support setting and removing keys. The same operations work on
 saved projects. Use `set_loop` for playback and `set_export_range` for export.
 Both ranges include the first and last frames.
+
+Use `rename_layer` in an edit batch with exactly one target. For example,
+the following operations label an object, a bend track and a shape-weight
+track. An empty name restores the default label.
+
+```json
+[
+  {"op":"rename_layer","point":1,"name":"Bell"},
+  {"op":"rename_layer","edge":[20,21],"name":"Left tentacle"},
+  {"op":"rename_layer","shape":1,"name":"Wink"}
+]
+```
+
+Object names live in `animation.object_names` under the oldest point ID of
+each object. Bend and weight tracks store their own optional `label`.
+The underlying shape name stays available to animation and export.
+
+### Live projects
+
+Use **File → Share Live with MCP** or start the editor with `--share-live`.
+Each command takes the `live:` path and the latest `revision`. It returns
+the same session ID, an updated revision, the model, its workspace-relative
+`file_path` when saved, and a `dirty` flag for unsaved work.
+
+| Tool | Behavior |
+| --- | --- |
+| `save_project_as` | Write a new `.stick.json` at `file_path` and make it the current file. |
+| `save_project` | Save the current file. If it changed on disk, save a copy with a new name. |
+| `new_project` | Start a blank untitled project in the shared window. |
+| `open_project` | Load an existing project from `file_path` in the shared window. |
+
+Save changes before switching projects. Use paths inside the MCP workspace
+with existing parent directories. MCP project switches reset history and the
+playhead while keeping the live connection. Using New or Open from the File
+menu ends document sharing.
 
 ## 15. Tests (`zig build test`)
 
