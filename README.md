@@ -18,21 +18,6 @@ These models were built, colored, and rendered through the MCP server. Click a p
 | [![Jade teapot with gold inlay beside a steaming cup](assets/gallery/kettle-for-two.png)](assets/gallery/kettle-for-two.png) | [![A twisting bonsai with green foliage and peach blossoms under an amber moon](assets/gallery/midnight-bonsai.png)](assets/gallery/midnight-bonsai.png) | [![Retro cream and red rocket with a golden flame among stars](assets/gallery/pocket-rocket.png)](assets/gallery/pocket-rocket.png) |
 | [Editable model](examples/gallery/kettle-for-two.stick.json) | [Editable model](examples/gallery/midnight-bonsai.stick.json) | [Editable model](examples/gallery/pocket-rocket.stick.json) |
 
-## Animation gallery
-
-Stick Man adds a timeline over generated figures: bones are derived from the
-edge graph, skin weights fall out of branch proximity, and keyed bend tracks and
-shape morphs play live in the editor. Every model here was authored by code and
-exported with its animation. The prototype GLBs are not yet conformant to
-glTF 2.0; external playback is pending the [animation studio release gate](docs/animation-studio.md#phase-2--correct-animated-glb-interchange-release-blocker).
-Regenerate everything with `stick-man --anim-demo DIR`.
-
-| Walking Stickman | Swimming Fish | Swaying Tree |
-| :---: | :---: | :---: |
-| [![A stick figure mid-stride with swung arms and open legs](assets/gallery/stickman-walking.png)](assets/gallery/stickman-walking.png) | [![A fish with a raised dorsal fin at mid-wave](assets/gallery/fish-swimming.png)](assets/gallery/fish-swimming.png) | [![A young tree bending in the wind](assets/gallery/tree-swaying.png)](assets/gallery/tree-swaying.png) |
-| [Editable model](examples/gallery/stickman-walking.stick.json) | [Editable model](examples/gallery/fish-swimming.stick.json) | [Editable model](examples/gallery/tree-swaying.stick.json) |
-| [Prototype GLB](examples/gallery/stickman-walking.glb) | [Prototype GLB](examples/gallery/fish-swimming.glb) | [Prototype GLB](examples/gallery/tree-swaying.glb) |
-
 ## Run on Linux
 
 ### Ubuntu 24.04 LTS (amd64)
