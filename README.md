@@ -82,7 +82,7 @@ zig build -Doptimize=ReleaseSafe
 
 ## Run on macOS
 
-Stick Man requires an Apple silicon Mac running macOS 26 Tahoe or later. The File, Edit, and View menus are in the macOS menu bar. Use Command in place of Ctrl for the File and Edit shortcuts below.
+Stick Man requires an Apple silicon Mac running macOS 26 Tahoe or later. The File, Edit, View, and Help menus are in the macOS menu bar. Use Command in place of Ctrl for the File and Edit shortcuts below.
 
 ### Apple silicon ZIP
 

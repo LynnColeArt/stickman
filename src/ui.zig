@@ -29,6 +29,7 @@ pub const App = struct {
     sliders: [std.enums.values(Property).len]Slider = undefined,
     inspector: ?*c.GtkWidget = null,
     night_mode: ?*c.GtkWidget = null,
+    night: bool = true,
     split_button: ?*c.GtkWidget = null,
     structure_actions: ?*c.GtkWidget = null,
     point_actions: ?*c.GtkWidget = null,
@@ -1780,6 +1781,8 @@ fn nightPreference() bool {
     return !std.mem.eql(u8, bytes, "off\n");
 }
 fn applyNightMode(active: bool) void {
+    app.night = active;
+    if (app.panel) |panel| c.gtk_widget_queue_draw(panel.strip);
     if (active) style(app.window, "night") else c.gtk_style_context_remove_class(c.gtk_widget_get_style_context(app.window), "night");
     // Some desktop themes silently ignore the variant preference. Adwaita ships both variants with GTK.
     c.g_object_set(c.gtk_settings_get_default(), "gtk-theme-name", @as([*:0]const u8, "Adwaita"), @as([*:0]const u8, "gtk-application-prefer-dark-theme"), @as(c_int, @intFromBool(active)), @as(?*anyopaque, null));
@@ -1825,6 +1828,66 @@ fn macCheck(menu: ?*c.GMenu, title: [*:0]const u8, comptime name: [:0]const u8, 
 fn macQuit(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     c.gtk_window_close(app.window);
 }
+const official_website = "https://stickman.kinetic.actor/";
+const help_actions = .{
+    .{ "About Stickman", "about-stickman", &aboutClicked },
+    .{ "Open source disclosure", "open-source-disclosure", &sourceDisclosureClicked },
+    .{ "Learn more about Stickman", "learn-stickman", &learnMoreClicked },
+};
+
+const source_disclosure =
+    \\<b>Stick Man projects</b>
+    \\<a href="https://github.com/LynnColeArt/stickman">Stick Man</a> and <a href="https://github.com/LynnColeArt/scoundrill-geometry">Scoundrill Geometry</a> (MIT)
+    \\
+    \\<b>Desktop editor</b>
+    \\<a href="https://github.com/ziglang/zig">Zig standard library</a> (MIT)
+    \\<a href="https://gitlab.gnome.org/GNOME/gtk">GTK 3</a>, <a href="https://gitlab.gnome.org/GNOME/glib">GLib</a>, <a href="https://gitlab.gnome.org/GNOME/pango">Pango</a>, <a href="https://gitlab.gnome.org/GNOME/gdk-pixbuf">GdkPixbuf</a>, and <a href="https://gitlab.gnome.org/GNOME/at-spi2-core">ATK</a>
+    \\<a href="https://gitlab.freedesktop.org/cairo/cairo">Cairo</a> and <a href="https://github.com/facebook/zstd">Zstandard</a>
+    \\
+    \\<b>Additional desktop runtime components</b>
+    \\<a href="https://gitlab.gnome.org/GNOME/librsvg">librsvg</a> and <a href="https://gitlab.freedesktop.org/xdg/shared-mime-info">Shared MIME-info</a>
+    \\
+    \\<b>Optional local MCP server</b>
+    \\<a href="https://github.com/python/cpython">Python</a>, <a href="https://github.com/astral-sh/uv">uv</a>, <a href="https://github.com/modelcontextprotocol/python-sdk">MCP Python SDK</a>, <a href="https://github.com/agronholm/anyio">AnyIO</a>, and <a href="https://github.com/pydantic/pydantic">Pydantic</a>
+    \\
+    \\The source and distribution packages include license notices for bundled code.
+;
+
+fn runHelpDialog(dialog: ?*c.GtkWidget) void {
+    const was_in_dialog = app.file_dialog;
+    app.file_dialog = true;
+    defer app.file_dialog = was_in_dialog;
+    defer c.gtk_widget_destroy(dialog);
+    _ = c.gtk_dialog_run(@ptrCast(dialog));
+}
+
+fn aboutClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    const dialog = c.gtk_message_dialog_new(@ptrCast(app.window), c.GTK_DIALOG_MODAL, c.GTK_MESSAGE_INFO, c.GTK_BUTTONS_CLOSE, "%s", @as([*:0]const u8, "About Stickman"));
+    c.gtk_window_set_title(@ptrCast(dialog), "About Stickman");
+    c.gtk_message_dialog_format_secondary_text(@ptrCast(dialog), "%s", @as([*:0]const u8, "Stick Man is an open-source 3D modeler and animation editor written by Lynn Cole and distributed by Kinetic Actor. Build figures from points and branches, animate them on the timeline, and export animated GLB files for tools like Blender."));
+    runHelpDialog(dialog);
+}
+
+fn sourceDisclosureClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    const dialog = c.gtk_message_dialog_new(@ptrCast(app.window), c.GTK_DIALOG_MODAL, c.GTK_MESSAGE_INFO, c.GTK_BUTTONS_CLOSE, "%s", @as([*:0]const u8, "Open source disclosure"));
+    c.gtk_window_set_title(@ptrCast(dialog), "Open source disclosure");
+    const scroller = c.gtk_scrolled_window_new(null, null);
+    c.gtk_scrolled_window_set_policy(scroller, c.GTK_POLICY_NEVER, c.GTK_POLICY_AUTOMATIC);
+    c.gtk_widget_set_size_request(scroller, 435, 330);
+    const links = label("");
+    c.gtk_label_set_markup(@ptrCast(links), source_disclosure);
+    c.gtk_label_set_line_wrap(@ptrCast(links), 1);
+    c.gtk_container_add(scroller, links);
+    pack(c.gtk_message_dialog_get_message_area(@ptrCast(dialog)), scroller, true);
+    c.gtk_widget_show_all(scroller);
+    runHelpDialog(dialog);
+}
+
+fn learnMoreClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    if (c.gtk_show_uri_on_window(@ptrCast(app.window), official_website, 0, null) == 0)
+        status("Could not open the Stick Man website.");
+}
+
 fn createMacMenus(night: bool) void {
     const menus = c.g_menu_new();
     defer c.g_object_unref(menus);
@@ -1855,11 +1918,11 @@ fn createMacMenus(night: bool) void {
     _ = macCheck(view, "Show control structure", "guides", app.guides, setGuides);
     _ = macAction(view, "Frame figure", "frame", &resetCamera, &.{null});
     c.g_menu_append_submenu(menus, "View", view);
-    const animation = c.g_menu_new();
-    defer c.g_object_unref(animation);
-    _ = macAction(animation, "Play / Pause", "play-animation", &togglePlayClicked, &.{ "<Primary>p", null });
-    _ = macAction(animation, "Stop", "stop-animation", &resetPlaybackClicked, &.{null});
-    c.g_menu_append_submenu(menus, "Animation", animation);
+    _ = macAction(null, "", "play-animation", &togglePlayClicked, &.{ "<Primary>p", null });
+    const help = c.g_menu_new();
+    defer c.g_object_unref(help);
+    inline for (help_actions) |action| _ = macAction(help, action[0], action[1], action[2], &.{null});
+    c.g_menu_append_submenu(menus, "Help", help);
     _ = macAction(null, "", "quit", &macQuit, &.{ "<Primary>q", null });
     c.gtk_application_set_menubar(app.application, menus);
 }
@@ -1892,9 +1955,8 @@ fn createWindowMenus(bar: ?*c.GtkWidget, night: bool) void {
     app.night_mode = checkMenu(view, "Night mode", night, &nightChanged);
     _ = checkMenu(view, "Show control structure", true, &guidesChanged);
     _ = menuAction(view, "_Frame figure", &resetCamera);
-    const animation = submenu(menus, "_Animation");
-    shortcut(menuAction(animation, "_Play / Pause", &togglePlayClicked), group, 'p', false);
-    _ = menuAction(animation, "Sto_p", &resetPlaybackClicked);
+    const help = submenu(menus, "_Help");
+    inline for (help_actions) |action| _ = menuAction(help, action[0], action[2]);
 }
 fn createCommands(root: ?*c.GtkWidget, night: bool) void {
     const bar = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 8);
@@ -2075,6 +2137,12 @@ fn create(window: ?*c.GtkWidget) void {
     branchInspector();
     surfaceInspector();
     anim_ui.createPanel(root);
+    if (!is_macos) {
+        const transport_keys = c.gtk_accel_group_new();
+        defer c.g_object_unref(transport_keys);
+        c.gtk_window_add_accel_group(app.window, transport_keys);
+        c.gtk_widget_add_accelerator(app.panel.?.play_button, "clicked", transport_keys, 'p', c.GDK_CONTROL_MASK, 0);
+    }
     app.status = label("Extend the point to start a figure, or create an isolated point");
     c.gtk_widget_set_name(app.status, "status-bar");
     pack(root, app.status, false);
@@ -2308,7 +2376,7 @@ noinline fn smokeControls() !void {
     } else {
         c.gtk_check_menu_item_set_active(app.night_mode, @intFromBool(!night));
     }
-    if (nightPreference() == night) return error.NightPreferenceNotSaved;
+    if (nightPreference() == night or app.night == night) return error.NightPreferenceNotSaved;
     if (is_macos) {
         if (night) c.g_action_group_activate_action(app.application, "night-mode", null);
     } else {

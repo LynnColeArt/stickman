@@ -153,15 +153,73 @@ pub const Track = struct {
     selected: bool = true,
 };
 
+const RGB = [3]f64;
+
+fn ink(cr: ?*c.cairo_t, color: RGB) void {
+    c.cairo_set_source_rgb(cr, color[0], color[1], color[2]);
+}
+
+pub const Palette = struct {
+    background: RGB,
+    selected_track: RGB,
+    text: RGB,
+    track_cell: RGB,
+    major_cell: RGB,
+    active_cell: RGB,
+    tick: RGB,
+    range_label: RGB,
+    range_line: RGB,
+    range_handle: RGB,
+    key: RGB,
+    selected_key: RGB,
+    amplitude: RGB,
+    playhead: RGB,
+
+    pub const night: Palette = .{
+        .background = .{ 0.13, 0.14, 0.16 },
+        .selected_track = .{ 0.20, 0.24, 0.29 },
+        .text = .{ 0.87, 0.89, 0.92 },
+        .track_cell = .{ 0.29, 0.32, 0.36 },
+        .major_cell = .{ 0.33, 0.36, 0.41 },
+        .active_cell = .{ 0.46, 0.66, 0.80 },
+        .tick = .{ 0.58, 0.61, 0.66 },
+        .range_label = .{ 0.94, 0.68, 0.42 },
+        .range_line = .{ 0.96, 0.48, 0.15 },
+        .range_handle = .{ 1, 0.64, 0.27 },
+        .key = .{ 1, 0.72, 0.24 },
+        .selected_key = .{ 1, 0.94, 0.68 },
+        .amplitude = .{ 0.33, 0.91, 0.77 },
+        .playhead = .{ 0.99, 0.31, 0.32 },
+    };
+
+    pub const day: Palette = .{
+        .background = .{ 0.95, 0.96, 0.97 },
+        .selected_track = .{ 0.78, 0.88, 0.87 },
+        .text = .{ 0.16, 0.21, 0.26 },
+        .track_cell = .{ 0.85, 0.88, 0.91 },
+        .major_cell = .{ 0.79, 0.84, 0.88 },
+        .active_cell = .{ 0.53, 0.72, 0.84 },
+        .tick = .{ 0.40, 0.46, 0.52 },
+        .range_label = .{ 0.51, 0.25, 0.08 },
+        .range_line = .{ 0.76, 0.32, 0.07 },
+        .range_handle = .{ 0.66, 0.27, 0.04 },
+        .key = .{ 0.60, 0.36, 0.03 },
+        .selected_key = .{ 0.40, 0.23, 0.02 },
+        .amplitude = .{ 0.13, 0.43, 0.37 },
+        .playhead = .{ 0.79, 0.18, 0.22 },
+    };
+};
+
 pub const Painter = struct {
     cr: ?*c.cairo_t,
     grid: Grid,
     height: f64,
+    palette: Palette,
 
-    pub fn begin(cr: ?*c.cairo_t, grid: Grid, tracks: []const Track, range: Range) Painter {
+    pub fn begin(cr: ?*c.cairo_t, grid: Grid, tracks: []const Track, range: Range, palette: Palette) Painter {
         c.cairo_save(cr);
-        const painter = Painter{ .cr = cr, .grid = grid, .height = asFloat(trackHeight(tracks.len)) };
-        rect(cr, 0, 0, asFloat(grid.width), painter.height + range_height, .{ 0.13, 0.14, 0.16 });
+        const painter = Painter{ .cr = cr, .grid = grid, .height = asFloat(trackHeight(tracks.len)), .palette = palette };
+        rect(cr, 0, 0, asFloat(grid.width), painter.height + range_height, palette.background);
         const layout = c.pango_cairo_create_layout(cr);
         defer c.g_object_unref(layout);
         const font = c.pango_font_description_from_string("Sans 12px");
@@ -171,8 +229,8 @@ pub const Painter = struct {
         c.pango_layout_set_ellipsize(layout, c.PANGO_ELLIPSIZE_END);
         for (tracks, 0..) |track, i| {
             const y = ruler_height + row_height * asFloat(i);
-            if (track.selected) rect(cr, 0, y, gutter, row_height, .{ 0.20, 0.24, 0.29 });
-            c.cairo_set_source_rgb(cr, 0.85, 0.88, 0.92);
+            if (track.selected) rect(cr, 0, y, gutter, row_height, palette.selected_track);
+            ink(cr, palette.text);
             c.cairo_move_to(cr, 8, y + 5);
             c.pango_layout_set_text(layout, track.label.ptr, -1);
             c.pango_cairo_show_layout(cr, layout);
@@ -185,13 +243,13 @@ pub const Painter = struct {
             const x = grid.left(frame);
             for (tracks, 0..) |track, i| {
                 const active = if (track.span) |span| frame >= span.first and frame <= span.last else false;
-                rect(cr, x, ruler_height + 1 + row_height * asFloat(i), cell - 1, 23, if (active) .{ 0.46, 0.66, 0.80 } else if (frame % 5 == 0) .{ 0.33, 0.36, 0.41 } else .{ 0.29, 0.32, 0.36 });
+                rect(cr, x, ruler_height + 1 + row_height * asFloat(i), cell - 1, 23, if (active) palette.active_cell else if (frame % 5 == 0) palette.major_cell else palette.track_cell);
             }
             const major = frame == 1 or frame % 5 == 0;
-            rect(cr, x + 5, if (major) 18 else 22, 1, if (major) 7 else 3, .{ 0.58, 0.61, 0.66 });
+            rect(cr, x + 5, if (major) 18 else 22, 1, if (major) 7 else 3, palette.tick);
             if (major) {
                 var buf: [16]u8 = undefined;
-                c.cairo_set_source_rgb(cr, 0.87, 0.89, 0.92);
+                ink(cr, palette.text);
                 c.cairo_set_font_size(cr, 11);
                 c.cairo_move_to(cr, x + 2, 14);
                 c.cairo_show_text(cr, std.fmt.bufPrintZ(&buf, "{d}", .{frame}) catch unreachable);
@@ -205,13 +263,13 @@ pub const Painter = struct {
         const y = painter.height;
         const edges = painter.grid.edges(range);
         var buf: [32]u8 = undefined;
-        c.cairo_set_source_rgb(cr, 0.94, 0.68, 0.42);
+        ink(cr, painter.palette.range_label);
         c.cairo_set_font_size(cr, 10);
         c.cairo_move_to(cr, 9, y + 12);
         c.cairo_show_text(cr, std.fmt.bufPrintZ(&buf, "{d} – {d}", .{ range.first, range.last }) catch unreachable);
-        rect(cr, edges[0], y + 10, edges[1] - edges[0], 3, .{ 0.96, 0.48, 0.15 });
+        rect(cr, edges[0], y + 10, edges[1] - edges[0], 3, painter.palette.range_line);
         for (edges, [_]f64{ 1, -1 }) |x, dir| {
-            c.cairo_set_source_rgb(cr, 1, 0.64, 0.27);
+            ink(cr, painter.palette.range_handle);
             c.cairo_move_to(cr, x, y + 1);
             c.cairo_line_to(cr, x + dir * 7, y + 5);
             c.cairo_line_to(cr, x + dir * 2, y + 9);
@@ -227,7 +285,7 @@ pub const Painter = struct {
         if (frame < painter.grid.first or frame > painter.grid.visibleEnd()) return;
         const x = painter.grid.left(frame) + cell / 2;
         const y = ruler_height + 14 + asFloat(row) * row_height;
-        c.cairo_set_source_rgb(cr, 1, if (selected) 0.94 else 0.72, if (selected) 0.68 else 0.24);
+        ink(cr, if (selected) painter.palette.selected_key else painter.palette.key);
         const size: f64 = if (selected) 5.5 else 4.5;
         c.cairo_move_to(cr, x, y - size);
         c.cairo_line_to(cr, x + size, y);
@@ -241,7 +299,7 @@ pub const Painter = struct {
         const top = ruler_height + 13 + asFloat(row) * row_height;
         const x = painter.grid.left(frame) + 1 + asFloat(part) * 2;
         const height = @max(0.5, 10 * std.math.clamp(peak, 0, 1));
-        rect(painter.cr, x, top - height, 1.5, 2 * height, .{ 0.33, 0.91, 0.77 });
+        rect(painter.cr, x, top - height, 1.5, 2 * height, painter.palette.amplitude);
     }
 
     pub fn finish(painter: Painter, selected: u32) void {
@@ -249,7 +307,7 @@ pub const Painter = struct {
         defer c.cairo_restore(cr);
         if (selected < painter.grid.first or selected > painter.grid.visibleEnd()) return;
         const x = painter.grid.left(selected);
-        rect(cr, x + 5, 17, 2, painter.height - 17, .{ 0.99, 0.31, 0.32 });
+        rect(cr, x + 5, 17, 2, painter.height - 17, painter.palette.playhead);
         c.cairo_move_to(cr, x, 0);
         c.cairo_line_to(cr, x + cell, 0);
         c.cairo_line_to(cr, x + cell, 14);

@@ -552,7 +552,8 @@ fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.g
     }
     const range = currentRange();
     const preview = if (panel.drag) |drag| drag.range(grid, range) else range;
-    const painter = timeline.Painter.begin(cr, grid, &lines, preview);
+    const palette = if (ui.app.night) timeline.Palette.night else timeline.Palette.day;
+    const painter = timeline.Painter.begin(cr, grid, &lines, preview, palette);
     for (visible, 0..) |row, i| {
         if (row.group) |id| {
             for (data.scene.keys[0..data.scene.key_count]) |k| {

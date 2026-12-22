@@ -55,7 +55,7 @@ Built from commit $commit. Requires macOS 26 Tahoe or later.
 Install the runtime dependencies with Homebrew:
     brew install gtk+3 librsvg shared-mime-info zstd
 
-Open Stick Man.app. File, Edit, and View are in the macOS menu bar.
+Open Stick Man.app. File, Edit, View, and Help are in the macOS menu bar.
 Try File > Open and choose examples/gallery/luna-moth.stick.json.
 
 You can run ./stick-man for command-line rendering and GLB export.
