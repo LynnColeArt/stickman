@@ -65,6 +65,8 @@ const compass_faces = [6]CompassFace{
     .{ .normal = .{ 0, 0, -1 }, .up = .{ 0, 1, 0 }, .tint = .{ 0.45, 0.69, 0.98 } },
 };
 
+const compass_corners = [_][2]f32{ .{ -1, -1 }, .{ 1, -1 }, .{ 1, 1 }, .{ -1, 1 } };
+
 const Compass = struct {
     cr: ?*c.cairo_t,
     right: V,
@@ -72,6 +74,18 @@ const Compass = struct {
     x: f64,
     y: f64,
     half: f32,
+
+    fn init(cr: ?*c.cairo_t, camera: Camera, width: f64, height: f64) ?Compass {
+        if (@min(width, height) < 96) return null;
+        return .{
+            .cr = cr,
+            .right = camera.right(),
+            .down = s.scale(camera.up(), -1),
+            .x = width - 55,
+            .y = 55,
+            .half = 22,
+        };
+    }
 
     fn project(self: Compass, world: V) [2]f64 {
         return .{
@@ -90,7 +104,7 @@ const Compass = struct {
 
     fn face(self: Compass, item: CompassFace, index: usize, facing: f32) void {
         const across = s.cross(item.up, item.normal);
-        self.path(item.normal, across, item.up, &.{ .{ -1, -1 }, .{ 1, -1 }, .{ 1, 1 }, .{ -1, 1 } });
+        self.path(item.normal, across, item.up, &compass_corners);
         c.cairo_close_path(self.cr);
         const shade: f64 = 0.25 + 0.25 * facing;
         const tint = item.tint;
@@ -124,27 +138,71 @@ const Compass = struct {
 };
 
 pub fn drawCompass(cr: ?*c.cairo_t, camera: Camera, width: f64, height: f64) void {
-    if (@min(width, height) < 96) return;
-    const compass: Compass = .{
-        .cr = cr,
-        .right = camera.right(),
-        .down = s.scale(camera.up(), -1),
-        .x = width - 55,
-        .y = 55,
-        .half = 22,
-    };
+    const compass = Compass.init(cr, camera, width, height) orelse return;
     c.cairo_save(cr);
     defer c.cairo_restore(cr);
-    c.cairo_arc(cr, compass.x, compass.y, 42, 0, 2 * std.math.pi);
-    c.cairo_set_source_rgba(cr, 0.045, 0.059, 0.075, 0.86);
-    c.cairo_fill_preserve(cr);
-    c.cairo_set_source_rgba(cr, 0.31, 0.39, 0.47, 0.55);
-    c.cairo_set_line_width(cr, 1);
-    c.cairo_stroke(cr);
     const toward = s.cross(compass.down, compass.right);
     for (compass_faces, 0..) |face, index| {
         const facing = s.dot(face.normal, toward);
         if (facing > 0.001) compass.face(face, index, facing);
+    }
+}
+
+/// Hit-test the same projected faces used for drawing, in reverse draw order
+/// so a click exactly along a shared edge picks the face drawn last.
+pub fn snapCompass(camera: Camera, width: f64, height: f64, x: f64, y: f64) ?Camera {
+    const compass = Compass.init(null, camera, width, height) orelse return null;
+    if (@abs(x - compass.x) > 42 or @abs(y - compass.y) > 42) return null;
+    const toward = s.cross(compass.down, compass.right);
+    var index = compass_faces.len;
+    while (index > 0) {
+        index -= 1;
+        const face = compass_faces[index];
+        if (s.dot(face.normal, toward) <= 0.001) continue;
+        const across = s.cross(face.up, face.normal);
+        var corners: [4][2]f64 = undefined;
+        for (compass_corners, &corners) |local, *screen| {
+            screen.* = compass.project(s.add(face.normal, s.add(s.scale(across, local[0]), s.scale(face.up, local[1]))));
+        }
+        for (corners, 0..) |first, i| {
+            const next = corners[(i + 1) % corners.len];
+            const side = (next[0] - first[0]) * (y - first[1]) - (next[1] - first[1]) * (x - first[0]);
+            // Facing polygons wind clockwise because screen Y points down.
+            if (side > 0) break;
+        } else {
+            var snapped = camera;
+            const quarter_turn = std.math.pi / 2.0;
+            snapped.yaw = switch (index) {
+                0 => quarter_turn,
+                1 => -quarter_turn,
+                5 => std.math.pi,
+                else => 0,
+            };
+            snapped.pitch = switch (index) {
+                2 => quarter_turn,
+                3 => -quarter_turn,
+                else => 0,
+            };
+            return snapped;
+        }
+    }
+    return null;
+}
+
+test "compass snaps all six faces while preserving the camera center and zoom" {
+    const orientations = [_][2]f32{
+        .{ 1, 0.5 },  .{ -1, 0.5 }, .{ 1, 0.5 },
+        .{ 1, -0.5 }, .{ 1, 0.5 },  .{ 2.4, 0.5 },
+    };
+    for (compass_faces, orientations) |face, angles| {
+        const original: Camera = .{ .yaw = angles[0], .pitch = angles[1], .target = .{ 2, 3, 4 }, .zoom = 2 };
+        const compass = Compass.init(null, original, 640, 480).?;
+        const center = compass.project(face.normal);
+        const snapped = snapCompass(original, 640, 480, center[0], center[1]).?;
+        try std.testing.expectApproxEqAbs(@as(f32, 1), s.dot(face.normal, snapped.toward()), 0.0001);
+        try std.testing.expectEqual(original.target, snapped.target);
+        try std.testing.expectEqual(original.zoom, snapped.zoom);
+        try std.testing.expect(snapCompass(original, 640, 480, 0, 0) == null);
     }
 }
 

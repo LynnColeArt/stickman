@@ -1110,6 +1110,11 @@ fn press(_: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.
     if (e.button != 1) return 0;
     const w: f32 = @floatFromInt(c.gtk_widget_get_allocated_width(app.area));
     const h: f32 = @floatFromInt(c.gtk_widget_get_allocated_height(app.area));
+    if (viewport.snapCompass(app.camera, w, h, e.x, e.y)) |camera| {
+        app.camera = camera;
+        c.gtk_widget_queue_draw(app.area);
+        return 1;
+    }
     const whole_object = e.state & c.GDK_SHIFT_MASK != 0;
     if (app.guides and !whole_object and !poseEditing()) if (app.selected) |id| {
         const point = app.doc.points[app.doc.index(id).?];
@@ -2407,6 +2412,7 @@ noinline fn smokeControls() !void {
     defer navigation_doc.deinit();
     const navigation_selection = app.selected;
     const navigation_undo_count = app.history.undo_count;
+    try compassClickSmoke();
     const start_camera = app.camera;
     event.button = 1;
     event.x = 20;
@@ -2473,6 +2479,23 @@ noinline fn loadPlaybackFixture(project: []const u8) !void {
     try loadAt(project);
     try waitSurface();
 }
+fn compassClickSmoke() !void {
+    const original = app.camera;
+    defer app.camera = original;
+    app.camera.yaw = 0;
+    app.camera.pitch = std.math.pi / 4.0;
+    const width = c.gtk_widget_get_allocated_width(app.area);
+    const selected = app.selected;
+    const history = app.history.undo_count;
+    var click = std.mem.zeroes(c.GdkEventButton);
+    click.button = 1;
+    click.x = @as(f64, @floatFromInt(width)) - 55;
+    click.y = 40;
+    _ = press(app.area, &click, null);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), app.camera.toward()[1], 0.0001);
+    if (app.drag != .none or app.selected != selected or app.history.undo_count != history) return error.CompassChangedEditorState;
+}
+
 /// Drive the transport synchronously because GTK timers cannot fire inside the smoke callback.
 noinline fn playbackSmoke() !void {
     if (app.panel == null) return error.AnimPanelMissing;
