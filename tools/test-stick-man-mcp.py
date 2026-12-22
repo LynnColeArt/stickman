@@ -36,7 +36,7 @@ async def check(workspace: Path) -> None:
         assert initialized.capabilities.resources.subscribe
         assert {tool.name for tool in (await client.list_tools()).tools} == {
             "create_model", "inspect_model", "edit_model", "render_preview", "export_glb",
-            "list_live_models", "wait_for_model_change",
+            "list_live_models", "wait_for_model_change", "set_viewport",
             "save_project", "save_project_as", "new_project", "open_project",
         }
 
@@ -103,6 +103,13 @@ async def check(workspace: Path) -> None:
         assert image.mimeType == "image/png" and base64.b64decode(image.data) == png
         assert png.startswith(b"\x89PNG\r\n\x1a\n")
         assert struct.unpack_from(">II", png, 16) == (1200, 900)
+        await call("render_preview", path=path, output="right.png", view={"yaw": 90, "pitch": 0, "fit": True})
+        await call("render_preview", path=path, output="guides.png", guides=True)
+        assert (workspace / "right.png").read_bytes() != png
+        assert (workspace / "guides.png").read_bytes() != png
+        await call("render_preview", "validation error", path=path, output="invalid.png", view={"pitch": 91})
+        assert not (workspace / "invalid.png").exists()
+        await call("set_viewport", "live: ID", path=path, revision=original_revision, view={"yaw": 90})
         await call("export_glb", path=path, output="model.glb")
         glb = (workspace / "model.glb").read_bytes()
         assert struct.unpack_from("<4sII", glb) == (b"glTF", 2, len(glb))
@@ -128,7 +135,9 @@ async def check(workspace: Path) -> None:
         assert saved["points"][0]["color"] == [0.25, 0.5, 0.75]
         reopened = (await call("inspect_model", path=animated.name)).structuredContent
         assert reopened == updated
+        await call("render_preview", path=animated.name, output="posed.png", frame=10)
         await call("render_preview", path=animated.name, output="animated.png")
+        assert (workspace / "animated.png").read_bytes() != (workspace / "posed.png").read_bytes()
         assert (workspace / "animated.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         await call("export_glb", path=animated.name, output="animated.glb")
         glb = (workspace / "animated.glb").read_bytes()

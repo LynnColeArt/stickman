@@ -26,6 +26,64 @@ pub const Camera = struct {
         const f = self.factor(w, h);
         return .{ w * 0.5 + s.dot(q, self.right()) * f, h * 0.5 - s.dot(q, self.up()) * f, s.dot(q, self.toward()) };
     }
+    pub fn fit(self: *Camera, doc: *const core.document.Document, width: f32, height: f32) void {
+        self.zoom = 1;
+        if (doc.point_count > 0) {
+            var low: [3]f32 = .{ 1000, 1000, 1000 };
+            var high: [3]f32 = .{ -1000, -1000, -1000 };
+            for (doc.pointSlice()) |p| for (0..3) |k| {
+                low[k] = @min(low[k], p.position[k] - p.size()[k] / 2);
+                high[k] = @max(high[k], p.position[k] + p.size()[k] / 2);
+            };
+            self.target = core.surface.scale(core.surface.add(low, high), 0.5);
+            var extent_x: f32 = 0;
+            var extent_y: f32 = 0;
+            for (doc.pointSlice()) |p| {
+                const q = core.surface.sub(p.position, self.target);
+                const r = @max(p.radius, @max(p.size()[0], p.size()[2]) / 2);
+                extent_x = @max(extent_x, @abs(core.surface.dot(q, self.right())) + r);
+                extent_y = @max(extent_y, @abs(core.surface.dot(q, self.up())) + r);
+            }
+            const scale = self.factor(width, height);
+            self.zoom = @max(0.3, @max(extent_x * scale / (width * 0.43), extent_y * scale / (height * 0.43)));
+        }
+    }
+};
+
+/// Shared by the live camera and offline renders. Values are absolute so a
+/// client can restore the previous view without replaying pointer gestures.
+pub const View = struct {
+    yaw: ?f32 = null,
+    pitch: ?f32 = null,
+    zoom: ?f32 = null,
+    target: ?V = null,
+    fit: bool = false,
+
+    pub fn read(camera: Camera) View {
+        return .{ .yaw = std.math.radiansToDegrees(camera.yaw), .pitch = std.math.radiansToDegrees(camera.pitch), .zoom = camera.zoom, .target = camera.target };
+    }
+
+    pub fn apply(self: View, start: Camera, doc: *const core.document.Document, width: f32, height: f32) !Camera {
+        var result = start;
+        if (self.yaw) |yaw| {
+            if (!std.math.isFinite(yaw) or @abs(yaw) > 360000) return error.InvalidYaw;
+            result.yaw = std.math.degreesToRadians(yaw);
+        }
+        if (self.pitch) |pitch| {
+            if (!std.math.isFinite(pitch) or @abs(pitch) > 90) return error.InvalidPitch;
+            result.pitch = std.math.degreesToRadians(pitch);
+        }
+        if (self.fit) result.fit(doc, width, height);
+        if (self.zoom) |zoom| {
+            if (!std.math.isFinite(zoom) or zoom < 0.3 or zoom > 100) return error.InvalidZoom;
+            result.zoom = zoom;
+        }
+        if (self.target) |target| {
+            for (target) |v| if (!std.math.isFinite(v) or @abs(v) > 100000) return error.InvalidTarget;
+            result.target = target;
+        }
+        return result;
+    }
 };
 fn rgb(r: f32, g: f32, b: f32) u32 {
     const rr: u32 = @intFromFloat(std.math.clamp(r, 0, 1) * 255);
@@ -139,6 +197,7 @@ pub fn resizeHandles(point: core.document.Point, camera: Camera, w: f32, h: f32)
         const anchor = camera.project(world, w, h);
         var screen = anchor;
         if (axis == 1) {
+            if (@abs(@cos(camera.pitch)) < 0.01) continue;
             // World Y projects vertically. A short stem leaves room to grab even a flat point.
             screen[1] -= sign * 18;
         } else {
@@ -166,6 +225,129 @@ pub fn pickResizeHandle(point: core.document.Point, camera: Camera, w: f32, h: f
     }
     return hit;
 }
+// Regular meshes store ordered runs. Resolve visibility once per run
+// instead of searching the entire source list for every triangle.
+fn hiddenMask(a: std.mem.Allocator, doc: *const core.document.Document, mesh: s.Mesh) ![]bool {
+    if (!hasHidden(doc)) return &.{};
+    const hidden = try a.alloc(bool, mesh.positions.len);
+    if (mesh.mode == .fused) {
+        for (hidden, 0..) |*item, i| item.* = hiddenVertex(doc, mesh, i);
+    } else {
+        @memset(hidden, false);
+        for (mesh.sources, 0..) |source, i| {
+            const end = if (i + 1 < mesh.sources.len) mesh.sources[i + 1].first_vertex else hidden.len;
+            @memset(hidden[source.first_vertex..end], doc.hidden(source.point));
+        }
+    }
+    return hidden;
+}
+
+// Each worker owns whole rows (including the depth buffer) and visits
+// triangles in mesh order. No locks or Cairo calls inside the rasterizer.
+const Raster = struct {
+    w: usize,
+    h: usize,
+    mesh: s.Mesh,
+    projected: []const V,
+    display_colors: []const V,
+    toward: V,
+    depth: []f32,
+    pixels: []u32,
+    hidden: []const bool,
+    next_row: std.atomic.Value(usize) = .init(0),
+    blocks: []const Bounds = &.{},
+    const Bounds = struct { min: f32, max: f32 };
+    const block_size = 3 * 32;
+    const rows = 48;
+
+    fn render(self: *Raster, a: std.mem.Allocator) !void {
+        if (self.mesh.indices.len < 3 * 16000 or self.h <= rows) return self.triangles(0, self.mesh.indices.len, 0, @floatFromInt(self.h));
+        const bounds = try a.alloc(Bounds, (self.mesh.indices.len + block_size - 1) / block_size);
+        defer a.free(bounds);
+        // Nearby triangles usually share a ring. Skip entire blocks above or
+        // below a worker's strip, with memory proportional to mesh size.
+        for (bounds, 0..) |*b, i| {
+            b.* = .{ .min = std.math.inf(f32), .max = -std.math.inf(f32) };
+            for (self.mesh.indices[i * block_size .. @min((i + 1) * block_size, self.mesh.indices.len)]) |id| {
+                const y = self.projected[id][1];
+                b.min = @min(b.min, y);
+                b.max = @max(b.max, y);
+            }
+        }
+        self.blocks = bounds;
+        var threads: [5]std.Thread = undefined;
+        var count: usize = 0;
+        const workers = @min(threads.len + 1, std.Thread.getCpuCount() catch 1, (self.h + rows - 1) / rows);
+        while (count + 1 < workers) : (count += 1) {
+            threads[count] = std.Thread.spawn(.{}, work, .{self}) catch break;
+        }
+        self.work();
+        for (threads[0..count]) |thread| thread.join();
+    }
+
+    fn work(self: *Raster) void {
+        while (true) {
+            const y = self.next_row.fetchAdd(rows, .monotonic);
+            if (y >= self.h) return;
+            const low: f32 = @floatFromInt(y);
+            const high: f32 = @floatFromInt(@min(self.h, y + rows));
+            for (self.blocks, 0..) |b, i| {
+                if (b.max < low or b.min >= high) continue;
+                self.triangles(i * block_size, @min((i + 1) * block_size, self.mesh.indices.len), low, high);
+            }
+        }
+    }
+
+    fn triangles(self: *const Raster, first: usize, end: usize, low: f32, high: f32) void {
+        const mesh = self.mesh;
+        const projected = self.projected;
+        const display_colors = self.display_colors;
+        const w = self.w;
+        const wf: f32 = @floatFromInt(w);
+        const depth = self.depth;
+        const pixels = self.pixels;
+        const toward = self.toward;
+        const light = s.unit(.{ -0.5, 0.8, 0.7 });
+        var j = first;
+        while (j < end) : (j += 3) {
+            if (self.hidden.len != 0 and self.hidden[mesh.indices[j]]) continue;
+            const ids = mesh.indices[j..][0..3];
+            const v0 = projected[ids[0]];
+            const v1 = projected[ids[1]];
+            const v2 = projected[ids[2]];
+            const area = edge(v0, v1, v2[0], v2[1]);
+            if (@abs(area) < 0.0001) continue;
+            // Only sample centers inside the bounds can pass the edge tests.
+            // Use half-open spans so offscreen and subpixel triangles can be empty.
+            const x0: usize = @intFromFloat(std.math.clamp(@ceil(@min(v0[0], v1[0], v2[0]) - 0.5), 0, wf));
+            const x1: usize = @intFromFloat(std.math.clamp(@floor(@max(v0[0], v1[0], v2[0]) + 0.5), 0, wf));
+            if (x0 >= x1) continue;
+            const y0: usize = @intFromFloat(std.math.clamp(@ceil(@min(v0[1], v1[1], v2[1]) - 0.5), low, high));
+            const y1: usize = @intFromFloat(std.math.clamp(@floor(@max(v0[1], v1[1], v2[1]) + 0.5), low, high));
+            if (y0 >= y1) continue;
+            for (y0..y1) |y| for (x0..x1) |x| {
+                const xf = @as(f32, @floatFromInt(x)) + 0.5;
+                const yf = @as(f32, @floatFromInt(y)) + 0.5;
+                const u = edge(v1, v2, xf, yf) / area;
+                const v = edge(v2, v0, xf, yf) / area;
+                const t = 1 - u - v;
+                if (u < 0 or v < 0 or t < 0) continue;
+                const z = u * v0[2] + v * v1[2] + t * v2[2];
+                const k = y * w + x;
+                if (z <= depth[k]) continue;
+                depth[k] = z;
+                const normal = s.unit(s.add(s.add(s.scale(mesh.normals[ids[0]], u), s.scale(mesh.normals[ids[1]], v)), s.scale(mesh.normals[ids[2]], t)));
+                const diffuse = @max(0, s.dot(normal, light));
+                const facing = 1 - @abs(s.dot(normal, toward));
+                const rim = facing * facing * facing * 0.16;
+                const shade = 0.35 + diffuse * 0.65;
+                const tint = s.add(s.add(s.scale(display_colors[ids[0]], u), s.scale(display_colors[ids[1]], v)), s.scale(display_colors[ids[2]], t));
+                pixels[k] = rgb(tint[0] * shade + rim, tint[1] * shade + rim, tint[2] * shade + rim);
+            };
+        }
+    }
+};
+
 pub fn draw(a: std.mem.Allocator, cr: ?*c.cairo_t, width: i32, height: i32, doc: core.document.Document, mesh: core.surface.Mesh, camera: Camera, selected: ?u32, selected_branch: ?usize, guides: bool) !void {
     return drawWithSamples(a, cr, width, height, doc, mesh, camera, selected, selected_branch, guides, 2);
 }
@@ -211,63 +393,43 @@ pub fn drawWithSamples(a: std.mem.Allocator, cr: ?*c.cairo_t, width: i32, height
     }
     const projected = try a.alloc(V, mesh.positions.len);
     defer a.free(projected);
-    for (mesh.positions, projected) |p, *out| out.* = camera.project(p, wf, hf);
+    const right = camera.right();
+    const up = camera.up();
+    const toward = s.cross(right, up);
+    const factor = camera.factor(wf, hf);
+    for (mesh.positions, projected) |p, *out| {
+        const q = s.sub(p, camera.target);
+        out.* = .{ wf * 0.5 + s.dot(q, right) * factor, hf * 0.5 - s.dot(q, up) * factor, s.dot(q, toward) };
+    }
     const display_colors = try a.alloc(V, mesh.positions.len);
     defer a.free(display_colors);
-    for (display_colors, 0..) |*rgb_color, i| {
-        rgb_color.* = if (mesh.colors.len == mesh.positions.len) .{ color.toSrgb(mesh.colors[i][0]), color.toSrgb(mesh.colors[i][1]), color.toSrgb(mesh.colors[i][2]) } else color.default_srgb;
-    }
-    const light = s.unit(.{ -0.5, 0.8, 0.7 });
-    var j: usize = 0;
-    const filtering = hasHidden(&doc);
-    while (j < mesh.indices.len) : (j += 3) {
-        if (filtering and hiddenVertex(&doc, mesh, mesh.indices[j])) continue;
-        const ids = mesh.indices[j..][0..3];
-        const v0 = projected[ids[0]];
-        const v1 = projected[ids[1]];
-        const v2 = projected[ids[2]];
-        const area = edge(v0, v1, v2[0], v2[1]);
-        if (@abs(area) < 0.0001) continue;
-        const x0: usize = @intFromFloat(std.math.clamp(@floor(@min(v0[0], @min(v1[0], v2[0]))), 0, wf - 1));
-        const x1: usize = @intFromFloat(std.math.clamp(@ceil(@max(v0[0], @max(v1[0], v2[0]))), 0, wf - 1));
-        const y0: usize = @intFromFloat(std.math.clamp(@floor(@min(v0[1], @min(v1[1], v2[1]))), 0, hf - 1));
-        const y1: usize = @intFromFloat(std.math.clamp(@ceil(@max(v0[1], @max(v1[1], v2[1]))), 0, hf - 1));
-        for (y0..y1 + 1) |y| for (x0..x1 + 1) |x| {
-            const xf = @as(f32, @floatFromInt(x)) + 0.5;
-            const yf = @as(f32, @floatFromInt(y)) + 0.5;
-            const u = edge(v1, v2, xf, yf) / area;
-            const v = edge(v2, v0, xf, yf) / area;
-            const t = 1 - u - v;
-            if (u < 0 or v < 0 or t < 0) continue;
-            const z = u * v0[2] + v * v1[2] + t * v2[2];
-            const k = y * w + x;
-            if (z <= depth[k]) continue;
-            depth[k] = z;
-            const normal = s.unit(s.add(s.add(s.scale(mesh.normals[ids[0]], u), s.scale(mesh.normals[ids[1]], v)), s.scale(mesh.normals[ids[2]], t)));
-            const diffuse = @max(0, s.dot(normal, light));
-            const rim = std.math.pow(f32, 1 - @abs(s.dot(normal, camera.toward())), 3) * 0.16;
-            const shade = 0.35 + diffuse * 0.65;
-            const tint = s.add(s.add(s.scale(display_colors[ids[0]], u), s.scale(display_colors[ids[1]], v)), s.scale(display_colors[ids[2]], t));
-            pixels[k] = rgb(tint[0] * shade + rim, tint[1] * shade + rim, tint[2] * shade + rim);
-        };
-    }
+    // Most regular vertices belong to long runs of one object color.
+    if (mesh.colors.len == mesh.positions.len) {
+        for (mesh.colors, display_colors, 0..) |tint, *out, i| {
+            out.* = if (i != 0 and std.meta.eql(tint, mesh.colors[i - 1])) display_colors[i - 1] else .{ color.toSrgb(tint[0]), color.toSrgb(tint[1]), color.toSrgb(tint[2]) };
+        }
+    } else @memset(display_colors, color.default_srgb);
+    const hidden = try hiddenMask(a, &doc, mesh);
+    defer a.free(hidden);
+    var raster = Raster{ .w = w, .h = h, .mesh = mesh, .projected = projected, .display_colors = display_colors, .toward = toward, .depth = depth, .pixels = pixels, .hidden = hidden };
+    try raster.render(a);
     // Resolve independent depth/color samples into output pixels. Interior colors
     // remain sharp; only fractional edge coverage mixes surface and background.
-    const resolved = try a.alloc(u32, output_w * output_h);
-    defer a.free(resolved);
-    for (0..output_h) |y| for (0..output_w) |x| {
-        var red: u32 = 0;
-        var green: u32 = 0;
-        var blue: u32 = 0;
-        for (0..sample_axis) |dy| for (0..sample_axis) |dx| {
-            const value = pixels[(y * sample_axis + dy) * w + x * sample_axis + dx];
-            red += (value >> 16) & 255;
-            green += (value >> 8) & 255;
-            blue += value & 255;
+    const resolved = if (sample_axis == 1) pixels else try a.alloc(u32, output_w * output_h);
+    defer if (sample_axis != 1) a.free(resolved);
+    if (sample_axis == 2) {
+        for (0..output_h) |y| for (0..output_w) |x| {
+            const k = 2 * (y * w + x);
+            const samples = [4]u32{ pixels[k], pixels[k + 1], pixels[k + w], pixels[k + w + 1] };
+            var rb: u32 = 0;
+            var green: u32 = 0;
+            for (samples) |value| {
+                rb += value & 0xff00ff;
+                green += value & 0xff00;
+            }
+            resolved[y * output_w + x] = (((rb + 0x020002) >> 2) & 0xff00ff) | (((green + 0x0200) >> 2) & 0xff00);
         };
-        const count: u32 = @intCast(sample_axis * sample_axis);
-        resolved[y * output_w + x] = (((red + count / 2) / count) << 16) | (((green + count / 2) / count) << 8) | ((blue + count / 2) / count);
-    };
+    }
     const image = c.cairo_image_surface_create_for_data(@ptrCast(resolved.ptr), c.CAIRO_FORMAT_RGB24, @intCast(output_w), @intCast(output_h), @intCast(output_w * 4));
     defer c.cairo_surface_destroy(image);
     c.cairo_save(cr);
@@ -278,47 +440,56 @@ pub fn drawWithSamples(a: std.mem.Allocator, cr: ?*c.cairo_t, width: i32, height
     const guide_w = input_w;
     const guide_h = input_h;
     if (guides) {
-        c.cairo_set_line_width(cr, 1.3);
-        c.cairo_set_source_rgba(cr, 0.72, 0.84, 0.86, 0.6);
-        for (doc.edgeSlice(), 0..) |e, index| {
-            if (doc.hidden(e.a)) continue;
-            if (selected_branch == index) {
-                c.cairo_set_source_rgba(cr, 0.5, 1, 0.75, 0.95);
-            } else if (e.negative) {
-                const tint = doc.points[doc.index(e.a).?].color;
-                c.cairo_set_source_rgba(cr, tint[0], tint[1], tint[2], 0.9);
-            } else c.cairo_set_source_rgba(cr, 0.72, 0.84, 0.86, 0.6);
-            c.cairo_set_line_width(cr, if (selected_branch == index) 2.8 else 1.3);
-            const p = camera.project(doc.points[doc.index(e.a).?].position, guide_w, guide_h);
-            const q = camera.project(doc.points[doc.index(e.b).?].position, guide_w, guide_h);
-            c.cairo_move_to(cr, p[0], p[1]);
-            c.cairo_line_to(cr, q[0], q[1]);
-            c.cairo_stroke(cr);
-        }
-        for (doc.pointSlice()) |p| {
-            if (doc.hidden(p.id)) continue;
-            const q = camera.project(p.position, guide_w, guide_h);
-            const active = selected == p.id;
-            c.cairo_arc(cr, q[0], q[1], if (active) 6 else 3.8, 0, 2 * std.math.pi);
-            if (p.negative) c.cairo_set_source_rgb(cr, 1, 0.3, 0.4) else if (active) c.cairo_set_source_rgb(cr, 0.5, 0.98, 0.78) else c.cairo_set_source_rgb(cr, 0.13, 0.2, 0.23);
-            c.cairo_fill_preserve(cr);
-            c.cairo_set_source_rgb(cr, 0.75, 0.9, 0.87);
-            c.cairo_set_line_width(cr, 1.2);
-            c.cairo_stroke(cr);
-            if (active or p.negative) {
-                const size = p.size();
-                c.cairo_set_source_rgba(cr, if (p.negative) p.color[0] else 0.5, if (p.negative) p.color[1] else 0.98, if (p.negative) p.color[2] else 0.78, 0.65);
-                for ([_][2]usize{ .{ 0, 1 }, .{ 0, 2 }, .{ 1, 2 } }) |axes| {
-                    for (0..49) |step| {
-                        const angle = 2 * std.math.pi * @as(f32, @floatFromInt(step)) / 48;
-                        var world = p.position;
-                        world[axes[0]] += @cos(angle) * size[axes[0]] / 2;
-                        world[axes[1]] += @sin(angle) * size[axes[1]] / 2;
-                        const guide_point = camera.project(world, guide_w, guide_h);
-                        if (step == 0) c.cairo_move_to(cr, guide_point[0], guide_point[1]) else c.cairo_line_to(cr, guide_point[0], guide_point[1]);
+        // Composite all passive controls once. Coincident handles must not
+        // build up opacity, and selection always draws over the skeleton.
+        for ([_]bool{ false, true }) |active_pass| {
+            if (!active_pass) c.cairo_push_group(cr);
+            c.cairo_set_line_width(cr, 1.3);
+            c.cairo_set_source_rgba(cr, 0.72, 0.84, 0.86, 0.6);
+            for (doc.edgeSlice(), 0..) |e, index| {
+                if ((selected_branch == index) != active_pass or doc.hidden(e.a)) continue;
+                if (selected_branch == index) {
+                    c.cairo_set_source_rgba(cr, 0.5, 1, 0.75, 0.95);
+                } else if (e.negative) {
+                    const tint = doc.points[doc.index(e.a).?].color;
+                    c.cairo_set_source_rgba(cr, tint[0], tint[1], tint[2], 0.9);
+                } else c.cairo_set_source_rgba(cr, 0.72, 0.84, 0.86, 0.6);
+                c.cairo_set_line_width(cr, if (selected_branch == index) 2.8 else 1.3);
+                const p = camera.project(doc.points[doc.index(e.a).?].position, guide_w, guide_h);
+                const q = camera.project(doc.points[doc.index(e.b).?].position, guide_w, guide_h);
+                c.cairo_move_to(cr, p[0], p[1]);
+                c.cairo_line_to(cr, q[0], q[1]);
+                c.cairo_stroke(cr);
+            }
+            for (doc.pointSlice()) |p| {
+                if ((selected == p.id) != active_pass or doc.hidden(p.id)) continue;
+                const q = camera.project(p.position, guide_w, guide_h);
+                const active = selected == p.id;
+                c.cairo_arc(cr, q[0], q[1], if (active) 6 else 3.2, 0, 2 * std.math.pi);
+                if (p.negative) c.cairo_set_source_rgb(cr, 1, 0.3, 0.4) else if (active) c.cairo_set_source_rgb(cr, 0.5, 0.98, 0.78) else c.cairo_set_source_rgb(cr, 0.13, 0.2, 0.23);
+                c.cairo_fill_preserve(cr);
+                c.cairo_set_source_rgb(cr, 0.75, 0.9, 0.87);
+                c.cairo_set_line_width(cr, 1.2);
+                c.cairo_stroke(cr);
+                if (active or p.negative) {
+                    const size = p.size();
+                    c.cairo_set_source_rgba(cr, if (p.negative) p.color[0] else 0.5, if (p.negative) p.color[1] else 0.98, if (p.negative) p.color[2] else 0.78, 0.65);
+                    for ([_][2]usize{ .{ 0, 1 }, .{ 0, 2 }, .{ 1, 2 } }) |axes| {
+                        for (0..49) |step| {
+                            const angle = 2 * std.math.pi * @as(f32, @floatFromInt(step)) / 48;
+                            var world = p.position;
+                            world[axes[0]] += @cos(angle) * size[axes[0]] / 2;
+                            world[axes[1]] += @sin(angle) * size[axes[1]] / 2;
+                            const guide_point = camera.project(world, guide_w, guide_h);
+                            if (step == 0) c.cairo_move_to(cr, guide_point[0], guide_point[1]) else c.cairo_line_to(cr, guide_point[0], guide_point[1]);
+                        }
+                        c.cairo_stroke(cr);
                     }
-                    c.cairo_stroke(cr);
                 }
+            }
+            if (!active_pass) {
+                c.cairo_pop_group_to_source(cr);
+                c.cairo_paint_with_alpha(cr, 0.36);
             }
         }
         if (selected) |id| if (!doc.hidden(id)) if (doc.index(id)) |i| {
@@ -351,10 +522,82 @@ pub fn png(a: std.mem.Allocator, path: [*:0]const u8, doc: core.document.Documen
     return pngWithSamples(a, path, doc, mesh, 2);
 }
 pub fn pngWithSamples(a: std.mem.Allocator, path: [*:0]const u8, doc: core.document.Document, mesh: core.surface.Mesh, sample_axis: usize) !void {
+    return writePreview(a, path, doc, mesh, .{}, 4, true, sample_axis);
+}
+
+pub const Preview = struct {
+    camera: View = .{},
+    view: View = .{},
+    guides: bool = false,
+    frame: ?f64 = null,
+};
+
+pub fn preview(a: std.mem.Allocator, path: [*:0]const u8, doc: *const core.document.Document, mesh: core.surface.Mesh, options: Preview) !void {
+    var shown = doc.*;
+    var surface = mesh;
+    var player = core.playback.Player.init(a);
+    defer player.deinit();
+    var points: ?[]core.document.Point = null;
+    defer if (points) |slice| a.free(slice);
+    if (options.frame) |frame| {
+        if (!std.math.isFinite(frame) or frame < 1 or frame > std.math.maxInt(u32)) return error.InvalidFrame;
+        if (try player.poseFrame(doc, &mesh, 1, 1, frame)) |pose| {
+            surface.positions = pose.positions;
+            surface.normals = pose.normals;
+            points = try a.dupe(core.document.Point, doc.pointSlice());
+            shown.points = points.?;
+            for (shown.points, pose.controls) |*point, position| point.position = position;
+        }
+    }
+    const base = try options.camera.apply(.{}, &shown, 1200, 900);
+    const camera = try options.view.apply(base, &shown, 1200, 900);
+    try writePreview(a, path, shown, surface, camera, null, options.guides, 2);
+}
+
+fn writePreview(a: std.mem.Allocator, path: [*:0]const u8, doc: core.document.Document, mesh: core.surface.Mesh, camera: Camera, selected: ?u32, guides: bool, sample_axis: usize) !void {
     const image = c.cairo_image_surface_create(c.CAIRO_FORMAT_RGB24, 1200, 900);
     defer c.cairo_surface_destroy(image);
     const cr = c.cairo_create(image);
     defer c.cairo_destroy(cr);
-    try drawWithSamples(a, cr, 1200, 900, doc, mesh, .{}, 4, null, true, sample_axis);
+    try drawWithSamples(a, cr, 1200, 900, doc, mesh, camera, selected, null, guides, sample_axis);
     if (c.cairo_surface_write_to_png(image, path) != c.CAIRO_STATUS_SUCCESS) return error.ImageWriteFailed;
+}
+
+test "view overrides preserve framing, support overhead views and reject invalid inputs" {
+    const doc = core.document.Document.figure();
+    defer doc.deinit();
+    const start = Camera{ .target = .{ 1, 0, 0 }, .zoom = 0.6 };
+    const top = try (View{ .yaw = 0, .pitch = 90 }).apply(start, &doc, 800, 600);
+    try std.testing.expectEqual(start.target, top.target);
+    try std.testing.expectEqual(start.zoom, top.zoom);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), top.toward()[1], 1e-5);
+    const front = try (View{ .fit = true, .yaw = 0, .pitch = 0 }).apply(top, &doc, 800, 600);
+    for (doc.pointSlice()) |point| {
+        const q = front.project(point.position, 800, 600);
+        try std.testing.expect(q[0] >= 0 and q[0] <= 800 and q[1] >= 0 and q[1] <= 600);
+    }
+    try std.testing.expectError(error.InvalidZoom, (View{ .zoom = 0 }).apply(start, &doc, 800, 600));
+    try std.testing.expectError(error.InvalidPitch, (View{ .pitch = 91 }).apply(start, &doc, 800, 600));
+    try std.testing.expectError(error.InvalidTarget, (View{ .target = .{ std.math.nan(f32), 0, 0 } }).apply(start, &doc, 800, 600));
+}
+
+test "parallel bands agree with a single pass across boundaries, including equal depths" {
+    const a = std.testing.allocator;
+    const width = 9;
+    const height = 103;
+    var positions = [_]V{ .{ -2, 0, 0 }, .{ 9, 103, 0 }, .{ 8, 4, 0 }, .{ 0, 48, 0 }, .{ 3, 100, 0 }, .{ 4, 47, 0 } };
+    var normals = [_]V{.{ 0, 0, 1 }} ** 6;
+    const tints = [_]V{ .{ 1, 0, 0 }, .{ 1, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 1, 0 }, .{ 0, 1, 0 } };
+    const indices = try a.alloc(u32, 3 * 16001);
+    defer a.free(indices);
+    for (indices, 0..) |*index, i| index.* = @intCast(i % 6);
+    var pixels = [_]u32{0} ** (width * height);
+    var depths = [_]f32{-1} ** (width * height);
+    var raster = Raster{ .mesh = .{ .positions = &positions, .normals = &normals, .indices = indices }, .w = width, .h = height, .projected = &positions, .display_colors = &tints, .toward = .{ 0, 0, 1 }, .pixels = &pixels, .depth = &depths, .hidden = &.{} };
+    raster.triangles(0, indices.len, 0, height);
+    const expected = pixels;
+    @memset(&pixels, 0);
+    @memset(&depths, -1);
+    try raster.render(a);
+    try std.testing.expectEqualSlices(u32, &expected, &pixels);
 }

@@ -4,6 +4,7 @@
 //! are serialized with user gestures and undo.
 const std = @import("std");
 const c = @import("c.zig").api;
+const View = @import("viewport.zig").View;
 const edits = @import("edits.zig");
 const Document = @import("core").document.Document;
 
@@ -14,9 +15,10 @@ const timeout_us = 5 * std.time.us_per_s;
 
 pub const Request = struct {
     workspace: []const u8,
-    action: enum { inspect, edit, save_project, save_project_as, new_project, open_project },
+    action: enum { inspect, set_viewport, edit, save_project, save_project_as, new_project, open_project },
     file_path: ?[]const u8 = null,
     revision: ?[]const u8 = null,
+    view: ?View = null,
     operations: []const edits.Edit = &.{},
 };
 
@@ -26,6 +28,8 @@ pub const Response = struct {
     dirty: ?bool = null,
     revision: ?[]const u8 = null,
     model: ?[]const u8 = null,
+    camera: ?View = null,
+    pose_frame: ?f64 = null,
     message: ?[]const u8 = null,
 };
 

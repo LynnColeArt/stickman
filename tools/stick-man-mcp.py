@@ -256,7 +256,25 @@ class SavedFile(BaseModel):
     path: str
 
 
+class View(BaseModel):
+    """Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90."""
+
+    model_config = ConfigDict(extra="forbid")
+    yaw: float | None = Field(None, strict=True, ge=-360000, le=360000)
+    pitch: float | None = Field(None, strict=True, ge=-90, le=90)
+    zoom: float | None = Field(None, strict=True, ge=0.3, le=100, description="Smaller values zoom in")
+    target: tuple[Offset, Offset, Offset] | None = Field(None, description="World-space center, Y up")
+    fit: bool = Field(False, description="Center and frame the model before explicit zoom and target")
+
+
+class ViewportResult(SavedFile):
+    revision: Revision
+    camera: View
+
+
 class ModelResult(SavedFile):
+    camera: View | None = None
+    pose_frame: float | None = None
     revision: Revision
     model: dict[str, Any]
     file_path: str | None = None
@@ -335,7 +353,8 @@ def create_server(root: Path, binary: Path) -> FastMCP:
             "Create and edit compressed .stick and legacy .stick.json projects. All paths are relative to the server workspace. "
             "For unsaved edits in the desktop editor, use list_live_models and pass its live: ID as path. "
             "Use inspect_model to read point IDs and the current revision before editing. "
-            "Use render_preview to see the model and export_glb to save a mesh."
+            "Check the silhouette and depth with render_preview from different angles. "
+            "Use set_viewport to move the shared camera and export_glb to save a mesh."
         ),
     )
 
@@ -385,7 +404,8 @@ def create_server(root: Path, binary: Path) -> FastMCP:
 
     def live_model_result(path: str, result: dict) -> ModelResult:
         return ModelResult(path=path, revision=result["revision"], model=json.loads(result["model"]),
-                           file_path=result.get("file_path"), dirty=result.get("dirty"))
+                           file_path=result.get("file_path"), dirty=result.get("dirty"),
+                           camera=result.get("camera"), pose_frame=result.get("pose_frame"))
 
     @server.tool()
     async def list_live_models() -> LiveModels:
@@ -601,6 +621,20 @@ def create_server(root: Path, binary: Path) -> FastMCP:
             return live_model_result(path, await live_request(match[1]))
         return await asyncio.to_thread(inspect_file, path)
 
+    @server.tool()
+    async def set_viewport(path: str, revision: Revision, view: View) -> ViewportResult:
+        """Move a shared live: camera without editing the project or adding an undo step.
+
+        Use inspect_model for the current camera and revision. Omitted fields stay unchanged.
+        Use render_preview for a private view instead of moving the user's camera.
+        """
+        match = LIVE_PATH.fullmatch(path)
+        if not match:
+            raise ValueError("Use a live: ID returned by list_live_models.")
+        result = await live_request(match[1], "set_viewport", revision=revision,
+                                    view=view.model_dump(exclude_none=True))
+        return ViewportResult(path=path, revision=result["revision"], camera=result["camera"])
+
     async def project_command(path: str, revision: str, action: str, file_path: str | None = None) -> ModelResult:
         match = LIVE_PATH.fullmatch(path)
         if not match:
@@ -661,13 +695,13 @@ def create_server(root: Path, binary: Path) -> FastMCP:
             return (await live_request(match[1]))["model"].encode()
         return read_project(workspace_path(path, PROJECT_SUFFIX))
 
-    def make_artifact(original: bytes, output: str, suffix: str, command: str, overwrite: bool) -> bytes:
+    def make_artifact(original: bytes, output: str, suffix: str, command: str, overwrite: bool, *options: str) -> bytes:
         destination = workspace_path(output, suffix)
         with TemporaryDirectory(dir=destination.parent) as directory:
             source = Path(directory) / "source.stick.json"
             source.write_bytes(original)
             staged = Path(directory) / destination.name
-            run_native(command, source, staged)
+            run_native(command, source, staged, *options)
             preview = staged.read_bytes() if suffix == ".png" else b""
             if overwrite:
                 staged.replace(destination)
@@ -676,12 +710,27 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         return preview
 
     @server.tool(structured_output=False)
-    async def render_preview(path: str, output: str, overwrite: bool = False) -> list[TextContent | ImageContent]:
-        """Render a .stick or .stick.json file or shared live: model as a PNG and return it inline."""
-        original = await read_model(path)
+    async def render_preview(
+        path: str, output: str, overwrite: bool = False, view: View | None = None,
+        guides: bool = False, frame: Frame | None = None,
+    ) -> list[TextContent | ImageContent]:
+        """Render a PNG privately. A live: preview starts at the editor's camera and pose.
+
+        Override view with absolute yaw/pitch degrees, zoom, target or fit. Files start at
+        the rest pose. Use frame to sample animation, and guides to show the skeleton.
+        """
+        options = {"guides": guides, "view": view.model_dump(exclude_none=True) if view else {}}
+        if match := LIVE_PATH.fullmatch(path):
+            snapshot = await live_request(match[1])
+            original = snapshot["model"].encode()
+            options["camera"] = snapshot.get("camera", {})
+            options["frame"] = frame if frame is not None else snapshot.get("pose_frame")
+        else:
+            original = await read_model(path)
+            options["frame"] = frame
 
         def render() -> list[TextContent | ImageContent]:
-            png = make_artifact(original, output, ".png", "--render", overwrite)
+            png = make_artifact(original, output, ".png", "--render-view", overwrite, json.dumps(options))
             data = base64.b64encode(png).decode("ascii")
             return [
                 TextContent(type="text", text=f"Saved preview to {output}"),

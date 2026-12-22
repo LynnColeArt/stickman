@@ -45,7 +45,8 @@ noinline fn runCommand(init: std.process.Init, a: std.mem.Allocator, args: []con
     if (args.len == 5 and std.mem.eql(u8, args[1], "--apply-edits")) {
         return @import("project_cli.zig").applyEdits(a, init.io, args[2], args[3], args[4]);
     }
-    if (args.len != 4) return error.InvalidArguments;
+    const custom_view = args.len == 5 and std.mem.eql(u8, args[1], "--render-view");
+    if (args.len != 4 and !custom_view) return error.InvalidArguments;
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, args[2], a, .limited(core.document.file_limit));
     defer a.free(bytes);
     var doc = try core.document.Document.decode(a, bytes);
@@ -55,6 +56,10 @@ noinline fn runCommand(init: std.process.Init, a: std.mem.Allocator, args: []con
     if (std.mem.eql(u8, args[1], "--export")) return exportFile(a, init.io, doc, args[3]);
     var mesh = if (reference_mesh) try core.generation.referenceMesh(a, doc) else try core.generation.generate(a, .{ .document = doc });
     defer mesh.deinit(a);
+    if (custom_view) {
+        const options = try std.json.parseFromSliceLeaky(view.Preview, init.arena.allocator(), args[4], .{});
+        return view.preview(a, args[3], &doc, mesh, options);
+    }
     if (std.mem.eql(u8, args[1], "--render") or std.mem.eql(u8, args[1], "--render-raw")) {
         const path = try a.dupeZ(u8, args[3]);
         defer a.free(path);
@@ -122,6 +127,7 @@ fn exportFile(a: std.mem.Allocator, io: std.Io, doc: core.document.Document, pat
 }
 
 test {
+    _ = @import("viewport.zig");
     _ = @import("edits.zig");
     _ = @import("animation_ui.zig");
 }

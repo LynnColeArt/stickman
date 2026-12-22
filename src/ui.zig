@@ -55,6 +55,8 @@ pub const App = struct {
     selected: ?u32 = null,
     camera: viewport.Camera = .{},
     guides: bool = true,
+    zoom_source: c_uint = 0,
+    draw_scratch: std.heap.ArenaAllocator = undefined,
     updating: bool = false,
     drag: enum { none, move, branch, object, resize, orbit, pan, slider, group_key, position_key, bend_key } = .none,
     motion_anchor: u32 = 0,
@@ -425,6 +427,13 @@ fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request
             return .{ .status = .busy, .message = "The editor is in a gesture or dialog. Try again when it finishes." };
         switch (request.action) {
             .inspect => unreachable,
+            .set_viewport => {
+                const update = request.view orelse return error.MissingView;
+                const doc = displayedDocument();
+                app.camera = try update.apply(app.camera, &doc, @floatFromInt(@max(1, c.gtk_widget_get_allocated_width(app.area))), @floatFromInt(@max(1, c.gtk_widget_get_allocated_height(app.area))));
+                c.gtk_widget_queue_draw(app.area);
+                return .{ .status = .ok, .revision = try a.dupe(u8, &revision), .camera = viewport.View.read(app.camera) };
+            },
             .edit => if (try applyLiveEdits(a, request.operations)) |message| {
                 return .{ .status = .invalid, .message = message };
             },
@@ -451,6 +460,8 @@ fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request
         .file_path = if (server.project_path) |path| live.relativePath(request.workspace, path) else null,
         .revision = try a.dupe(u8, &current),
         .model = model,
+        .camera = viewport.View.read(app.camera),
+        .pose_frame = if (app.player.posed != null) app.player.pose_time else null,
         .dirty = app.saved == null or !std.mem.eql(u8, app.saved.?, model),
     };
 }
@@ -554,7 +565,11 @@ fn displayedDocument() D {
 }
 
 fn draw(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboolean {
-    viewport.draw(app.a, cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), displayedDocument(), displayedMesh(), app.camera, app.selected, app.branch, app.guides) catch |err| report(err);
+    const moving = app.drag == .orbit or app.drag == .pan or app.player.playing or app.zoom_source != 0;
+    // Reuse transient frame buffers only for the duration of navigation
+    // or playback. The final antialiased redraw releases the arena.
+    defer _ = app.draw_scratch.reset(if (moving) .{ .retain_with_limit = 64 * 1024 * 1024 } else .free_all);
+    viewport.drawWithSamples(app.draw_scratch.allocator(), cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), displayedDocument(), displayedMesh(), app.camera, app.selected, app.branch, app.guides, if (moving) 1 else 2) catch |err| report(err);
     return 1;
 }
 pub fn togglePlayClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
@@ -928,6 +943,7 @@ fn finishDrag() void {
         return;
     }
     switch (app.drag) {
+        .pan, .orbit => c.gtk_widget_queue_draw(app.area),
         .move, .branch, .object, .resize, .group_key, .position_key, .bend_key => if (app.before) |*before| commit(before),
         else => {},
     }
@@ -1135,7 +1151,7 @@ fn motion(_: ?*c.GtkWidget, event: ?*c.GdkEventMotion, _: ?*anyopaque) callconv(
     const dy: f32 = @floatCast(e.y - app.start_y);
     if (app.drag == .orbit) {
         app.camera.yaw = app.start_camera.yaw + dx * 0.008;
-        app.camera.pitch = std.math.clamp(app.start_camera.pitch + dy * 0.008, -1.4, 1.4);
+        app.camera.pitch = std.math.clamp(app.start_camera.pitch + dy * 0.008, -std.math.pi / 2.0, std.math.pi / 2.0);
         c.gtk_widget_queue_draw(app.area);
         return 1;
     }
@@ -1270,9 +1286,16 @@ fn release(_: ?*c.GtkWidget, _: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.c)
 }
 fn scroll(_: ?*c.GtkWidget, event: ?*c.GdkEventScroll, _: ?*anyopaque) callconv(.c) c.gboolean {
     const e = event.?;
+    if (app.zoom_source != 0) _ = c.g_source_remove(app.zoom_source);
+    app.zoom_source = c.g_timeout_add(120, &finishZoom, null);
     app.camera.zoom = std.math.clamp(app.camera.zoom * (if (e.direction == c.GDK_SCROLL_UP or e.delta_y < 0) @as(f32, 0.9) else @as(f32, 1.1)), 0.3, 100);
     c.gtk_widget_queue_draw(app.area);
     return 1;
+}
+fn finishZoom(_: ?*anyopaque) callconv(.c) c.gboolean {
+    app.zoom_source = 0;
+    c.gtk_widget_queue_draw(app.area);
+    return 0;
 }
 fn extend(branch: bool) void {
     finishDrag();
@@ -1403,27 +1426,7 @@ fn cancelActive() void {
 }
 fn resetCamera(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     app.camera = .{};
-    if (app.doc.point_count > 0) {
-        var low: [3]f32 = .{ 1000, 1000, 1000 };
-        var high: [3]f32 = .{ -1000, -1000, -1000 };
-        for (app.doc.pointSlice()) |p| for (0..3) |k| {
-            low[k] = @min(low[k], p.position[k] - p.size()[k] / 2);
-            high[k] = @max(high[k], p.position[k] + p.size()[k] / 2);
-        };
-        app.camera.target = core.surface.scale(core.surface.add(low, high), 0.5);
-        const width: f32 = @floatFromInt(@max(1, c.gtk_widget_get_allocated_width(app.area)));
-        const height: f32 = @floatFromInt(@max(1, c.gtk_widget_get_allocated_height(app.area)));
-        var extent_x: f32 = 0;
-        var extent_y: f32 = 0;
-        for (app.doc.pointSlice()) |p| {
-            const q = core.surface.sub(p.position, app.camera.target);
-            const r = @max(p.radius, @max(p.size()[0], p.size()[2]) / 2);
-            extent_x = @max(extent_x, @abs(core.surface.dot(q, app.camera.right())) + r);
-            extent_y = @max(extent_y, @abs(core.surface.dot(q, app.camera.up())) + r);
-        }
-        const factor = app.camera.factor(width, height);
-        app.camera.zoom = @max(0.3, @max(extent_x * factor / (width * 0.43), extent_y * factor / (height * 0.43)));
-    }
+    app.camera.fit(&app.doc, @floatFromInt(@max(1, c.gtk_widget_get_allocated_width(app.area))), @floatFromInt(@max(1, c.gtk_widget_get_allocated_height(app.area))));
     refresh();
 }
 fn guidesChanged(widget: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
@@ -2053,6 +2056,11 @@ fn start(a: std.mem.Allocator, io: std.Io, smoke_dir: ?[]const u8, share_live: b
     defer a.destroy(app);
     app.* = .{ .a = a, .io = io, .smoke_dir = smoke_dir, .point_color = startupPointColor(io) };
     defer app.doc.deinit();
+    defer if (app.zoom_source != 0) {
+        _ = c.g_source_remove(app.zoom_source);
+    };
+    app.draw_scratch = std.heap.ArenaAllocator.init(a);
+    defer app.draw_scratch.deinit();
     defer app.displayed_points.deinit(a);
     defer if (app.before) |*before| before.deinit();
     defer if (app.panel) |*panel| panel.deinit();
@@ -2519,6 +2527,22 @@ fn smokeLiveEdits() !void {
     defer arena.deinit();
     const a = arena.allocator();
     const initial = server.revision();
+    const original_camera = app.camera;
+    const history_count = app.history.undo_count;
+    const camera_request = live.Request{
+        .workspace = "/",
+        .action = .set_viewport,
+        .revision = &initial,
+        .view = .{ .yaw = 90, .pitch = 30, .target = .{ 1, 0, 0 }, .zoom = 0.75 },
+    };
+    app.drag = .orbit;
+    if ((try liveRequest(server, a, camera_request)).status != .busy) return error.LiveCameraInterruptedOrbit;
+    app.drag = .none;
+    const moved = try liveRequest(server, a, camera_request);
+    if (moved.status != .ok or !std.mem.eql(u8, moved.revision.?, &initial) or moved.camera.?.zoom.? != 0.75) return error.LiveCameraFailed;
+    try std.testing.expectApproxEqAbs(@as(f32, std.math.pi / 2.0), app.camera.yaw, 1e-5);
+    if (app.history.undo_count != history_count or !equalSaved()) return error.CameraEditedProject;
+    app.camera = original_camera;
     const operations = [_]edits.Edit{
         .{ .add_point = .{ .position = .{ -0.5, 0, 0 }, .size = .{ 0.3, 0.3, 0.3 } } },
         .{ .add_point = .{ .position = .{ 0.5, 0, 0 }, .size = .{ 0.4, 0.4, 0.4 } } },
@@ -2528,6 +2552,7 @@ fn smokeLiveEdits() !void {
     var request: live.Request = .{ .workspace = "/", .action = .edit, .revision = &initial, .operations = &operations };
     const result = try liveRequest(server, a, request);
     if (result.status != .ok or app.doc.edge_count != 1 or app.history.undo_count != 1 or equalSaved()) return error.LiveBatchNotApplied;
+    if ((try liveRequest(server, a, camera_request)).status != .conflict or !std.meta.eql(app.camera, original_camera)) return error.StaleCameraRequest;
     try waitSurface();
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), displayedDocument().points[1].position[1], 1e-5);
     if ((try liveRequest(server, a, request)).status != .conflict) return error.LiveRevisionNotChecked;

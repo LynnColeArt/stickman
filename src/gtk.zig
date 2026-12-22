@@ -68,6 +68,9 @@ pub extern "c" fn cairo_image_surface_create(c_int, c_int, c_int) ?*cairo_surfac
 pub extern "c" fn cairo_image_surface_create_for_data([*]u8, c_int, c_int, c_int, c_int) ?*cairo_surface_t;
 pub extern "c" fn cairo_line_to(?*cairo_t, f64, f64) void;
 pub extern "c" fn cairo_move_to(?*cairo_t, f64, f64) void;
+pub extern "c" fn cairo_push_group(?*cairo_t) void;
+pub extern "c" fn cairo_pop_group_to_source(?*cairo_t) void;
+pub extern "c" fn cairo_paint_with_alpha(?*cairo_t, f64) void;
 pub extern "c" fn cairo_paint(?*cairo_t) void;
 pub extern "c" fn cairo_set_line_width(?*cairo_t, f64) void;
 pub extern "c" fn cairo_set_source_rgb(?*cairo_t, f64, f64, f64) void;
