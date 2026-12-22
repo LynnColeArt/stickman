@@ -21,7 +21,7 @@ tar -xf "$stage/source.tar" -C "$stage"
 gzip -n -c "$stage/source.tar" > "$stage/$source_tree.tar.gz"
 
 cd "$stage/$source_tree"
-zig build -Doptimize=ReleaseSafe
+zig build -Dcpu=baseline -Doptimize=ReleaseSafe
 mkdir -p "$stage/$binary_tree/vendor/scoundrill-geometry"
 strip -o "$stage/$binary_tree/stick-man" zig-out/bin/stick-man
 chmod 755 "$stage/$binary_tree/stick-man"
