@@ -434,7 +434,29 @@ fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request
                 c.gtk_widget_queue_draw(app.area);
                 return .{ .status = .ok, .revision = try a.dupe(u8, &revision), .camera = viewport.View.read(app.camera) };
             },
-            .edit => if (try applyLiveEdits(a, request.operations)) |message| {
+            .set_timeline => {
+                switch (request.transport orelse return error.MissingTransport) {
+                    .seek => |frame| {
+                        if (frame == 0) return error.InvalidFrame;
+                        if (app.job != null or app.queued != null) return error.SurfacePending;
+                        anim_ui.exitRestEdit();
+                        anim_ui.setPlayheadFrame(frame);
+                        anim_ui.revealPlayhead();
+                    },
+                    .play => if (!app.player.playing) {
+                        if (app.job != null or app.queued != null) return error.SurfacePending;
+                        startPlayback();
+                        if (!app.player.playing) return error.NoAnimation;
+                    },
+                    .pause => stopPlayback(),
+                }
+                return liveEditorState(try a.dupe(u8, &revision));
+            },
+            .select_object => {
+                try anim_ui.selectObject(request.selection orelse return error.MissingSelection);
+                return liveEditorState(try a.dupe(u8, &revision));
+            },
+            .edit => if (try applyLiveEdits(a, request.operations, request.named_operations)) |message| {
                 return .{ .status = .invalid, .message = message };
             },
             .save_project => {
@@ -455,23 +477,33 @@ fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request
     }
     const current = server.revision();
     const model = try server.snapshot.?.encode(a);
+    var state = liveEditorState(try a.dupe(u8, &current));
+    state.file_path = if (server.project_path) |path| live.relativePath(request.workspace, path) else null;
+    state.model = model;
+    state.camera = viewport.View.read(app.camera);
+    state.dirty = app.saved == null or !std.mem.eql(u8, app.saved.?, model);
+    return state;
+}
+
+fn liveEditorState(revision: []const u8) live.Response {
     return .{
         .status = .ok,
-        .file_path = if (server.project_path) |path| live.relativePath(request.workspace, path) else null,
-        .revision = try a.dupe(u8, &current),
-        .model = model,
-        .camera = viewport.View.read(app.camera),
+        .revision = revision,
         .pose_frame = if (app.player.posed != null) app.player.pose_time else null,
-        .dirty = app.saved == null or !std.mem.eql(u8, app.saved.?, model),
+        .playhead = app.panel.?.playhead,
+        .playing = app.player.playing,
+        .selection = if (app.panel.?.selection.active) |id| .{ .group = id } else if (app.selected) |id| .{ .point = id } else .clear,
     };
 }
 
-fn applyLiveEdits(a: std.mem.Allocator, operations: []const edits.Edit) !?[]const u8 {
+fn applyLiveEdits(a: std.mem.Allocator, operations: []const edits.Edit, named: ?[]const std.json.Value) !?[]const u8 {
     const candidate = try a.create(D);
     defer a.destroy(candidate);
     candidate.* = try app.doc.clone();
     defer candidate.deinit();
-    if (edits.apply(candidate, operations)) |failure| {
+    if (named != null and operations.len > 0) return error.AmbiguousEditBatch;
+    const result = if (named) |batch| edits.applyNamed(a, candidate, batch) else edits.apply(candidate, operations);
+    if (result) |failure| {
         return try std.fmt.allocPrint(a, "Edit {d} ({s}): {s}", .{ failure.index, failure.name, @errorName(failure.cause) });
     }
     if (candidate.eql(&app.doc)) return null;
@@ -569,7 +601,18 @@ fn draw(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboole
     // Reuse transient frame buffers only for the duration of navigation
     // or playback. The final antialiased redraw releases the arena.
     defer _ = app.draw_scratch.reset(if (moving) .{ .retain_with_limit = 64 * 1024 * 1024 } else .free_all);
-    viewport.drawWithSamples(app.draw_scratch.allocator(), cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), displayedDocument(), displayedMesh(), app.camera, app.selected, app.branch, app.guides, if (moving) 1 else 2) catch |err| report(err);
+    const doc = displayedDocument();
+    viewport.drawWithSamples(app.draw_scratch.allocator(), cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), doc, displayedMesh(), app.camera, app.selected, app.branch, app.guides, if (moving) 1 else 2) catch |err| {
+        report(err);
+        return 1;
+    };
+    if (app.panel) |*panel| {
+        const object = if (panel.selected_layer == app.selected and panel.selection.points.items.len == 1)
+            panel.selected_layer
+        else
+            null;
+        viewport.highlightSelection(app.draw_scratch.allocator(), cr, &doc, app.camera, panel.selection.active, object, @floatFromInt(c.gtk_widget_get_allocated_width(app.area)), @floatFromInt(c.gtk_widget_get_allocated_height(app.area)));
+    }
     return 1;
 }
 pub fn togglePlayClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {

@@ -37,6 +37,7 @@ async def check(workspace: Path) -> None:
         assert {tool.name for tool in (await client.list_tools()).tools} == {
             "create_model", "inspect_model", "edit_model", "render_preview", "export_glb",
             "list_live_models", "wait_for_model_change", "set_viewport",
+            "find_objects", "select_object", "set_timeline",
             "save_project", "save_project_as", "new_project", "open_project",
         }
 
@@ -110,6 +111,34 @@ async def check(workspace: Path) -> None:
         await call("render_preview", "validation error", path=path, output="invalid.png", view={"pitch": 91})
         assert not (workspace / "invalid.png").exists()
         await call("set_viewport", "live: ID", path=path, revision=original_revision, view={"yaw": 90})
+        revision = inspected.structuredContent["revision"]
+        proposed = [
+            {"op": "add_point", "as": "base", "position": [1.5, 0, 0]},
+            {"op": "add_point", "as": "tip", "position": [1.5, 0.7, 0]},
+            {"op": "connect", "endpoints": ["@base", "@tip"]},
+            {"op": "rename_layer", "point": "@base", "name": "New prop"},
+            {"op": "create_group", "as": "prop", "name": "New prop rig", "points": ["@base"]},
+            {"op": "set_group_key", "group": "@prop", "frame": 5, "position": [0, 0, 0.5]},
+        ]
+        original_bytes = file.read_bytes()
+        await call("render_preview", path=path, output="proposal.png", revision=revision, operations=proposed)
+        assert (workspace / "proposal.png").read_bytes() != png
+        assert file.read_bytes() == original_bytes
+        await call("render_preview", "changed", path=path, output="invalid.png", revision="0" * 64, operations=proposed)
+        await call("edit_model", "UnknownReference", path=path, revision=revision, operations=[
+            *proposed, {"op": "delete_point", "id": "@missing"},
+        ])
+        assert file.read_bytes() == original_bytes
+        await call("edit_model", "WrongReferenceKind", path=path, revision=revision, operations=[
+            *proposed, {"op": "delete_point", "id": "@prop"},
+        ])
+        assert file.read_bytes() == original_bytes
+        named = await call("create_model", path="named.stick", operations=proposed)
+        found = (await call("find_objects", path="named.stick", name="NEW PROP")).structuredContent
+        assert found["revision"] == named.structuredContent["revision"]
+        prop, obj = found["objects"]
+        assert prop["kind"] == "group" and prop["keyframes"] == [1, 5]
+        assert obj["kind"] == "point" and obj["group_path"] == ["New prop rig"]
         await call("export_glb", path=path, output="model.glb")
         glb = (workspace / "model.glb").read_bytes()
         assert struct.unpack_from("<4sII", glb) == (b"glTF", 2, len(glb))

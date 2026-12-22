@@ -518,6 +518,48 @@ pub fn drawWithSamples(a: std.mem.Allocator, cr: ?*c.cairo_t, width: i32, height
         };
     }
 }
+fn belongsToGroup(doc: *const core.document.Document, point_index: usize, id: u32) bool {
+    const scene = &doc.anim.data.scene;
+    var parent = scene.links[point_index].parent;
+    while (parent) |group| {
+        if (group == id) return true;
+        parent = (scene.get(group) orelse return false).link.parent;
+    }
+    return false;
+}
+
+pub fn highlightSelection(allocator: std.mem.Allocator, cr: ?*c.cairo_t, doc: *const core.document.Document, camera: Camera, group: ?u32, object: ?u32, w: f32, h: f32) void {
+    if (group == null and object == null) return;
+    const marked = allocator.alloc(bool, doc.point_count) catch return;
+    defer allocator.free(marked);
+    if (group) |id| {
+        for (marked, 0..) |*mark, index| mark.* = belongsToGroup(doc, index, id);
+    } else {
+        const roots = doc.objectRoots(allocator) catch return;
+        defer allocator.free(roots);
+        for (marked, roots) |*mark, root| mark.* = root == object.?;
+    }
+    c.cairo_save(cr);
+    defer c.cairo_restore(cr);
+    c.cairo_set_line_width(cr, 2);
+    c.cairo_set_source_rgba(cr, 0.5, 1, 0.75, 0.95);
+    for (doc.edgeSlice()) |branch| {
+        const index = doc.index(branch.a).?;
+        if (!marked[index] or doc.hidden(branch.a)) continue;
+        const a = camera.project(doc.points[index].position, w, h);
+        const b = camera.project(doc.points[doc.index(branch.b).?].position, w, h);
+        c.cairo_move_to(cr, a[0], a[1]);
+        c.cairo_line_to(cr, b[0], b[1]);
+    }
+    c.cairo_stroke(cr);
+    for (doc.pointSlice(), 0..) |point, index| {
+        if (!marked[index] or doc.hidden(point.id)) continue;
+        const center = camera.project(point.position, w, h);
+        c.cairo_arc(cr, center[0], center[1], 4.5, 0, 2 * std.math.pi);
+        c.cairo_stroke(cr);
+    }
+}
+
 pub fn png(a: std.mem.Allocator, path: [*:0]const u8, doc: core.document.Document, mesh: core.surface.Mesh) !void {
     return pngWithSamples(a, path, doc, mesh, 2);
 }

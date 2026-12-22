@@ -37,3 +37,25 @@ File previews start at the rest pose. Live previews use the camera and displayed
 Yaw and pitch are absolute angles in degrees. Pitch runs from −90 to 90. The target is a world-space point with Y up. Smaller zoom values bring the camera closer, within 0.3 to 100. Omitted fields keep their current values. When `fit` is true the editor fits the model to the chosen angle, then applies any explicit zoom and target.
 
 Camera movement does not dirty the project, add an undo step, change the model revision or notify document subscribers. The editor declines a camera request while a drag or dialog is active. Recheck the document if its revision changed.
+
+## Direct attention to an object and frame
+
+Use `find_objects` with a name or part of a name. Each match includes its ID, kind, parent groups and keyframes. If names overlap, choose the result by kind and parent groups. Pass the kind, ID and returned revision to `select_object` to highlight it and reveal its timeline row. Pass `kind: "clear"` to clear the selection.
+
+Use `set_timeline` with `action: "seek"` and a one-based frame to pause, sample the pose and reveal the playhead. Use `action: "play"` or `action: "pause"` to control playback. These operations leave document history alone.
+
+## Preview a proposed batch
+
+Pass `operations` to `render_preview` to draw the proposed edits from a scratch document. The preview reports the base revision. Supply that revision when requesting more angles or animation frames. Pass the same batch and revision to `edit_model` to commit it.
+
+A new point, split midpoint or group can declare a temporary name with `as`. Later edits in that batch can use `@name` in place of the new point or group ID.
+
+```json
+[
+  {"op":"add_point","as":"base","position":[0,0,0]},
+  {"op":"add_point","as":"tip","position":[0,0.6,0]},
+  {"op":"connect","endpoints":["@base","@tip"]},
+  {"op":"create_group","as":"prop","name":"Prop","points":["@base"]},
+  {"op":"set_group_key","group":"@prop","frame":12,"position":[0,0.1,0]}
+]
+```

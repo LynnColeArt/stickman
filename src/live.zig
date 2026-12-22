@@ -13,13 +13,19 @@ const request_limit = 256 * 1024;
 const max_clients = 8;
 const timeout_us = 5 * std.time.us_per_s;
 
+pub const Selection = union(enum) { group: u32, point: u32, clear: void };
+pub const Transport = union(enum) { seek: u32, play: void, pause: void };
+
 pub const Request = struct {
     workspace: []const u8,
-    action: enum { inspect, set_viewport, edit, save_project, save_project_as, new_project, open_project },
+    action: enum { inspect, set_viewport, set_timeline, select_object, edit, save_project, save_project_as, new_project, open_project },
     file_path: ?[]const u8 = null,
     revision: ?[]const u8 = null,
     view: ?View = null,
+    selection: ?Selection = null,
+    transport: ?Transport = null,
     operations: []const edits.Edit = &.{},
+    named_operations: ?[]const std.json.Value = null,
 };
 
 pub const Response = struct {
@@ -30,6 +36,9 @@ pub const Response = struct {
     model: ?[]const u8 = null,
     camera: ?View = null,
     pose_frame: ?f64 = null,
+    playhead: ?u32 = null,
+    playing: ?bool = null,
+    selection: ?Selection = null,
     message: ?[]const u8 = null,
 };
 

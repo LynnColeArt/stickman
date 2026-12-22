@@ -283,6 +283,90 @@ pub fn apply(doc: *Document, operations: []const Edit) ?Failure {
     return null;
 }
 
+const ReferenceKind = enum { point, group };
+const Reference = struct { kind: ReferenceKind, id: u32 };
+
+/// Resolve names against IDs allocated by the native editor as the batch runs.
+pub fn applyNamed(a: std.mem.Allocator, doc: *Document, operations: []const std.json.Value) ?Failure {
+    var references: std.StringHashMapUnmanaged(Reference) = .empty;
+    defer references.deinit(a);
+    for (operations, 1..) |operation, i| {
+        const name = if (operation == .object and operation.object.count() == 1)
+            operation.object.keys()[0]
+        else
+            return .{ .index = i, .name = "operation", .cause = error.InvalidEdit };
+        applyNamedEdit(a, doc, operation, name, &references) catch |err| return .{
+            .index = i,
+            .name = name,
+            .cause = err,
+        };
+    }
+    return null;
+}
+
+fn applyNamedEdit(a: std.mem.Allocator, doc: *Document, operation: std.json.Value, name: []const u8, references: *std.StringHashMapUnmanaged(Reference)) !void {
+    var payload = operation.object.values()[0];
+    if (payload != .object) return error.InvalidEdit;
+    var binding: ?*Reference = null;
+    if (payload.object.fetchOrderedRemove("as")) |alias| {
+        if (alias.value != .string or alias.value.string.len == 0) return error.InvalidReferenceName;
+        const kind: ReferenceKind = if (std.mem.eql(u8, name, "create_group"))
+            .group
+        else if (std.mem.eql(u8, name, "add_point") or std.mem.eql(u8, name, "split_branch"))
+            .point
+        else
+            return error.InvalidReferenceBinding;
+        const entry = try references.getOrPut(a, alias.value.string);
+        if (entry.found_existing) return error.DuplicateReference;
+        entry.value_ptr.* = .{ .kind = kind, .id = 0 };
+        binding = entry.value_ptr;
+    }
+    var fields = payload.object.iterator();
+    while (fields.next()) |field| {
+        const key = field.key_ptr.*;
+        const kind: ReferenceKind = if (oneOf(key, &.{ "group", "parent", "groups" }))
+            .group
+        else if (oneOf(key, &.{ "id", "point", "root", "points", "endpoints", "edge" }))
+            .point
+        else
+            continue;
+        const value = field.value_ptr;
+        if (value.* == .array) {
+            for (value.array.items) |*element| try resolveReference(element, kind, references);
+        } else try resolveReference(value, kind, references);
+    }
+
+    var resolved: std.json.ObjectMap = .{};
+    defer resolved.deinit(a);
+    try resolved.put(a, name, payload);
+    const edit = try std.json.parseFromValueLeaky(Edit, a, .{ .object = resolved }, .{});
+    const next_point = doc.next_id;
+    const next_group = doc.anim.data.scene.next_id;
+    try edit.apply(doc);
+    if (edit == .ungroup) {
+        var bindings = references.valueIterator();
+        while (bindings.next()) |entry| {
+            if (entry.kind == .group and entry.id == edit.ungroup.group) entry.id = std.math.maxInt(u32);
+        }
+    }
+    if (binding) |entry| entry.id = if (entry.kind == .group) next_group else next_point;
+}
+
+fn oneOf(key: []const u8, names: []const []const u8) bool {
+    for (names) |name| if (std.mem.eql(u8, key, name)) return true;
+    return false;
+}
+
+fn resolveReference(value: *std.json.Value, kind: ReferenceKind, references: *const std.StringHashMapUnmanaged(Reference)) !void {
+    if (value.* != .string) return;
+    const symbol = value.string;
+    if (symbol.len < 2 or symbol[0] != '@') return error.InvalidReferenceName;
+    const reference = references.get(symbol[1..]) orelse return error.UnknownReference;
+    if (reference.kind != kind) return error.WrongReferenceKind;
+    if (reference.id == 0 or reference.id == std.math.maxInt(u32)) return error.UnknownReference;
+    value.* = .{ .integer = reference.id };
+}
+
 /// Check the result of the edit, including mirrored points and topology
 /// changes that did not explicitly name a locked member.
 pub fn checkLocks(before: *const Document, after: *const Document) !void {

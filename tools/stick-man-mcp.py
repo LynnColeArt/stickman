@@ -28,11 +28,14 @@ PROJECT_SUFFIX = (".stick", ".stick.json")
 PROJECT_LIMIT = 64 * 1024 * 1024
 COMPRESSED_LIMIT = 32 * 1024 * 1024
 PointId = Annotated[int, Field(strict=True, ge=1, le=2**32 - 1)]
+ReferenceName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_-]{0,63}$")]
+BatchReference = Annotated[str, Field(pattern=r"^@[A-Za-z_][A-Za-z0-9_-]{0,63}$")]
+EditId = PointId | BatchReference
 Coordinate = Annotated[float, Field(strict=True, ge=-100, le=100)]
 Dimension = Annotated[float, Field(strict=True, ge=0.04, le=6)]
 Size = Annotated[tuple[Dimension, Dimension, Dimension], Field(description="Width, height, depth in meters")]
 Position = Annotated[tuple[Coordinate, Coordinate, Coordinate], Field(description="X, Y, Z in meters, with Y up")]
-Endpoints = Annotated[tuple[PointId, PointId], Field(description="The two point IDs, in either order")]
+Endpoints = Annotated[tuple[EditId, EditId], Field(description="The two point IDs, in either order")]
 ColorChannel = Annotated[float, Field(strict=True, ge=0, le=1)]
 Scale = Annotated[float, Field(strict=True, ge=0.1, le=3)]
 Frame = Annotated[int, Field(strict=True, ge=1, le=2**32 - 1)]
@@ -47,13 +50,14 @@ class Edit(BaseModel):
 
 class AddPoint(Edit):
     op: Literal["add_point"]
+    bind: ReferenceName | None = Field(None, alias="as", description="Reference this new ID later in this batch as @name")
     position: Position
     size: Size = (0.4, 0.4, 0.4)
 
 
 class UpdatePoint(Edit):
     op: Literal["update_point"]
-    id: PointId
+    id: EditId
     position: Position | None = None
     size: Size | None = None
     negative: bool | None = None
@@ -61,7 +65,7 @@ class UpdatePoint(Edit):
 
 class DeletePoint(Edit):
     op: Literal["delete_point"]
-    id: PointId
+    id: EditId
 
 
 class Connect(Edit):
@@ -71,6 +75,7 @@ class Connect(Edit):
 
 class SplitBranch(Edit):
     op: Literal["split_branch"]
+    bind: ReferenceName | None = Field(None, alias="as", description="Reference this new ID later in this batch as @name")
     endpoints: Endpoints
 
 
@@ -88,7 +93,7 @@ class Disconnect(Edit):
 
 class SetObjectColor(Edit):
     op: Literal["set_object_color"]
-    id: PointId
+    id: EditId
     rgb: Annotated[tuple[ColorChannel, ColorChannel, ColorChannel], Field(description="sRGB values from 0 to 1")]
 
 
@@ -110,17 +115,18 @@ class FrameRange(BaseModel):
 class CreateGroup(Edit):
     """Group whole connected objects or groups. Use hierarchy.next_id for the next ID."""
     op: Literal["create_group"]
+    bind: ReferenceName | None = Field(None, alias="as", description="Reference this new ID later in this batch as @name")
     name: str
-    points: list[PointId] = Field(default_factory=list)
-    groups: list[PointId] = Field(default_factory=list)
-    parent: PointId | None = None
+    points: list[EditId] = Field(default_factory=list)
+    groups: list[EditId] = Field(default_factory=list)
+    parent: EditId | None = None
     pivot: Position | None = None
     frame: Frame = 1
 
 
 class UpdateGroup(Edit):
     op: Literal["update_group"]
-    group: PointId
+    group: EditId
     name: str | None = None
     pivot: Position | None = None
     hidden: bool | None = None
@@ -130,23 +136,23 @@ class UpdateGroup(Edit):
 class Reparent(Edit):
     """Move objects/groups under parent (null for root), preserving the specified frame."""
     op: Literal["reparent"]
-    points: list[PointId] = Field(default_factory=list)
-    groups: list[PointId] = Field(default_factory=list)
-    parent: PointId | None = None
+    points: list[EditId] = Field(default_factory=list)
+    groups: list[EditId] = Field(default_factory=list)
+    parent: EditId | None = None
     frame: Frame = 1
 
 
 class Ungroup(Edit):
     """Dissolve one group at frame, keeping its children's own animation."""
     op: Literal["ungroup"]
-    group: PointId
+    group: EditId
     frame: Frame = 1
 
 
 class SetGroupKey(Edit):
     """One local transform key. XYZ Euler radians, uniform scale, relative translation."""
     op: Literal["set_group_key"]
-    group: PointId
+    group: EditId
     frame: Frame
     position: tuple[Offset, Offset, Offset] | None = None
     radians: tuple[Offset, Offset, Offset] | None = None
@@ -155,14 +161,14 @@ class SetGroupKey(Edit):
 
 class RemoveGroupKey(Edit):
     op: Literal["remove_group_key"]
-    group: PointId
+    group: EditId
     frame: Frame
 
 
 class RenameLayer(Edit):
     op: Literal["rename_layer"]
     name: str = Field(description="Timeline label, up to 64 UTF-8 bytes. Empty restores the default.")
-    point: PointId | None = Field(default=None, description="Any point in the object to name")
+    point: EditId | None = Field(default=None, description="Any point in the object to name")
     edge: Endpoints | None = Field(default=None, description="Existing bend row")
     shape: ShapeIndex | None = None
 
@@ -184,20 +190,20 @@ class SetExportRange(Edit):
 
 class SetPositionKey(Edit):
     op: Literal["set_position_key"]
-    point: PointId
+    point: EditId
     frame: Frame
     position: tuple[Offset, Offset, Offset] = Field(description="Object offset from its rest position in meters, XYZ")
 
 
 class RemovePositionKey(Edit):
     op: Literal["remove_position_key"]
-    point: PointId
+    point: EditId
     frame: Frame
 
 
 class SetAnimationRoot(Edit):
     op: Literal["set_animation_root"]
-    root: PointId | None = Field(description="Root point ID, or null for automatic selection")
+    root: EditId | None = Field(description="Root point ID, or null for automatic selection")
 
 
 class SetBendKey(Edit):
@@ -272,10 +278,30 @@ class ViewportResult(SavedFile):
     camera: View
 
 
-class ModelResult(SavedFile):
-    camera: View | None = None
-    pose_frame: float | None = None
+class EditorState(SavedFile):
     revision: Revision
+    playhead: Frame | None = None
+    playing: bool | None = None
+    selection: dict[str, int | dict] | None = None
+    pose_frame: float | None = None
+
+
+class NamedObject(BaseModel):
+    kind: Literal["point", "group"]
+    id: PointId
+    name: str
+    group_path: list[str]
+    pivot: tuple[float, float, float]
+    keyframes: list[Frame]
+
+
+class NamedObjects(BaseModel):
+    revision: Revision
+    objects: list[NamedObject]
+
+
+class ModelResult(EditorState):
+    camera: View | None = None
     model: dict[str, Any]
     file_path: str | None = None
     dirty: bool | None = None
@@ -322,10 +348,24 @@ def live_socket(session_id: str) -> Path:
 
 
 def native_operations(operations: list[Edit]) -> list[dict]:
-    return [
-        {operation.op: operation.model_dump(mode="json", exclude={"op"})}
-        for operation in operations
-    ]
+    batch = []
+    for operation in operations:
+        payload = operation.model_dump(mode="json", by_alias=True, exclude={"op"})
+        if payload.get("as") is None:
+            payload.pop("as", None)
+        batch.append({operation.op: payload})
+    return batch
+
+
+def uses_batch_references(payload: dict) -> bool:
+    if "as" in payload:
+        return True
+    for field in ("id", "point", "root", "points", "endpoints", "edge", "group", "parent", "groups"):
+        value = payload.get(field)
+        values = value if isinstance(value, list) else [value]
+        if any(isinstance(item, str) for item in values):
+            return True
+    return False
 
 
 def default_binary() -> Path:
@@ -354,7 +394,8 @@ def create_server(root: Path, binary: Path) -> FastMCP:
             "For unsaved edits in the desktop editor, use list_live_models and pass its live: ID as path. "
             "Use inspect_model to read point IDs and the current revision before editing. "
             "Check the silhouette and depth with render_preview from different angles. "
-            "Use set_viewport to move the shared camera and export_glb to save a mesh."
+            "Use set_viewport and set_timeline to guide the shared editor, find_objects and select_object "
+            "to identify and highlight named objects, and export_glb to save a mesh."
         ),
     )
 
@@ -395,6 +436,8 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         if status in {"invalid", "busy"}:
             message = result["message"]
             raise ValueError({
+                "SurfacePending": "The editor is generating the surface. Retry when it finishes.",
+                "NoAnimation": "Add animation keys before starting playback.",
                 "UntitledProject": "Use save_project_as to give this project a filename.",
                 "UnsavedChanges": "Save the current project's unsaved changes before switching projects.",
                 "PathAlreadyExists": "That project already exists. Choose a new filename.",
@@ -405,7 +448,9 @@ def create_server(root: Path, binary: Path) -> FastMCP:
     def live_model_result(path: str, result: dict) -> ModelResult:
         return ModelResult(path=path, revision=result["revision"], model=json.loads(result["model"]),
                            file_path=result.get("file_path"), dirty=result.get("dirty"),
-                           camera=result.get("camera"), pose_frame=result.get("pose_frame"))
+                           camera=result.get("camera"), pose_frame=result.get("pose_frame"),
+                           playhead=result.get("playhead"), playing=result.get("playing"),
+                           selection=result.get("selection"))
 
     @server.tool()
     async def list_live_models() -> LiveModels:
@@ -635,6 +680,93 @@ def create_server(root: Path, binary: Path) -> FastMCP:
                                     view=view.model_dump(exclude_none=True))
         return ViewportResult(path=path, revision=result["revision"], camera=result["camera"])
 
+    async def editor_command(path: str, revision: str, action: str, **params) -> EditorState:
+        match = LIVE_PATH.fullmatch(path)
+        if not match:
+            raise ValueError("Use a live: ID returned by list_live_models.")
+        result = await live_request(match[1], action, revision=revision, **params)
+        return EditorState(path=path, **result)
+
+    @server.tool()
+    async def set_timeline(
+        path: str, revision: Revision, action: Literal["seek", "play", "pause"],
+        frame: Frame | None = None,
+    ) -> EditorState:
+        """Seek, play or pause the shared editor timeline. Seeking pauses and reveals the frame."""
+        if (action == "seek") != (frame is not None):
+            raise ValueError("Supply frame exactly when action is seek.")
+        transport = {"seek": frame} if action == "seek" else {action: {}}
+        return await editor_command(path, revision, "set_timeline", transport=transport)
+
+    @server.tool()
+    async def select_object(
+        path: str, revision: Revision, kind: Literal["point", "group", "clear"],
+        id: PointId | None = None,
+    ) -> EditorState:
+        """Highlight a group or connected object by ID in the viewport and reveal its timeline row."""
+        if (kind == "clear") != (id is None):
+            raise ValueError("Supply id for a point or group. Omit it to clear selection.")
+        selection = {"clear": {}} if kind == "clear" else {kind: id}
+        return await editor_command(path, revision, "select_object", selection=selection)
+
+    @server.tool()
+    async def find_objects(
+        path: str, name: str,
+    ) -> NamedObjects:
+        """Find named groups and objects by case-insensitive substring. Return IDs, parents, pivots and keys."""
+        if not (query := name.strip().casefold()):
+            raise ValueError("Supply part or all of an object or group name.")
+        snapshot = await inspect_model(path)
+        model = snapshot.model
+        animation = model.get("animation", {})
+        hierarchy = animation.get("hierarchy", {})
+        groups = {g["id"]: g for g in hierarchy.get("groups", [])}
+        parents = {m["point"]: m["link"].get("parent") for m in hierarchy.get("members", [])}
+        positions = {p["id"]: p["position"] for p in model["points"]}
+        group_keys: dict[int, set[int]] = {}
+        for key in hierarchy.get("keys", []):
+            group_keys.setdefault(key["group"], set()).add(key["frame"])
+
+        def ancestors(parent: int | None) -> list[str]:
+            names = []
+            while parent in groups:
+                group = groups[parent]
+                names.append(group["name"])
+                parent = group["link"].get("parent")
+            return names[::-1]
+
+        matches = []
+        for id, group in groups.items():
+            if query in group["name"].casefold():
+                matches.append(NamedObject(kind="group", id=id, name=group["name"],
+                                           group_path=ancestors(group["link"].get("parent")),
+                                           pivot=group["pivot"], keyframes=sorted(group_keys.get(id, ()))))
+        named_points = [item for item in animation.get("object_names", []) if query in item["name"].casefold()]
+        # Position and bend tracks can be stored on non-root members.
+        components = {id: id for id in positions}
+
+        def root(id: int) -> int:
+            while components[id] != id:
+                components[id] = components[components[id]]
+                id = components[id]
+            return id
+
+        for edge in model.get("edges", []):
+            components[root(edge["a"])] = root(edge["b"])
+        object_keys: dict[int, set[int]] = {}
+        for track in animation.get("tracks", []):
+            point = track.get("point") if track.get("kind") == "position" else (
+                track["edge"][0] if track.get("kind") == "bend" else None
+            )
+            if point in components:
+                object_keys.setdefault(root(point), set()).update(key["frame"] for key in track["keys"])
+        for item in named_points:
+            id = item["point"]
+            matches.append(NamedObject(kind="point", id=id, name=item["name"],
+                                       group_path=ancestors(parents.get(id)), pivot=positions[id],
+                                       keyframes=sorted(object_keys.get(root(id), ()))))
+        return NamedObjects(revision=snapshot.revision, objects=matches)
+
     async def project_command(path: str, revision: str, action: str, file_path: str | None = None) -> ModelResult:
         match = LIVE_PATH.fullmatch(path)
         if not match:
@@ -675,7 +807,8 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         """Apply one batch to a .stick or .stick.json file or shared live: model at its latest revision.
 
         A live batch is one undo step and leaves saving to the editor. New point IDs start at
-        model.next_id. Setting a point or branch negative enables Fused mode.
+        model.next_id. Use "as" on a new point, split or group to refer to its ID as
+        "@name" in later operations in the same batch. Setting a point or branch negative enables Fused mode.
         Frames start at 1. Position keys translate the connected object relative to rest.
         Bend keys use XYZ radians. Shape indices start at 0. Playback stays in the editor.
         For rename_layer specify exactly one of point, edge or shape.
@@ -686,7 +819,12 @@ def create_server(root: Path, binary: Path) -> FastMCP:
         current frame to reparent or ungroup to preserve that pose.
         """
         if match := LIVE_PATH.fullmatch(path):
-            result = await live_request(match[1], "edit", revision=revision, operations=native_operations(operations))
+            batch = native_operations(operations)
+            # Every symbolic reference requires a creation binding in this batch.
+            # Route unknown references there too so the native parser can report them by operation.
+            named = any(uses_batch_references(payload) for operation in batch for payload in operation.values())
+            request = {"named_operations" if named else "operations": batch}
+            result = await live_request(match[1], "edit", revision=revision, **request)
             return live_model_result(path, result)
         return await asyncio.to_thread(edit_file, path, revision, operations)
 
@@ -695,11 +833,17 @@ def create_server(root: Path, binary: Path) -> FastMCP:
             return (await live_request(match[1]))["model"].encode()
         return read_project(workspace_path(path, PROJECT_SUFFIX))
 
-    def make_artifact(original: bytes, output: str, suffix: str, command: str, overwrite: bool, *options: str) -> bytes:
+    def make_artifact(original: bytes, output: str, suffix: str, command: str, overwrite: bool, *options: str,
+                      operations: Operations | None = None) -> bytes:
         destination = workspace_path(output, suffix)
         with TemporaryDirectory(dir=destination.parent) as directory:
             source = Path(directory) / "source.stick.json"
-            source.write_bytes(original)
+            if operations:
+                scratch = Path(directory) / "edit"
+                scratch.mkdir()
+                source = apply_edits(scratch, original, operations)
+            else:
+                source.write_bytes(original)
             staged = Path(directory) / destination.name
             run_native(command, source, staged, *options)
             preview = staged.read_bytes() if suffix == ".png" else b""
@@ -713,27 +857,35 @@ def create_server(root: Path, binary: Path) -> FastMCP:
     async def render_preview(
         path: str, output: str, overwrite: bool = False, view: View | None = None,
         guides: bool = False, frame: Frame | None = None,
+        operations: Operations | None = None, revision: Revision | None = None,
     ) -> list[TextContent | ImageContent]:
         """Render a PNG privately. A live: preview starts at the editor's camera and pose.
 
         Override view with absolute yaw/pitch degrees, zoom, target or fit. Files start at
         the rest pose. Use frame to sample animation, and guides to show the skeleton.
+        Supply operations to preview tentative edits on a scratch copy. Repeat with a
+        different view or frame. Supply revision to ensure each preview uses the same base.
         """
         options = {"guides": guides, "view": view.model_dump(exclude_none=True) if view else {}}
         if match := LIVE_PATH.fullmatch(path):
             snapshot = await live_request(match[1])
             original = snapshot["model"].encode()
+            base_revision = snapshot["revision"]
             options["camera"] = snapshot.get("camera", {})
             options["frame"] = frame if frame is not None else snapshot.get("pose_frame")
         else:
-            original = await read_model(path)
+            original = await asyncio.to_thread(read_project, workspace_path(path, PROJECT_SUFFIX))
+            base_revision = hashlib.sha256(original).hexdigest()
             options["frame"] = frame
+        if revision is not None and base_revision != revision:
+            raise ValueError("The model changed. Inspect its latest revision before previewing.")
 
         def render() -> list[TextContent | ImageContent]:
-            png = make_artifact(original, output, ".png", "--render-view", overwrite, json.dumps(options))
+            png = make_artifact(original, output, ".png", "--render-view", overwrite,
+                                json.dumps(options), operations=operations)
             data = base64.b64encode(png).decode("ascii")
             return [
-                TextContent(type="text", text=f"Saved preview to {output}"),
+                TextContent(type="text", text=f"Saved preview to {output} (model revision {base_revision})"),
                 ImageContent(type="image", mimeType="image/png", data=data),
             ]
         return await asyncio.to_thread(render)

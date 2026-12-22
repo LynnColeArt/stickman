@@ -642,6 +642,58 @@ pub fn resetDocument() void {
     }
 }
 
+pub fn selectObject(selection: @import("live.zig").Selection) !void {
+    const doc = &ui.app.doc;
+    const scene = &doc.anim.data.scene;
+    const panel = thePanel();
+    const root: ?u32 = if (selection == .point) blk: {
+        const index = doc.index(selection.point) orelse return error.InvalidSelection;
+        const roots = try doc.objectRoots(ui.app.a);
+        defer ui.app.a.free(roots);
+        break :blk roots[index];
+    } else null;
+    var parent = switch (selection) {
+        .point => scene.links[doc.index(root.?).?].parent,
+        .group => (scene.get(selection.group) orelse return error.InvalidGroup).link.parent,
+        .clear => null,
+    };
+    try panel.selection.groups.ensureTotalCapacity(ui.app.a, 1);
+    try panel.selection.points.ensureTotalCapacity(ui.app.a, 1);
+    panel.selection.clear();
+    while (parent) |id| {
+        _ = panel.selection.closed.remove(id);
+        parent = scene.get(id).?.link.parent;
+    }
+    panel.selected_shape = null;
+    panel.selected_layer = root;
+    panel.selected_row = null;
+    ui.app.branch = null;
+    ui.app.selected = root;
+    switch (selection) {
+        .group => |id| {
+            panel.selection.active = id;
+            panel.selection.groups.putAssumeCapacity(id, {});
+        },
+        .point => panel.selection.points.appendAssumeCapacity(root.?),
+        .clear => {},
+    }
+    const rows = displayRows();
+    for (rows.items[0..rows.count], 0..) |row, index| {
+        const matches = switch (selection) {
+            .group => row.group == selection.group,
+            .point => row.object and row.layer == root,
+            .clear => false,
+        };
+        if (!matches) continue;
+        panel.selected_row = row.track;
+        if (index < panel.first_row or index - panel.first_row >= visible_rows) {
+            panel.first_row = index -| (visible_rows / 2);
+        }
+        break;
+    }
+    ui.refresh();
+}
+
 fn stripPress(area: ?*c.GtkWidget, event: ?*c.GdkEventButton, _: ?*anyopaque) callconv(.c) c.gboolean {
     _ = area;
     const e = event.?;

@@ -16,9 +16,11 @@ pub fn applyEdits(a: std.mem.Allocator, io: std.Io, source: []const u8, request_
 
     const request = try cwd.readFileAlloc(io, request_path, a, .limited(document.file_limit));
     defer a.free(request);
-    const parsed = try std.json.parseFromSlice([]edits.Edit, a, request, .{});
-    defer parsed.deinit();
-    if (edits.apply(&doc, parsed.value)) |failure| {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const operations = try std.json.parseFromSliceLeaky([]std.json.Value, scratch, request, .{});
+    if (edits.applyNamed(scratch, &doc, operations)) |failure| {
         std.debug.print("Edit {d} ({s}): {s}\n", .{ failure.index, failure.name, @errorName(failure.cause) });
         return error.InvalidEdit;
     }
