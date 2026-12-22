@@ -1,0 +1,139 @@
+name: Build and smoke-test Stick Man v0.5.0
+
+on:
+  push:
+    branches: [release-build/v0.5.0-native-mcp]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the release candidate and install dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          git checkout --detach HEAD^
+          test "$(git rev-parse HEAD)" = 93755a9adb0a59cd32a34a05a99df75ec8a448cc
+          test "$(uname -sm)" = 'Darwin arm64'
+          sw_vers
+          brew install gtk+3 librsvg shared-mime-info pkgconf uv zstd
+          archive=zig-aarch64-macos-0.16.0.tar.xz
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 -O "https://ziglang.org/download/0.16.0/$archive"
+          printf '%s  %s\n' 'b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489' "$archive" | shasum -a 256 -c
+          tar -xf "$archive"
+          printf '%s\n' "$RUNNER_TEMP/zig-aarch64-macos-0.16.0" >> "$GITHUB_PATH"
+      - name: Run native tests and build the Apple silicon package
+        run: |
+          set -euo pipefail
+          test "$(zig version)" = 0.16.0
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          zig build test -Dtarget=aarch64-macos.26.0 -Dcpu=apple_m1 -Doptimize=ReleaseSafe --summary all
+          tools/package-macos.sh 0.5.0
+      - name: Smoke-test the extracted archive
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/package-test"
+          mkdir -p "$output"
+          (
+            cd dist/0.5.0
+            shasum -a 256 -c SHA256SUMS-macos
+            ditto -x -k stick-man-0.5.0-macos-arm64.zip "$output"
+          )
+          tree="$output/stick-man-0.5.0-macos-arm64"
+          app="$tree/Stick Man.app"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --verify --strict --verbose "$app"
+          otool -L "$app/Contents/MacOS/stick-man" | grep libzstd
+          test "$(lipo -archs "$app/Contents/MacOS/stick-man")" = arm64
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = 0.5.0
+          "$tree/stick-man" --render "$tree/examples/gallery/luna-moth.stick.json" "$output/static.png"
+          "$tree/stick-man" --anim-demo "$output/gallery"
+          for clip in "$output"/gallery/*.glb; do cmp "$clip" "$tree/examples/gallery/$(basename "$clip")"; done
+          "$tree/stick-man" --ui-smoke "$output/ui"
+          STICK_MAN_TEST_BINARY="$tree/stick-man" uv run tools/test-stick-man-mcp.py
+          python3 - "$output" <<'PY'
+          import json
+          import struct
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          assert (root / "static.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+          assert (root / "ui" / "window.png").stat().st_size > 0
+          for name in ("stickman-walking", "fish-swimming", "tree-swaying"):
+              glb = (root / "gallery" / f"{name}.glb").read_bytes()
+              assert struct.unpack_from("<4sII", glb) == (b"glTF", 2, len(glb))
+              length = struct.unpack_from("<I", glb, 12)[0]
+              asset = json.loads(glb[20:20 + length])
+              assert asset["animations"][0]["samplers"] and asset["animations"][0]["channels"]
+          assert json.loads((root / "ui" / "ui.stick.json").read_text())["version"] == 6
+          assert json.loads((root / "ui" / "animation-authoring.stick.json").read_text())["version"] == 7
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: stick-man-0.5.0-macos-arm64
+          path: dist/0.5.0/*
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Install build and smoke-test dependencies
+        run: |
+          set -euo pipefail
+          git checkout --detach HEAD^
+          test "$(git rev-parse HEAD)" = 93755a9adb0a59cd32a34a05a99df75ec8a448cc
+          sudo apt-get update -qq
+          sudo apt-get install -y libgtk-3-dev libzstd-dev librsvg2-common xvfb xauth
+          cd "$RUNNER_TEMP"
+          archive=zig-x86_64-linux-0.16.0.tar.xz
+          curl --fail --silent --show-error --location --retry 3 -O "https://ziglang.org/download/0.16.0/$archive"
+          printf '%s  %s\n' '70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00' "$archive" | sha256sum -c
+          tar -xf "$archive"
+          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.16.0" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/uv"
+          "$RUNNER_TEMP/uv/bin/pip" install uv
+          printf '%s\n' "$RUNNER_TEMP/uv/bin" >> "$GITHUB_PATH"
+      - name: Build and smoke-test the x86-64 package
+        run: |
+          set -euo pipefail
+          zig build test -Dcpu=baseline -Doptimize=ReleaseSafe --summary all
+          tools/package-linux.sh 0.5.0
+          (
+            cd dist/0.5.0
+            sha256sum -c SHA256SUMS
+          )
+          tar -xzf dist/0.5.0/stick-man-0.5.0-linux-x86_64.tar.gz -C "$RUNNER_TEMP"
+          tree="$RUNNER_TEMP/stick-man-0.5.0-linux-x86_64"
+          mkdir -p "$RUNNER_TEMP/config" "$RUNNER_TEMP/ui"
+          NO_AT_BRIDGE=1 XDG_CONFIG_HOME="$RUNNER_TEMP/config" xvfb-run -a -s '-screen 0 1600x1000x24' \
+            "$tree/stick-man" --ui-smoke "$RUNNER_TEMP/ui"
+          test -s "$RUNNER_TEMP/ui/window.png"
+          "$tree/stick-man" --render "$tree/examples/gallery/luna-moth.stick.json" "$RUNNER_TEMP/moth.png"
+          "$tree/stick-man" --anim-demo "$RUNNER_TEMP/gallery"
+          for clip in "$RUNNER_TEMP"/gallery/*.glb; do cmp "$clip" "$tree/examples/gallery/$(basename "$clip")"; done
+          STICK_MAN_TEST_BINARY="$tree/stick-man" uv run tools/test-stick-man-mcp.py
+          NO_AT_BRIDGE=1 STICK_MAN_TEST_BINARY="$tree/stick-man" xvfb-run -a -s '-screen 0 1600x1000x24' \
+            uv run tools/test-stick-man-live-mcp.py
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: stick-man-0.5.0-linux
+          path: dist/0.5.0/*
+          if-no-files-found: error
+          retention-days: 7
