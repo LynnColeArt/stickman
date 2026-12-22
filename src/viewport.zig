@@ -50,6 +50,104 @@ pub const Camera = struct {
     }
 };
 
+const CompassFace = struct {
+    normal: V,
+    up: V,
+    tint: [3]f64,
+};
+
+const compass_faces = [6]CompassFace{
+    .{ .normal = .{ 1, 0, 0 }, .up = .{ 0, 1, 0 }, .tint = .{ 0.91, 0.42, 0.45 } },
+    .{ .normal = .{ -1, 0, 0 }, .up = .{ 0, 1, 0 }, .tint = .{ 0.91, 0.42, 0.45 } },
+    .{ .normal = .{ 0, 1, 0 }, .up = .{ 0, 0, -1 }, .tint = .{ 0.49, 0.81, 0.55 } },
+    .{ .normal = .{ 0, -1, 0 }, .up = .{ 0, 0, 1 }, .tint = .{ 0.49, 0.81, 0.55 } },
+    .{ .normal = .{ 0, 0, 1 }, .up = .{ 0, 1, 0 }, .tint = .{ 0.45, 0.69, 0.98 } },
+    .{ .normal = .{ 0, 0, -1 }, .up = .{ 0, 1, 0 }, .tint = .{ 0.45, 0.69, 0.98 } },
+};
+
+const Compass = struct {
+    cr: ?*c.cairo_t,
+    right: V,
+    down: V,
+    x: f64,
+    y: f64,
+    half: f32,
+
+    fn project(self: Compass, world: V) [2]f64 {
+        return .{
+            self.x + s.dot(world, self.right) * self.half,
+            self.y + s.dot(world, self.down) * self.half,
+        };
+    }
+
+    fn path(self: Compass, normal: V, right: V, up: V, points: []const [2]f32) void {
+        for (points, 0..) |point, index| {
+            const world = s.add(normal, s.add(s.scale(right, point[0]), s.scale(up, point[1])));
+            const screen = self.project(world);
+            if (index == 0) c.cairo_move_to(self.cr, screen[0], screen[1]) else c.cairo_line_to(self.cr, screen[0], screen[1]);
+        }
+    }
+
+    fn face(self: Compass, item: CompassFace, index: usize, facing: f32) void {
+        const across = s.cross(item.up, item.normal);
+        self.path(item.normal, across, item.up, &.{ .{ -1, -1 }, .{ 1, -1 }, .{ 1, 1 }, .{ -1, 1 } });
+        c.cairo_close_path(self.cr);
+        const shade: f64 = 0.25 + 0.25 * facing;
+        const tint = item.tint;
+        c.cairo_set_source_rgb(self.cr, tint[0] * shade, tint[1] * shade, tint[2] * shade);
+        c.cairo_fill_preserve(self.cr);
+        c.cairo_set_source_rgb(self.cr, 0.11 + tint[0] * 0.39, 0.11 + tint[1] * 0.39, 0.11 + tint[2] * 0.39);
+        c.cairo_set_line_width(self.cr, 1);
+        c.cairo_stroke(self.cr);
+
+        // The signs and letters use face-local coordinates, so the whole
+        // label foreshortens and turns with its face.
+        if (facing < 0.14) return;
+        c.cairo_set_source_rgba(self.cr, 0.96, 0.98, 1, @min(1, (facing - 0.14) / 0.22));
+        c.cairo_set_line_width(self.cr, 1.65);
+        self.path(item.normal, across, item.up, &.{ .{ -0.61, 0 }, .{ -0.28, 0 } });
+        if (index % 2 == 0) self.path(item.normal, across, item.up, &.{ .{ -0.445, -0.17 }, .{ -0.445, 0.17 } });
+        switch (index / 2) {
+            0 => {
+                self.path(item.normal, across, item.up, &.{ .{ -0.04, 0.30 }, .{ 0.47, -0.30 } });
+                self.path(item.normal, across, item.up, &.{ .{ -0.04, -0.30 }, .{ 0.47, 0.30 } });
+            },
+            1 => {
+                self.path(item.normal, across, item.up, &.{ .{ -0.04, 0.30 }, .{ 0.215, 0 }, .{ 0.47, 0.30 } });
+                self.path(item.normal, across, item.up, &.{ .{ 0.215, 0 }, .{ 0.215, -0.30 } });
+            },
+            2 => self.path(item.normal, across, item.up, &.{ .{ -0.04, 0.30 }, .{ 0.47, 0.30 }, .{ -0.04, -0.30 }, .{ 0.47, -0.30 } }),
+            else => unreachable,
+        }
+        c.cairo_stroke(self.cr);
+    }
+};
+
+pub fn drawCompass(cr: ?*c.cairo_t, camera: Camera, width: f64, height: f64) void {
+    if (@min(width, height) < 96) return;
+    const compass: Compass = .{
+        .cr = cr,
+        .right = camera.right(),
+        .down = s.scale(camera.up(), -1),
+        .x = width - 55,
+        .y = 55,
+        .half = 22,
+    };
+    c.cairo_save(cr);
+    defer c.cairo_restore(cr);
+    c.cairo_arc(cr, compass.x, compass.y, 42, 0, 2 * std.math.pi);
+    c.cairo_set_source_rgba(cr, 0.045, 0.059, 0.075, 0.86);
+    c.cairo_fill_preserve(cr);
+    c.cairo_set_source_rgba(cr, 0.31, 0.39, 0.47, 0.55);
+    c.cairo_set_line_width(cr, 1);
+    c.cairo_stroke(cr);
+    const toward = s.cross(compass.down, compass.right);
+    for (compass_faces, 0..) |face, index| {
+        const facing = s.dot(face.normal, toward);
+        if (facing > 0.001) compass.face(face, index, facing);
+    }
+}
+
 /// Shared by the live camera and offline renders. Values are absolute so a
 /// client can restore the previous view without replaying pointer gestures.
 pub const View = struct {

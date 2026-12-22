@@ -602,7 +602,9 @@ fn draw(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboole
     // or playback. The final antialiased redraw releases the arena.
     defer _ = app.draw_scratch.reset(if (moving) .{ .retain_with_limit = 64 * 1024 * 1024 } else .free_all);
     const doc = displayedDocument();
-    viewport.drawWithSamples(app.draw_scratch.allocator(), cr, c.gtk_widget_get_allocated_width(app.area), c.gtk_widget_get_allocated_height(app.area), doc, displayedMesh(), app.camera, app.selected, app.branch, app.guides, if (moving) 1 else 2) catch |err| {
+    const width = c.gtk_widget_get_allocated_width(app.area);
+    const height = c.gtk_widget_get_allocated_height(app.area);
+    viewport.drawWithSamples(app.draw_scratch.allocator(), cr, width, height, doc, displayedMesh(), app.camera, app.selected, app.branch, app.guides, if (moving) 1 else 2) catch |err| {
         report(err);
         return 1;
     };
@@ -611,8 +613,9 @@ fn draw(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.gboole
             panel.selected_layer
         else
             null;
-        viewport.highlightSelection(app.draw_scratch.allocator(), cr, &doc, app.camera, panel.selection.active, object, @floatFromInt(c.gtk_widget_get_allocated_width(app.area)), @floatFromInt(c.gtk_widget_get_allocated_height(app.area)));
+        viewport.highlightSelection(app.draw_scratch.allocator(), cr, &doc, app.camera, panel.selection.active, object, @floatFromInt(width), @floatFromInt(height));
     }
+    viewport.drawCompass(cr, app.camera, @floatFromInt(width), @floatFromInt(height));
     return 1;
 }
 pub fn togglePlayClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
