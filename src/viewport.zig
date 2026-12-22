@@ -83,7 +83,7 @@ const Compass = struct {
             .down = s.scale(camera.up(), -1),
             .x = width - 55,
             .y = 55,
-            .half = 22,
+            .half = 19,
         };
     }
 
@@ -152,7 +152,8 @@ pub fn drawCompass(cr: ?*c.cairo_t, camera: Camera, width: f64, height: f64) voi
 /// so a click exactly along a shared edge picks the face drawn last.
 pub fn snapCompass(camera: Camera, width: f64, height: f64, x: f64, y: f64) ?Camera {
     const compass = Compass.init(null, camera, width, height) orelse return null;
-    if (@abs(x - compass.x) > 42 or @abs(y - compass.y) > 42) return null;
+    const reach = 2 * @as(f64, compass.half);
+    if (@abs(x - compass.x) > reach or @abs(y - compass.y) > reach) return null;
     const toward = s.cross(compass.down, compass.right);
     var index = compass_faces.len;
     while (index > 0) {
