@@ -1,7 +1,7 @@
 # Provenance
 
-Stick Man is self-contained: its only imports are the vendored
-`scoundrill-geometry` module, system GTK/Cairo and Zig's standard library.
+Stick Man uses vendored Scoundrill Geometry and the mcp.zig JSON-RPC codec,
+system GTK/Cairo and Zstandard, and Zig’s standard library.
 This file records where and how component code was brought into the repo.
 
 ## `src/frame_timeline.zig`
@@ -39,3 +39,11 @@ The preview originally copied the animation codec at `9ec31f0`. The
 vendor now tracks Scoundrill Geometry commit `0b45e98bef047bad341bc73b1b1ab98495015d70`.
 The refresh replaces `src/gltf.zig` and `src/math.zig` with the canonical files.
 `UPSTREAM.json` records the upstream hashes and the existing comment overrides.
+
+
+## `vendor/mcp-codec`
+
+The native MCP transport parses JSON-RPC with the MIT-licensed mcp.zig 0.0.6
+codec. The two unmodified source files and their license are pinned in
+`vendor/mcp-codec/UPSTREAM.txt`. Stick Man implements MCP version negotiation,
+tools, and live subscriptions against its existing shared editor protocol.

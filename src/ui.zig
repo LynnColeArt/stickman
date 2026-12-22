@@ -1847,8 +1847,8 @@ const source_disclosure =
     \\<b>Additional desktop runtime components</b>
     \\<a href="https://gitlab.gnome.org/GNOME/librsvg">librsvg</a> and <a href="https://gitlab.freedesktop.org/xdg/shared-mime-info">Shared MIME-info</a>
     \\
-    \\<b>Optional local MCP server</b>
-    \\<a href="https://github.com/python/cpython">Python</a>, <a href="https://github.com/astral-sh/uv">uv</a>, <a href="https://github.com/modelcontextprotocol/python-sdk">MCP Python SDK</a>, <a href="https://github.com/agronholm/anyio">AnyIO</a>, and <a href="https://github.com/pydantic/pydantic">Pydantic</a>
+    \\<b>Native MCP server</b>
+    \\<a href="https://github.com/muhammad-fiaz/mcp.zig">mcp.zig JSON-RPC codec</a> (MIT)
     \\
     \\The source and distribution packages include license notices for bundled code.
 ;

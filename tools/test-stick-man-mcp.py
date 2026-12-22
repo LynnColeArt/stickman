@@ -7,6 +7,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -27,8 +28,11 @@ async def check(workspace: Path) -> None:
     shutil.copyfile(ROOT / "examples" / "gallery" / "fish-swimming.stick.json", animated)
     animated_before = animated.read_bytes()
     animation = json.loads(animated_before)["animation"]
-    server = StdioServerParameters(command="uv", args=[
-        "run", str(ROOT / "tools" / "stick-man-mcp.py"), "--workspace", str(workspace),
+    packaged = ROOT / "stick-man"
+    default = packaged if packaged.exists() else ROOT / "zig-out" / "bin" / "stick-man"
+    binary = Path(os.environ.get("STICK_MAN_TEST_BINARY", default)).resolve()
+    server = StdioServerParameters(command=str(binary), args=[
+        "--mcp", "--workspace", str(workspace),
     ], env={"DISPLAY": "", "WAYLAND_DISPLAY": ""})
 
     async with stdio_client(server) as (reader, writer), ClientSession(reader, writer) as client:

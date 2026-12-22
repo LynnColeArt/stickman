@@ -8,6 +8,8 @@ pub fn build(b: *std.Build) void {
     core.link_libc = true;
     core.linkSystemLibrary("zstd", .{});
     const app = b.addExecutable(.{ .name = "stick-man", .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "core", .module = core }, .{ .name = "gtk", .module = gtk } } }) });
+    const mcp_codec = b.createModule(.{ .root_source_file = b.path("vendor/mcp-codec/jsonrpc.zig"), .target = target, .optimize = optimize });
+    app.root_module.addImport("mcp_codec", mcp_codec);
     app.root_module.linkSystemLibrary("gtk+-3.0", .{});
     b.installArtifact(app);
     const run = b.addRunArtifact(app);

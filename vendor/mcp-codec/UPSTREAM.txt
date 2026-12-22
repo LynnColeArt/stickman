@@ -1,0 +1,4 @@
+mcp.zig 0.0.6 (MIT)
+https://github.com/muhammad-fiaz/mcp.zig
+eb4f160307fa6875e10a2f0f9f914f5918f537d8
+Source subset: src/protocol/jsonrpc.zig and src/protocol/types.zig.

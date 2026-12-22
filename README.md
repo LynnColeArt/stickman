@@ -150,27 +150,24 @@ For APT or Homebrew installations, use `stick-man` on your PATH and point it at 
 
 ## MCP server
 
-Stick Man includes a local stdio MCP server for creating and editing `.stick` and `.stick.json` models, rendering PNG previews, and exporting GLB meshes. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) to run it. The Linux and macOS archives use the included executable. A source checkout uses the build described above.
+Stick Man includes a native local MCP server in the editor executable. The editor, CLI, and MCP server run without Python, uv, a separate server download, or an initial dependency install.
 
-Add this entry to an MCP client's server configuration. Use absolute paths to the server script and an existing workspace directory.
+Use the absolute path to the installed executable and an existing workspace directory in your MCP client configuration.
 
 ```json
 {
   "mcpServers": {
     "stick-man": {
-      "command": "uv",
-      "args": [
-        "run", "/path/to/stickman/tools/stick-man-mcp.py",
-        "--workspace", "/path/to/model-workspace"
-      ]
+      "command": "/absolute/path/to/stick-man",
+      "args": ["--mcp", "--workspace", "/absolute/path/to/model-workspace"]
     }
   }
 }
 ```
 
-With APT, set the script path to `/usr/share/stick-man/tools/stick-man-mcp.py`. With Homebrew, use `share/stick-man/tools/stick-man-mcp.py` under the prefix printed by `brew --prefix stick-man` and add `--binary` followed by the absolute executable path printed by `command -v stick-man`.
+For a package-manager install, `command -v stick-man` prints the executable path. The Apple silicon archive includes a `stick-man` link next to the app bundle. In a source checkout, use `zig-out/bin/stick-man` after building. Replace older `uv run .../stick-man-mcp.py` entries with this command.
 
-Use `--binary /path/to/stick-man` to select a different build that includes MCP support. The first launch uses uv to install the server's Python dependencies. Model and output paths in tool calls are relative to the workspace, and their parent directories must already exist.
+Model and output paths are relative to the workspace. Parent directories must exist.
 
 | Tool | What it does |
 | --- | --- |
@@ -213,7 +210,7 @@ Call `render_preview` with `{"path": "limb.stick.json", "output": "limb.png"}` o
 
 Positions are XYZ in meters with Y up. Point sizes are width, height, and depth. New models start with symmetry off and point IDs start at 1. In an existing project, added points are assigned IDs from the returned `model.next_id`. Branch operations identify branches by their two endpoint IDs. Tool discovery exposes the accepted operations and their fields. An invalid edit leaves the project untouched. If a revision is stale, inspect the project again before retrying. The desktop editor can open the same project files.
 
-Run `uv run tools/test-stick-man-mcp.py` after building to verify the MCP workflow over stdio.
+The interoperability tests use the Python MCP SDK as an independent client. They are development tools. Run `uv run tools/test-stick-man-mcp.py` for project operations and `xvfb-run -a uv run tools/test-stick-man-live-mcp.py` on Linux for the shared editor.
 
 ## License
 

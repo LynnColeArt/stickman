@@ -17,14 +17,15 @@ git archive "$commit" | tar -xf - -C "$stage/source"
 
 tree="$stage/$name"
 app="$tree/Stick Man.app"
-mkdir -p "$app/Contents/MacOS" "$tree/tools" "$tree/vendor/scoundrill-geometry"
+mkdir -p "$app/Contents/MacOS" "$tree/vendor/scoundrill-geometry"
 cd "$stage/source"
 zig build -Dtarget=aarch64-macos.26.0 -Dcpu=apple_m1 -Doptimize=ReleaseSafe
 install -m 755 zig-out/bin/stick-man "$app/Contents/MacOS/stick-man"
 ln -s 'Stick Man.app/Contents/MacOS/stick-man' "$tree/stick-man"
 cp -R README.md LICENSE assets examples licenses "$tree/"
-cp tools/stick-man-mcp.py "$tree/tools/"
 cp vendor/scoundrill-geometry/LICENSE "$tree/vendor/scoundrill-geometry/"
+mkdir -p "$tree/vendor/mcp-codec"
+cp vendor/mcp-codec/LICENSE vendor/mcp-codec/UPSTREAM.txt "$tree/vendor/mcp-codec/"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -59,7 +60,7 @@ Open Stick Man.app. File, Edit, View, and Help are in the macOS menu bar.
 Try File > Open and choose examples/gallery/luna-moth.stick.json.
 
 You can run ./stick-man for command-line rendering and GLB export.
-The tools folder includes the local MCP server. See README.md for setup.
+Run ./stick-man --mcp --workspace DIRECTORY for the local MCP server.
 
 This build is ad hoc signed and has no Apple notarization.
 See https://support.apple.com/en-us/102445 for first-launch alerts.

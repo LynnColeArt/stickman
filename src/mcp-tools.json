@@ -1,0 +1,4777 @@
+{
+  "editDefinitions": {
+    "AddPoint": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "add_point",
+          "title": "Op",
+          "type": "string"
+        },
+        "as": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Reference this new ID later in this batch as @name",
+          "title": "As"
+        },
+        "position": {
+          "description": "X, Y, Z in meters, with Y up",
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "maximum": 100,
+              "minimum": -100,
+              "type": "number"
+            },
+            {
+              "maximum": 100,
+              "minimum": -100,
+              "type": "number"
+            },
+            {
+              "maximum": 100,
+              "minimum": -100,
+              "type": "number"
+            }
+          ],
+          "title": "Position",
+          "type": "array"
+        },
+        "size": {
+          "default": [
+            0.4,
+            0.4,
+            0.4
+          ],
+          "description": "Width, height, depth in meters",
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "maximum": 6,
+              "minimum": 0.04,
+              "type": "number"
+            },
+            {
+              "maximum": 6,
+              "minimum": 0.04,
+              "type": "number"
+            },
+            {
+              "maximum": 6,
+              "minimum": 0.04,
+              "type": "number"
+            }
+          ],
+          "title": "Size",
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "position"
+      ],
+      "title": "AddPoint",
+      "type": "object"
+    },
+    "CaptureShape": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "capture_shape",
+          "title": "Op",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 48,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "name"
+      ],
+      "title": "CaptureShape",
+      "type": "object"
+    },
+    "Connect": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "connect",
+          "title": "Op",
+          "type": "string"
+        },
+        "endpoints": {
+          "description": "The two point IDs, in either order",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            }
+          ],
+          "title": "Endpoints",
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "endpoints"
+      ],
+      "title": "Connect",
+      "type": "object"
+    },
+    "CreateGroup": {
+      "additionalProperties": false,
+      "description": "Group whole connected objects or groups. Use hierarchy.next_id for the next ID.",
+      "properties": {
+        "op": {
+          "const": "create_group",
+          "title": "Op",
+          "type": "string"
+        },
+        "as": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Reference this new ID later in this batch as @name",
+          "title": "As"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "points": {
+          "items": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                "type": "string"
+              }
+            ]
+          },
+          "title": "Points",
+          "type": "array"
+        },
+        "groups": {
+          "items": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                "type": "string"
+              }
+            ]
+          },
+          "title": "Groups",
+          "type": "array"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent"
+        },
+        "pivot": {
+          "anyOf": [
+            {
+              "description": "X, Y, Z in meters, with Y up",
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "maximum": 100,
+                  "minimum": -100,
+                  "type": "number"
+                },
+                {
+                  "maximum": 100,
+                  "minimum": -100,
+                  "type": "number"
+                },
+                {
+                  "maximum": 100,
+                  "minimum": -100,
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pivot"
+        },
+        "frame": {
+          "default": 1,
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Frame",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "op",
+        "name"
+      ],
+      "title": "CreateGroup",
+      "type": "object"
+    },
+    "DeletePoint": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "delete_point",
+          "title": "Op",
+          "type": "string"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          ],
+          "title": "Id"
+        }
+      },
+      "required": [
+        "op",
+        "id"
+      ],
+      "title": "DeletePoint",
+      "type": "object"
+    },
+    "DeleteShape": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "delete_shape",
+          "title": "Op",
+          "type": "string"
+        },
+        "index": {
+          "description": "Zero-based index in animation.shapes",
+          "minimum": 0,
+          "title": "Index",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "op",
+        "index"
+      ],
+      "title": "DeleteShape",
+      "type": "object"
+    },
+    "Disconnect": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "disconnect",
+          "title": "Op",
+          "type": "string"
+        },
+        "endpoints": {
+          "description": "The two point IDs, in either order",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            }
+          ],
+          "title": "Endpoints",
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "endpoints"
+      ],
+      "title": "Disconnect",
+      "type": "object"
+    },
+    "FrameRange": {
+      "additionalProperties": false,
+      "properties": {
+        "first": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "First",
+          "type": "integer"
+        },
+        "last": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Last",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "first",
+        "last"
+      ],
+      "title": "FrameRange",
+      "type": "object"
+    },
+    "RemoveBendKey": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "remove_bend_key",
+          "title": "Op",
+          "type": "string"
+        },
+        "edge": {
+          "description": "The two point IDs, in either order",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            }
+          ],
+          "title": "Edge",
+          "type": "array"
+        },
+        "frame": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Frame",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "op",
+        "edge",
+        "frame"
+      ],
+      "title": "RemoveBendKey",
+      "type": "object"
+    },
+    "RemoveGroupKey": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "remove_group_key",
+          "title": "Op",
+          "type": "string"
+        },
+        "group": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          ],
+          "title": "Group"
+        },
+        "frame": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Frame",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "op",
+        "group",
+        "frame"
+      ],
+      "title": "RemoveGroupKey",
+      "type": "object"
+    },
+    "RemovePositionKey": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "remove_position_key",
+          "title": "Op",
+          "type": "string"
+        },
+        "point": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          ],
+          "title": "Point"
+        },
+        "frame": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Frame",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "op",
+        "point",
+        "frame"
+      ],
+      "title": "RemovePositionKey",
+      "type": "object"
+    },
+    "RemoveWeightKey": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "remove_weight_key",
+          "title": "Op",
+          "type": "string"
+        },
+        "shape": {
+          "description": "Zero-based index in animation.shapes",
+          "minimum": 0,
+          "title": "Shape",
+          "type": "integer"
+        },
+        "frame": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Frame",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "op",
+        "shape",
+        "frame"
+      ],
+      "title": "RemoveWeightKey",
+      "type": "object"
+    },
+    "RenameLayer": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "rename_layer",
+          "title": "Op",
+          "type": "string"
+        },
+        "name": {
+          "description": "Timeline label, up to 64 UTF-8 bytes. Empty restores the default.",
+          "title": "Name",
+          "type": "string"
+        },
+        "point": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Any point in the object to name",
+          "title": "Point"
+        },
+        "edge": {
+          "anyOf": [
+            {
+              "description": "The two point IDs, in either order",
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "anyOf": [
+                    {
+                      "maximum": 4294967295,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "anyOf": [
+                    {
+                      "maximum": 4294967295,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    {
+                      "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                      "type": "string"
+                    }
+                  ]
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Existing bend row",
+          "title": "Edge"
+        },
+        "shape": {
+          "anyOf": [
+            {
+              "description": "Zero-based index in animation.shapes",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Shape"
+        }
+      },
+      "required": [
+        "op",
+        "name"
+      ],
+      "title": "RenameLayer",
+      "type": "object"
+    },
+    "Reparent": {
+      "additionalProperties": false,
+      "description": "Move objects/groups under parent (null for root), preserving the specified frame.",
+      "properties": {
+        "op": {
+          "const": "reparent",
+          "title": "Op",
+          "type": "string"
+        },
+        "points": {
+          "items": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                "type": "string"
+              }
+            ]
+          },
+          "title": "Points",
+          "type": "array"
+        },
+        "groups": {
+          "items": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                "type": "string"
+              }
+            ]
+          },
+          "title": "Groups",
+          "type": "array"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent"
+        },
+        "frame": {
+          "default": 1,
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Frame",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "title": "Reparent",
+      "type": "object"
+    },
+    "SetAnimationRoot": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "set_animation_root",
+          "title": "Op",
+          "type": "string"
+        },
+        "root": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Root point ID, or null for automatic selection",
+          "title": "Root"
+        }
+      },
+      "required": [
+        "op",
+        "root"
+      ],
+      "title": "SetAnimationRoot",
+      "type": "object"
+    },
+    "SetBendKey": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "set_bend_key",
+          "title": "Op",
+          "type": "string"
+        },
+        "edge": {
+          "description": "The two point IDs, in either order",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            }
+          ],
+          "title": "Edge",
+          "type": "array"
+        },
+        "frame": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Frame",
+          "type": "integer"
+        },
+        "radians": {
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "maximum": 16,
+              "minimum": -16,
+              "type": "number"
+            },
+            {
+              "maximum": 16,
+              "minimum": -16,
+              "type": "number"
+            },
+            {
+              "maximum": 16,
+              "minimum": -16,
+              "type": "number"
+            }
+          ],
+          "title": "Radians",
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "edge",
+        "frame",
+        "radians"
+      ],
+      "title": "SetBendKey",
+      "type": "object"
+    },
+    "SetExportRange": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "set_export_range",
+          "title": "Op",
+          "type": "string"
+        },
+        "range": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FrameRange"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Inclusive export range, or null for the whole clip"
+        }
+      },
+      "required": [
+        "op",
+        "range"
+      ],
+      "title": "SetExportRange",
+      "type": "object"
+    },
+    "SetFrameRate": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "set_frame_rate",
+          "title": "Op",
+          "type": "string"
+        },
+        "fps": {
+          "maximum": 240,
+          "minimum": 1,
+          "title": "Fps",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "op",
+        "fps"
+      ],
+      "title": "SetFrameRate",
+      "type": "object"
+    },
+    "SetGroupKey": {
+      "additionalProperties": false,
+      "description": "One local transform key. XYZ Euler radians, uniform scale, relative translation.",
+      "properties": {
+        "op": {
+          "const": "set_group_key",
+          "title": "Op",
+          "type": "string"
+        },
+        "group": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          ],
+          "title": "Group"
+        },
+        "frame": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Frame",
+          "type": "integer"
+        },
+        "position": {
+          "anyOf": [
+            {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Position"
+        },
+        "radians": {
+          "anyOf": [
+            {
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Radians"
+        },
+        "scale": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 0.001,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scale"
+        }
+      },
+      "required": [
+        "op",
+        "group",
+        "frame"
+      ],
+      "title": "SetGroupKey",
+      "type": "object"
+    },
+    "SetLoop": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "set_loop",
+          "title": "Op",
+          "type": "string"
+        },
+        "loop": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FrameRange"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Inclusive playback range, or null to disable looping"
+        }
+      },
+      "required": [
+        "op",
+        "loop"
+      ],
+      "title": "SetLoop",
+      "type": "object"
+    },
+    "SetObjectColor": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "set_object_color",
+          "title": "Op",
+          "type": "string"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          ],
+          "title": "Id"
+        },
+        "rgb": {
+          "description": "sRGB values from 0 to 1",
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            }
+          ],
+          "title": "Rgb",
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "rgb"
+      ],
+      "title": "SetObjectColor",
+      "type": "object"
+    },
+    "SetPositionKey": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "set_position_key",
+          "title": "Op",
+          "type": "string"
+        },
+        "point": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          ],
+          "title": "Point"
+        },
+        "frame": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Frame",
+          "type": "integer"
+        },
+        "position": {
+          "description": "Object offset from its rest position in meters, XYZ",
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "title": "Position",
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "point",
+        "frame",
+        "position"
+      ],
+      "title": "SetPositionKey",
+      "type": "object"
+    },
+    "SetSurface": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "set_surface",
+          "title": "Op",
+          "type": "string"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "enum": [
+                "ordinary",
+                "fused"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mode"
+        },
+        "symmetry": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Symmetry"
+        },
+        "blend": {
+          "anyOf": [
+            {
+              "maximum": 0.5,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Blend"
+        },
+        "cell_size": {
+          "anyOf": [
+            {
+              "maximum": 0.5,
+              "minimum": 0.005,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cell Size"
+        },
+        "refine": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Refine"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "title": "SetSurface",
+      "type": "object"
+    },
+    "SetWeightKey": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "set_weight_key",
+          "title": "Op",
+          "type": "string"
+        },
+        "shape": {
+          "description": "Zero-based index in animation.shapes",
+          "minimum": 0,
+          "title": "Shape",
+          "type": "integer"
+        },
+        "frame": {
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Frame",
+          "type": "integer"
+        },
+        "weight": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Weight",
+          "type": "number"
+        }
+      },
+      "required": [
+        "op",
+        "shape",
+        "frame",
+        "weight"
+      ],
+      "title": "SetWeightKey",
+      "type": "object"
+    },
+    "SplitBranch": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "split_branch",
+          "title": "Op",
+          "type": "string"
+        },
+        "as": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Reference this new ID later in this batch as @name",
+          "title": "As"
+        },
+        "endpoints": {
+          "description": "The two point IDs, in either order",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            }
+          ],
+          "title": "Endpoints",
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "endpoints"
+      ],
+      "title": "SplitBranch",
+      "type": "object"
+    },
+    "Ungroup": {
+      "additionalProperties": false,
+      "description": "Dissolve one group at frame, keeping its children's own animation.",
+      "properties": {
+        "op": {
+          "const": "ungroup",
+          "title": "Op",
+          "type": "string"
+        },
+        "group": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          ],
+          "title": "Group"
+        },
+        "frame": {
+          "default": 1,
+          "maximum": 4294967295,
+          "minimum": 1,
+          "title": "Frame",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "op",
+        "group"
+      ],
+      "title": "Ungroup",
+      "type": "object"
+    },
+    "UpdateBranch": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "update_branch",
+          "title": "Op",
+          "type": "string"
+        },
+        "endpoints": {
+          "description": "The two point IDs, in either order",
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "anyOf": [
+                {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+                  "type": "string"
+                }
+              ]
+            }
+          ],
+          "title": "Endpoints",
+          "type": "array"
+        },
+        "scale": {
+          "anyOf": [
+            {
+              "description": "Width and depth multipliers",
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "maximum": 3,
+                  "minimum": 0.1,
+                  "type": "number"
+                },
+                {
+                  "maximum": 3,
+                  "minimum": 0.1,
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scale"
+        },
+        "negative": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Negative"
+        }
+      },
+      "required": [
+        "op",
+        "endpoints"
+      ],
+      "title": "UpdateBranch",
+      "type": "object"
+    },
+    "UpdateGroup": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "update_group",
+          "title": "Op",
+          "type": "string"
+        },
+        "group": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          ],
+          "title": "Group"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        },
+        "pivot": {
+          "anyOf": [
+            {
+              "description": "X, Y, Z in meters, with Y up",
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "maximum": 100,
+                  "minimum": -100,
+                  "type": "number"
+                },
+                {
+                  "maximum": 100,
+                  "minimum": -100,
+                  "type": "number"
+                },
+                {
+                  "maximum": 100,
+                  "minimum": -100,
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pivot"
+        },
+        "hidden": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Hidden"
+        },
+        "locked": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Locked"
+        }
+      },
+      "required": [
+        "op",
+        "group"
+      ],
+      "title": "UpdateGroup",
+      "type": "object"
+    },
+    "UpdatePoint": {
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "update_point",
+          "title": "Op",
+          "type": "string"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          ],
+          "title": "Id"
+        },
+        "position": {
+          "anyOf": [
+            {
+              "description": "X, Y, Z in meters, with Y up",
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "maximum": 100,
+                  "minimum": -100,
+                  "type": "number"
+                },
+                {
+                  "maximum": 100,
+                  "minimum": -100,
+                  "type": "number"
+                },
+                {
+                  "maximum": 100,
+                  "minimum": -100,
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Position"
+        },
+        "size": {
+          "anyOf": [
+            {
+              "description": "Width, height, depth in meters",
+              "maxItems": 3,
+              "minItems": 3,
+              "prefixItems": [
+                {
+                  "maximum": 6,
+                  "minimum": 0.04,
+                  "type": "number"
+                },
+                {
+                  "maximum": 6,
+                  "minimum": 0.04,
+                  "type": "number"
+                },
+                {
+                  "maximum": 6,
+                  "minimum": 0.04,
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Size"
+        },
+        "negative": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Negative"
+        }
+      },
+      "required": [
+        "op",
+        "id"
+      ],
+      "title": "UpdatePoint",
+      "type": "object"
+    }
+  },
+  "tools": [
+    {
+      "name": "list_live_models",
+      "description": "Find editor documents shared through File → Share Live with MCP.\n\nUse the returned live: ID as path for inspect_model, edit_model, render_preview,\nand export_glb. Untitled shared documents have no file_path.\n",
+      "inputSchema": {
+        "properties": {},
+        "title": "list_live_modelsArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "LiveModel": {
+            "properties": {
+              "path": {
+                "title": "Path",
+                "type": "string"
+              },
+              "file_path": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "File Path"
+              },
+              "dirty": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Dirty"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "title": "Revision",
+                "type": "string"
+              },
+              "resource_uri": {
+                "title": "Resource Uri",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "revision",
+              "resource_uri"
+            ],
+            "title": "LiveModel",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "models": {
+            "items": {
+              "$ref": "#/$defs/LiveModel"
+            },
+            "title": "Models",
+            "type": "array"
+          }
+        },
+        "required": [
+          "models"
+        ],
+        "title": "LiveModels",
+        "type": "object"
+      }
+    },
+    {
+      "name": "wait_for_model_change",
+      "description": "Wait for a shared editor model to change. Return its latest snapshot or a timeout.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "default": 20,
+            "maximum": 30,
+            "minimum": 0,
+            "title": "Timeout Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "path",
+          "revision"
+        ],
+        "title": "wait_for_model_changeArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "ModelResult": {
+            "properties": {
+              "path": {
+                "title": "Path",
+                "type": "string"
+              },
+              "revision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "title": "Revision",
+                "type": "string"
+              },
+              "playhead": {
+                "anyOf": [
+                  {
+                    "maximum": 4294967295,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Playhead"
+              },
+              "playing": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Playing"
+              },
+              "selection": {
+                "anyOf": [
+                  {
+                    "additionalProperties": {
+                      "anyOf": [
+                        {
+                          "type": "integer"
+                        },
+                        {
+                          "additionalProperties": true,
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Selection"
+              },
+              "pose_frame": {
+                "anyOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pose Frame"
+              },
+              "camera": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/View"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "model": {
+                "additionalProperties": true,
+                "title": "Model",
+                "type": "object"
+              },
+              "file_path": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "File Path"
+              },
+              "dirty": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Dirty"
+              }
+            },
+            "required": [
+              "path",
+              "revision",
+              "model"
+            ],
+            "title": "ModelResult",
+            "type": "object"
+          },
+          "View": {
+            "additionalProperties": false,
+            "description": "Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90.",
+            "properties": {
+              "yaw": {
+                "anyOf": [
+                  {
+                    "maximum": 360000,
+                    "minimum": -360000,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Yaw"
+              },
+              "pitch": {
+                "anyOf": [
+                  {
+                    "maximum": 90,
+                    "minimum": -90,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pitch"
+              },
+              "zoom": {
+                "anyOf": [
+                  {
+                    "maximum": 100,
+                    "minimum": 0.3,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Smaller values zoom in",
+                "title": "Zoom"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "World-space center, Y up",
+                "title": "Target"
+              },
+              "fit": {
+                "default": false,
+                "description": "Center and frame the model before explicit zoom and target",
+                "title": "Fit",
+                "type": "boolean"
+              }
+            },
+            "title": "View",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "changed": {
+            "title": "Changed",
+            "type": "boolean"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ModelResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "changed"
+        ],
+        "title": "LiveChange",
+        "type": "object"
+      }
+    },
+    {
+      "name": "create_model",
+      "description": "Create a new .stick or .stick.json project, optionally applying an initial batch of edits.\n\nNew point IDs start at 1 and increase in order. New projects start with symmetry off.\n",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "operations": {
+            "anyOf": [
+              {
+                "items": {
+                  "discriminator": {
+                    "mapping": {
+                      "add_point": "#/$defs/AddPoint",
+                      "capture_shape": "#/$defs/CaptureShape",
+                      "connect": "#/$defs/Connect",
+                      "create_group": "#/$defs/CreateGroup",
+                      "delete_point": "#/$defs/DeletePoint",
+                      "delete_shape": "#/$defs/DeleteShape",
+                      "disconnect": "#/$defs/Disconnect",
+                      "remove_bend_key": "#/$defs/RemoveBendKey",
+                      "remove_group_key": "#/$defs/RemoveGroupKey",
+                      "remove_position_key": "#/$defs/RemovePositionKey",
+                      "remove_weight_key": "#/$defs/RemoveWeightKey",
+                      "rename_layer": "#/$defs/RenameLayer",
+                      "reparent": "#/$defs/Reparent",
+                      "set_animation_root": "#/$defs/SetAnimationRoot",
+                      "set_bend_key": "#/$defs/SetBendKey",
+                      "set_export_range": "#/$defs/SetExportRange",
+                      "set_frame_rate": "#/$defs/SetFrameRate",
+                      "set_group_key": "#/$defs/SetGroupKey",
+                      "set_loop": "#/$defs/SetLoop",
+                      "set_object_color": "#/$defs/SetObjectColor",
+                      "set_position_key": "#/$defs/SetPositionKey",
+                      "set_surface": "#/$defs/SetSurface",
+                      "set_weight_key": "#/$defs/SetWeightKey",
+                      "split_branch": "#/$defs/SplitBranch",
+                      "ungroup": "#/$defs/Ungroup",
+                      "update_branch": "#/$defs/UpdateBranch",
+                      "update_group": "#/$defs/UpdateGroup",
+                      "update_point": "#/$defs/UpdatePoint"
+                    },
+                    "propertyName": "op"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/AddPoint"
+                    },
+                    {
+                      "$ref": "#/$defs/UpdatePoint"
+                    },
+                    {
+                      "$ref": "#/$defs/DeletePoint"
+                    },
+                    {
+                      "$ref": "#/$defs/Connect"
+                    },
+                    {
+                      "$ref": "#/$defs/SplitBranch"
+                    },
+                    {
+                      "$ref": "#/$defs/UpdateBranch"
+                    },
+                    {
+                      "$ref": "#/$defs/Disconnect"
+                    },
+                    {
+                      "$ref": "#/$defs/SetObjectColor"
+                    },
+                    {
+                      "$ref": "#/$defs/SetSurface"
+                    },
+                    {
+                      "$ref": "#/$defs/RenameLayer"
+                    },
+                    {
+                      "$ref": "#/$defs/SetFrameRate"
+                    },
+                    {
+                      "$ref": "#/$defs/SetLoop"
+                    },
+                    {
+                      "$ref": "#/$defs/SetExportRange"
+                    },
+                    {
+                      "$ref": "#/$defs/CreateGroup"
+                    },
+                    {
+                      "$ref": "#/$defs/UpdateGroup"
+                    },
+                    {
+                      "$ref": "#/$defs/Reparent"
+                    },
+                    {
+                      "$ref": "#/$defs/Ungroup"
+                    },
+                    {
+                      "$ref": "#/$defs/SetGroupKey"
+                    },
+                    {
+                      "$ref": "#/$defs/RemoveGroupKey"
+                    },
+                    {
+                      "$ref": "#/$defs/SetPositionKey"
+                    },
+                    {
+                      "$ref": "#/$defs/RemovePositionKey"
+                    },
+                    {
+                      "$ref": "#/$defs/SetAnimationRoot"
+                    },
+                    {
+                      "$ref": "#/$defs/SetBendKey"
+                    },
+                    {
+                      "$ref": "#/$defs/RemoveBendKey"
+                    },
+                    {
+                      "$ref": "#/$defs/CaptureShape"
+                    },
+                    {
+                      "$ref": "#/$defs/DeleteShape"
+                    },
+                    {
+                      "$ref": "#/$defs/SetWeightKey"
+                    },
+                    {
+                      "$ref": "#/$defs/RemoveWeightKey"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Operations"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "create_modelArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "View": {
+            "additionalProperties": false,
+            "description": "Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90.",
+            "properties": {
+              "yaw": {
+                "anyOf": [
+                  {
+                    "maximum": 360000,
+                    "minimum": -360000,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Yaw"
+              },
+              "pitch": {
+                "anyOf": [
+                  {
+                    "maximum": 90,
+                    "minimum": -90,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pitch"
+              },
+              "zoom": {
+                "anyOf": [
+                  {
+                    "maximum": 100,
+                    "minimum": 0.3,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Smaller values zoom in",
+                "title": "Zoom"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "World-space center, Y up",
+                "title": "Target"
+              },
+              "fit": {
+                "default": false,
+                "description": "Center and frame the model before explicit zoom and target",
+                "title": "Fit",
+                "type": "boolean"
+              }
+            },
+            "title": "View",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "playhead": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playhead"
+          },
+          "playing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playing"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection"
+          },
+          "pose_frame": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pose Frame"
+          },
+          "camera": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/View"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "model": {
+            "additionalProperties": true,
+            "title": "Model",
+            "type": "object"
+          },
+          "file_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "File Path"
+          },
+          "dirty": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Dirty"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "model"
+        ],
+        "title": "ModelResult",
+        "type": "object"
+      }
+    },
+    {
+      "name": "inspect_model",
+      "description": "Read a .stick or .stick.json file or shared live: model, including its current revision.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "inspect_modelArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "View": {
+            "additionalProperties": false,
+            "description": "Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90.",
+            "properties": {
+              "yaw": {
+                "anyOf": [
+                  {
+                    "maximum": 360000,
+                    "minimum": -360000,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Yaw"
+              },
+              "pitch": {
+                "anyOf": [
+                  {
+                    "maximum": 90,
+                    "minimum": -90,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pitch"
+              },
+              "zoom": {
+                "anyOf": [
+                  {
+                    "maximum": 100,
+                    "minimum": 0.3,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Smaller values zoom in",
+                "title": "Zoom"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "World-space center, Y up",
+                "title": "Target"
+              },
+              "fit": {
+                "default": false,
+                "description": "Center and frame the model before explicit zoom and target",
+                "title": "Fit",
+                "type": "boolean"
+              }
+            },
+            "title": "View",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "playhead": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playhead"
+          },
+          "playing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playing"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection"
+          },
+          "pose_frame": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pose Frame"
+          },
+          "camera": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/View"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "model": {
+            "additionalProperties": true,
+            "title": "Model",
+            "type": "object"
+          },
+          "file_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "File Path"
+          },
+          "dirty": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Dirty"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "model"
+        ],
+        "title": "ModelResult",
+        "type": "object"
+      }
+    },
+    {
+      "name": "set_viewport",
+      "description": "Move a shared live: camera without editing the project or adding an undo step.\n\nUse inspect_model for the current camera and revision. Omitted fields stay unchanged.\nUse render_preview for a private view instead of moving the user's camera.\n",
+      "inputSchema": {
+        "$defs": {
+          "View": {
+            "additionalProperties": false,
+            "description": "Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90.",
+            "properties": {
+              "yaw": {
+                "anyOf": [
+                  {
+                    "maximum": 360000,
+                    "minimum": -360000,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Yaw"
+              },
+              "pitch": {
+                "anyOf": [
+                  {
+                    "maximum": 90,
+                    "minimum": -90,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pitch"
+              },
+              "zoom": {
+                "anyOf": [
+                  {
+                    "maximum": 100,
+                    "minimum": 0.3,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Smaller values zoom in",
+                "title": "Zoom"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "World-space center, Y up",
+                "title": "Target"
+              },
+              "fit": {
+                "default": false,
+                "description": "Center and frame the model before explicit zoom and target",
+                "title": "Fit",
+                "type": "boolean"
+              }
+            },
+            "title": "View",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "view": {
+            "$ref": "#/$defs/View"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "view"
+        ],
+        "title": "set_viewportArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "View": {
+            "additionalProperties": false,
+            "description": "Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90.",
+            "properties": {
+              "yaw": {
+                "anyOf": [
+                  {
+                    "maximum": 360000,
+                    "minimum": -360000,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Yaw"
+              },
+              "pitch": {
+                "anyOf": [
+                  {
+                    "maximum": 90,
+                    "minimum": -90,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pitch"
+              },
+              "zoom": {
+                "anyOf": [
+                  {
+                    "maximum": 100,
+                    "minimum": 0.3,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Smaller values zoom in",
+                "title": "Zoom"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "World-space center, Y up",
+                "title": "Target"
+              },
+              "fit": {
+                "default": false,
+                "description": "Center and frame the model before explicit zoom and target",
+                "title": "Fit",
+                "type": "boolean"
+              }
+            },
+            "title": "View",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "camera": {
+            "$ref": "#/$defs/View"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "camera"
+        ],
+        "title": "ViewportResult",
+        "type": "object"
+      }
+    },
+    {
+      "name": "set_timeline",
+      "description": "Seek, play or pause the shared editor timeline. Seeking pauses and reveals the frame.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "action": {
+            "enum": [
+              "seek",
+              "play",
+              "pause"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "frame": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Frame"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "action"
+        ],
+        "title": "set_timelineArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "playhead": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playhead"
+          },
+          "playing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playing"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection"
+          },
+          "pose_frame": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pose Frame"
+          }
+        },
+        "required": [
+          "path",
+          "revision"
+        ],
+        "title": "EditorState",
+        "type": "object"
+      }
+    },
+    {
+      "name": "select_object",
+      "description": "Highlight a group or connected object by ID in the viewport and reveal its timeline row.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "point",
+              "group",
+              "clear"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "id": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Id"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "kind"
+        ],
+        "title": "select_objectArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "playhead": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playhead"
+          },
+          "playing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playing"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection"
+          },
+          "pose_frame": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pose Frame"
+          }
+        },
+        "required": [
+          "path",
+          "revision"
+        ],
+        "title": "EditorState",
+        "type": "object"
+      }
+    },
+    {
+      "name": "find_objects",
+      "description": "Find named groups and objects by case-insensitive substring. Return IDs, parents, pivots and keys.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "name"
+        ],
+        "title": "find_objectsArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "NamedObject": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "point",
+                  "group"
+                ],
+                "title": "Kind",
+                "type": "string"
+              },
+              "id": {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "title": "Id",
+                "type": "integer"
+              },
+              "name": {
+                "title": "Name",
+                "type": "string"
+              },
+              "group_path": {
+                "items": {
+                  "type": "string"
+                },
+                "title": "Group Path",
+                "type": "array"
+              },
+              "pivot": {
+                "maxItems": 3,
+                "minItems": 3,
+                "prefixItems": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "number"
+                  }
+                ],
+                "title": "Pivot",
+                "type": "array"
+              },
+              "keyframes": {
+                "items": {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "title": "Keyframes",
+                "type": "array"
+              }
+            },
+            "required": [
+              "kind",
+              "id",
+              "name",
+              "group_path",
+              "pivot",
+              "keyframes"
+            ],
+            "title": "NamedObject",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "objects": {
+            "items": {
+              "$ref": "#/$defs/NamedObject"
+            },
+            "title": "Objects",
+            "type": "array"
+          }
+        },
+        "required": [
+          "revision",
+          "objects"
+        ],
+        "title": "NamedObjects",
+        "type": "object"
+      }
+    },
+    {
+      "name": "save_project",
+      "description": "Save a shared editor project to its current file and mark it clean.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "revision"
+        ],
+        "title": "save_projectArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "View": {
+            "additionalProperties": false,
+            "description": "Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90.",
+            "properties": {
+              "yaw": {
+                "anyOf": [
+                  {
+                    "maximum": 360000,
+                    "minimum": -360000,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Yaw"
+              },
+              "pitch": {
+                "anyOf": [
+                  {
+                    "maximum": 90,
+                    "minimum": -90,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pitch"
+              },
+              "zoom": {
+                "anyOf": [
+                  {
+                    "maximum": 100,
+                    "minimum": 0.3,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Smaller values zoom in",
+                "title": "Zoom"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "World-space center, Y up",
+                "title": "Target"
+              },
+              "fit": {
+                "default": false,
+                "description": "Center and frame the model before explicit zoom and target",
+                "title": "Fit",
+                "type": "boolean"
+              }
+            },
+            "title": "View",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "playhead": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playhead"
+          },
+          "playing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playing"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection"
+          },
+          "pose_frame": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pose Frame"
+          },
+          "camera": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/View"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "model": {
+            "additionalProperties": true,
+            "title": "Model",
+            "type": "object"
+          },
+          "file_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "File Path"
+          },
+          "dirty": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Dirty"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "model"
+        ],
+        "title": "ModelResult",
+        "type": "object"
+      }
+    },
+    {
+      "name": "save_project_as",
+      "description": "Save the shared project under a new workspace-relative .stick or .stick.json filename.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "file_path"
+        ],
+        "title": "save_project_asArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "View": {
+            "additionalProperties": false,
+            "description": "Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90.",
+            "properties": {
+              "yaw": {
+                "anyOf": [
+                  {
+                    "maximum": 360000,
+                    "minimum": -360000,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Yaw"
+              },
+              "pitch": {
+                "anyOf": [
+                  {
+                    "maximum": 90,
+                    "minimum": -90,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pitch"
+              },
+              "zoom": {
+                "anyOf": [
+                  {
+                    "maximum": 100,
+                    "minimum": 0.3,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Smaller values zoom in",
+                "title": "Zoom"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "World-space center, Y up",
+                "title": "Target"
+              },
+              "fit": {
+                "default": false,
+                "description": "Center and frame the model before explicit zoom and target",
+                "title": "Fit",
+                "type": "boolean"
+              }
+            },
+            "title": "View",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "playhead": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playhead"
+          },
+          "playing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playing"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection"
+          },
+          "pose_frame": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pose Frame"
+          },
+          "camera": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/View"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "model": {
+            "additionalProperties": true,
+            "title": "Model",
+            "type": "object"
+          },
+          "file_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "File Path"
+          },
+          "dirty": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Dirty"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "model"
+        ],
+        "title": "ModelResult",
+        "type": "object"
+      }
+    },
+    {
+      "name": "new_project",
+      "description": "Start a blank untitled document in this live session. Save unsaved edits first.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "revision"
+        ],
+        "title": "new_projectArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "View": {
+            "additionalProperties": false,
+            "description": "Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90.",
+            "properties": {
+              "yaw": {
+                "anyOf": [
+                  {
+                    "maximum": 360000,
+                    "minimum": -360000,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Yaw"
+              },
+              "pitch": {
+                "anyOf": [
+                  {
+                    "maximum": 90,
+                    "minimum": -90,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pitch"
+              },
+              "zoom": {
+                "anyOf": [
+                  {
+                    "maximum": 100,
+                    "minimum": 0.3,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Smaller values zoom in",
+                "title": "Zoom"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "World-space center, Y up",
+                "title": "Target"
+              },
+              "fit": {
+                "default": false,
+                "description": "Center and frame the model before explicit zoom and target",
+                "title": "Fit",
+                "type": "boolean"
+              }
+            },
+            "title": "View",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "playhead": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playhead"
+          },
+          "playing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playing"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection"
+          },
+          "pose_frame": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pose Frame"
+          },
+          "camera": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/View"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "model": {
+            "additionalProperties": true,
+            "title": "Model",
+            "type": "object"
+          },
+          "file_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "File Path"
+          },
+          "dirty": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Dirty"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "model"
+        ],
+        "title": "ModelResult",
+        "type": "object"
+      }
+    },
+    {
+      "name": "open_project",
+      "description": "Open a workspace-relative .stick or .stick.json in this live session. Save unsaved edits first.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "file_path": {
+            "title": "File Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "file_path"
+        ],
+        "title": "open_projectArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "View": {
+            "additionalProperties": false,
+            "description": "Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90.",
+            "properties": {
+              "yaw": {
+                "anyOf": [
+                  {
+                    "maximum": 360000,
+                    "minimum": -360000,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Yaw"
+              },
+              "pitch": {
+                "anyOf": [
+                  {
+                    "maximum": 90,
+                    "minimum": -90,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pitch"
+              },
+              "zoom": {
+                "anyOf": [
+                  {
+                    "maximum": 100,
+                    "minimum": 0.3,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Smaller values zoom in",
+                "title": "Zoom"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "World-space center, Y up",
+                "title": "Target"
+              },
+              "fit": {
+                "default": false,
+                "description": "Center and frame the model before explicit zoom and target",
+                "title": "Fit",
+                "type": "boolean"
+              }
+            },
+            "title": "View",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "playhead": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playhead"
+          },
+          "playing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playing"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection"
+          },
+          "pose_frame": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pose Frame"
+          },
+          "camera": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/View"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "model": {
+            "additionalProperties": true,
+            "title": "Model",
+            "type": "object"
+          },
+          "file_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "File Path"
+          },
+          "dirty": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Dirty"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "model"
+        ],
+        "title": "ModelResult",
+        "type": "object"
+      }
+    },
+    {
+      "name": "edit_model",
+      "description": "Apply one batch to a .stick or .stick.json file or shared live: model at its latest revision.\n\nA live batch is one undo step and leaves saving to the editor. New point IDs start at\nmodel.next_id. Use \"as\" on a new point, split or group to refer to its ID as\n\"@name\" in later operations in the same batch. Setting a point or branch negative enables Fused mode.\nFrames start at 1. Position keys translate the connected object relative to rest.\nBend keys use XYZ radians. Shape indices start at 0. Playback stays in the editor.\nFor rename_layer specify exactly one of point, edge or shape.\nGroup IDs start at 1 and are separate from point IDs. See animation.hierarchy.\nSupply any point per connected object to create_group or reparent.\nupdate_group changes the label, pivot, lock or visibility. set_group_key stores\na relative translation, XYZ rotation in radians and uniform scale. Pass the\ncurrent frame to reparent or ungroup to preserve that pose.\n",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "operations": {
+            "items": {
+              "discriminator": {
+                "mapping": {
+                  "add_point": "#/$defs/AddPoint",
+                  "capture_shape": "#/$defs/CaptureShape",
+                  "connect": "#/$defs/Connect",
+                  "create_group": "#/$defs/CreateGroup",
+                  "delete_point": "#/$defs/DeletePoint",
+                  "delete_shape": "#/$defs/DeleteShape",
+                  "disconnect": "#/$defs/Disconnect",
+                  "remove_bend_key": "#/$defs/RemoveBendKey",
+                  "remove_group_key": "#/$defs/RemoveGroupKey",
+                  "remove_position_key": "#/$defs/RemovePositionKey",
+                  "remove_weight_key": "#/$defs/RemoveWeightKey",
+                  "rename_layer": "#/$defs/RenameLayer",
+                  "reparent": "#/$defs/Reparent",
+                  "set_animation_root": "#/$defs/SetAnimationRoot",
+                  "set_bend_key": "#/$defs/SetBendKey",
+                  "set_export_range": "#/$defs/SetExportRange",
+                  "set_frame_rate": "#/$defs/SetFrameRate",
+                  "set_group_key": "#/$defs/SetGroupKey",
+                  "set_loop": "#/$defs/SetLoop",
+                  "set_object_color": "#/$defs/SetObjectColor",
+                  "set_position_key": "#/$defs/SetPositionKey",
+                  "set_surface": "#/$defs/SetSurface",
+                  "set_weight_key": "#/$defs/SetWeightKey",
+                  "split_branch": "#/$defs/SplitBranch",
+                  "ungroup": "#/$defs/Ungroup",
+                  "update_branch": "#/$defs/UpdateBranch",
+                  "update_group": "#/$defs/UpdateGroup",
+                  "update_point": "#/$defs/UpdatePoint"
+                },
+                "propertyName": "op"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/AddPoint"
+                },
+                {
+                  "$ref": "#/$defs/UpdatePoint"
+                },
+                {
+                  "$ref": "#/$defs/DeletePoint"
+                },
+                {
+                  "$ref": "#/$defs/Connect"
+                },
+                {
+                  "$ref": "#/$defs/SplitBranch"
+                },
+                {
+                  "$ref": "#/$defs/UpdateBranch"
+                },
+                {
+                  "$ref": "#/$defs/Disconnect"
+                },
+                {
+                  "$ref": "#/$defs/SetObjectColor"
+                },
+                {
+                  "$ref": "#/$defs/SetSurface"
+                },
+                {
+                  "$ref": "#/$defs/RenameLayer"
+                },
+                {
+                  "$ref": "#/$defs/SetFrameRate"
+                },
+                {
+                  "$ref": "#/$defs/SetLoop"
+                },
+                {
+                  "$ref": "#/$defs/SetExportRange"
+                },
+                {
+                  "$ref": "#/$defs/CreateGroup"
+                },
+                {
+                  "$ref": "#/$defs/UpdateGroup"
+                },
+                {
+                  "$ref": "#/$defs/Reparent"
+                },
+                {
+                  "$ref": "#/$defs/Ungroup"
+                },
+                {
+                  "$ref": "#/$defs/SetGroupKey"
+                },
+                {
+                  "$ref": "#/$defs/RemoveGroupKey"
+                },
+                {
+                  "$ref": "#/$defs/SetPositionKey"
+                },
+                {
+                  "$ref": "#/$defs/RemovePositionKey"
+                },
+                {
+                  "$ref": "#/$defs/SetAnimationRoot"
+                },
+                {
+                  "$ref": "#/$defs/SetBendKey"
+                },
+                {
+                  "$ref": "#/$defs/RemoveBendKey"
+                },
+                {
+                  "$ref": "#/$defs/CaptureShape"
+                },
+                {
+                  "$ref": "#/$defs/DeleteShape"
+                },
+                {
+                  "$ref": "#/$defs/SetWeightKey"
+                },
+                {
+                  "$ref": "#/$defs/RemoveWeightKey"
+                }
+              ]
+            },
+            "title": "Operations",
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "operations"
+        ],
+        "title": "edit_modelArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "View": {
+            "additionalProperties": false,
+            "description": "Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90.",
+            "properties": {
+              "yaw": {
+                "anyOf": [
+                  {
+                    "maximum": 360000,
+                    "minimum": -360000,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Yaw"
+              },
+              "pitch": {
+                "anyOf": [
+                  {
+                    "maximum": 90,
+                    "minimum": -90,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pitch"
+              },
+              "zoom": {
+                "anyOf": [
+                  {
+                    "maximum": 100,
+                    "minimum": 0.3,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Smaller values zoom in",
+                "title": "Zoom"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "World-space center, Y up",
+                "title": "Target"
+              },
+              "fit": {
+                "default": false,
+                "description": "Center and frame the model before explicit zoom and target",
+                "title": "Fit",
+                "type": "boolean"
+              }
+            },
+            "title": "View",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          },
+          "playhead": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playhead"
+          },
+          "playing": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Playing"
+          },
+          "selection": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "additionalProperties": true,
+                      "type": "object"
+                    }
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Selection"
+          },
+          "pose_frame": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pose Frame"
+          },
+          "camera": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/View"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "model": {
+            "additionalProperties": true,
+            "title": "Model",
+            "type": "object"
+          },
+          "file_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "File Path"
+          },
+          "dirty": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Dirty"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "model"
+        ],
+        "title": "ModelResult",
+        "type": "object"
+      }
+    },
+    {
+      "name": "render_preview",
+      "description": "Render a PNG privately. A live: preview starts at the editor's camera and pose.\n\nOverride view with absolute yaw/pitch degrees, zoom, target or fit. Files start at\nthe rest pose. Use frame to sample animation, and guides to show the skeleton.\nSupply operations to preview tentative edits on a scratch copy. Repeat with a\ndifferent view or frame. Supply revision to ensure each preview uses the same base.\n",
+      "inputSchema": {
+        "$defs": {
+          "View": {
+            "additionalProperties": false,
+            "description": "Orthographic camera in degrees. Front 0/0, right 90/0, back 180/0, top 0/90.",
+            "properties": {
+              "yaw": {
+                "anyOf": [
+                  {
+                    "maximum": 360000,
+                    "minimum": -360000,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Yaw"
+              },
+              "pitch": {
+                "anyOf": [
+                  {
+                    "maximum": 90,
+                    "minimum": -90,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "Pitch"
+              },
+              "zoom": {
+                "anyOf": [
+                  {
+                    "maximum": 100,
+                    "minimum": 0.3,
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Smaller values zoom in",
+                "title": "Zoom"
+              },
+              "target": {
+                "anyOf": [
+                  {
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "prefixItems": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "number"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "World-space center, Y up",
+                "title": "Target"
+              },
+              "fit": {
+                "default": false,
+                "description": "Center and frame the model before explicit zoom and target",
+                "title": "Fit",
+                "type": "boolean"
+              }
+            },
+            "title": "View",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "output": {
+            "title": "Output",
+            "type": "string"
+          },
+          "overwrite": {
+            "default": false,
+            "title": "Overwrite",
+            "type": "boolean"
+          },
+          "view": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/View"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "guides": {
+            "default": false,
+            "title": "Guides",
+            "type": "boolean"
+          },
+          "frame": {
+            "anyOf": [
+              {
+                "maximum": 4294967295,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Frame"
+          },
+          "operations": {
+            "anyOf": [
+              {
+                "items": {
+                  "discriminator": {
+                    "mapping": {
+                      "add_point": "#/$defs/AddPoint",
+                      "capture_shape": "#/$defs/CaptureShape",
+                      "connect": "#/$defs/Connect",
+                      "create_group": "#/$defs/CreateGroup",
+                      "delete_point": "#/$defs/DeletePoint",
+                      "delete_shape": "#/$defs/DeleteShape",
+                      "disconnect": "#/$defs/Disconnect",
+                      "remove_bend_key": "#/$defs/RemoveBendKey",
+                      "remove_group_key": "#/$defs/RemoveGroupKey",
+                      "remove_position_key": "#/$defs/RemovePositionKey",
+                      "remove_weight_key": "#/$defs/RemoveWeightKey",
+                      "rename_layer": "#/$defs/RenameLayer",
+                      "reparent": "#/$defs/Reparent",
+                      "set_animation_root": "#/$defs/SetAnimationRoot",
+                      "set_bend_key": "#/$defs/SetBendKey",
+                      "set_export_range": "#/$defs/SetExportRange",
+                      "set_frame_rate": "#/$defs/SetFrameRate",
+                      "set_group_key": "#/$defs/SetGroupKey",
+                      "set_loop": "#/$defs/SetLoop",
+                      "set_object_color": "#/$defs/SetObjectColor",
+                      "set_position_key": "#/$defs/SetPositionKey",
+                      "set_surface": "#/$defs/SetSurface",
+                      "set_weight_key": "#/$defs/SetWeightKey",
+                      "split_branch": "#/$defs/SplitBranch",
+                      "ungroup": "#/$defs/Ungroup",
+                      "update_branch": "#/$defs/UpdateBranch",
+                      "update_group": "#/$defs/UpdateGroup",
+                      "update_point": "#/$defs/UpdatePoint"
+                    },
+                    "propertyName": "op"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/AddPoint"
+                    },
+                    {
+                      "$ref": "#/$defs/UpdatePoint"
+                    },
+                    {
+                      "$ref": "#/$defs/DeletePoint"
+                    },
+                    {
+                      "$ref": "#/$defs/Connect"
+                    },
+                    {
+                      "$ref": "#/$defs/SplitBranch"
+                    },
+                    {
+                      "$ref": "#/$defs/UpdateBranch"
+                    },
+                    {
+                      "$ref": "#/$defs/Disconnect"
+                    },
+                    {
+                      "$ref": "#/$defs/SetObjectColor"
+                    },
+                    {
+                      "$ref": "#/$defs/SetSurface"
+                    },
+                    {
+                      "$ref": "#/$defs/RenameLayer"
+                    },
+                    {
+                      "$ref": "#/$defs/SetFrameRate"
+                    },
+                    {
+                      "$ref": "#/$defs/SetLoop"
+                    },
+                    {
+                      "$ref": "#/$defs/SetExportRange"
+                    },
+                    {
+                      "$ref": "#/$defs/CreateGroup"
+                    },
+                    {
+                      "$ref": "#/$defs/UpdateGroup"
+                    },
+                    {
+                      "$ref": "#/$defs/Reparent"
+                    },
+                    {
+                      "$ref": "#/$defs/Ungroup"
+                    },
+                    {
+                      "$ref": "#/$defs/SetGroupKey"
+                    },
+                    {
+                      "$ref": "#/$defs/RemoveGroupKey"
+                    },
+                    {
+                      "$ref": "#/$defs/SetPositionKey"
+                    },
+                    {
+                      "$ref": "#/$defs/RemovePositionKey"
+                    },
+                    {
+                      "$ref": "#/$defs/SetAnimationRoot"
+                    },
+                    {
+                      "$ref": "#/$defs/SetBendKey"
+                    },
+                    {
+                      "$ref": "#/$defs/RemoveBendKey"
+                    },
+                    {
+                      "$ref": "#/$defs/CaptureShape"
+                    },
+                    {
+                      "$ref": "#/$defs/DeleteShape"
+                    },
+                    {
+                      "$ref": "#/$defs/SetWeightKey"
+                    },
+                    {
+                      "$ref": "#/$defs/RemoveWeightKey"
+                    }
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Operations"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Revision"
+          }
+        },
+        "required": [
+          "path",
+          "output"
+        ],
+        "title": "render_previewArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "export_glb",
+      "description": "Export the surface and vertex colors from a .stick or .stick.json file or shared live: model to GLB.",
+      "inputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "output": {
+            "title": "Output",
+            "type": "string"
+          },
+          "overwrite": {
+            "default": false,
+            "title": "Overwrite",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "output"
+        ],
+        "title": "export_glbArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "SavedFile",
+        "type": "object"
+      }
+    }
+  ]
+}
