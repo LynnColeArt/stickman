@@ -1662,6 +1662,139 @@
       ],
       "title": "UpdatePoint",
       "type": "object"
+    },
+    "Duplicate": {
+      "additionalProperties": false,
+      "description": "Copy one connected object (point) or a nested group with independent animation. Default offset [0.5,0,0].",
+      "properties": {
+        "op": {
+          "const": "duplicate",
+          "title": "Op",
+          "type": "string"
+        },
+        "as": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Reference this new ID later in this batch as @name",
+          "title": "As"
+        },
+        "point": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          ]
+        },
+        "group": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            }
+          ]
+        },
+        "offset": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "XYZ translation in parent space"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "title": "Duplicate",
+      "type": "object",
+      "oneOf": [
+        {
+          "required": [
+            "point"
+          ]
+        },
+        {
+          "required": [
+            "group"
+          ]
+        }
+      ]
+    },
+    "ImportProject": {
+      "additionalProperties": false,
+      "description": "Insert a workspace .stick or .stick.json as an editable group. Mesh only uses the rest pose. Timeline keeps keyframe numbers. Default offset [0,0,0].",
+      "properties": {
+        "op": {
+          "const": "import_project",
+          "title": "Op",
+          "type": "string"
+        },
+        "as": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Reference this new ID later in this batch as @name",
+          "title": "As"
+        },
+        "source": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "mesh_only",
+            "mesh_and_timeline"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "offset": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "XYZ translation in parent space"
+        }
+      },
+      "required": [
+        "op",
+        "source",
+        "mode"
+      ],
+      "title": "ImportProject",
+      "type": "object"
     }
   },
   "tools": [
@@ -2042,7 +2175,9 @@
                       "ungroup": "#/$defs/Ungroup",
                       "update_branch": "#/$defs/UpdateBranch",
                       "update_group": "#/$defs/UpdateGroup",
-                      "update_point": "#/$defs/UpdatePoint"
+                      "update_point": "#/$defs/UpdatePoint",
+                      "duplicate": "#/$defs/Duplicate",
+                      "import_project": "#/$defs/ImportProject"
                     },
                     "propertyName": "op"
                   },
@@ -2130,6 +2265,12 @@
                     },
                     {
                       "$ref": "#/$defs/RemoveWeightKey"
+                    },
+                    {
+                      "$ref": "#/$defs/Duplicate"
+                    },
+                    {
+                      "$ref": "#/$defs/ImportProject"
                     }
                   ]
                 },
@@ -4135,7 +4276,9 @@
                   "ungroup": "#/$defs/Ungroup",
                   "update_branch": "#/$defs/UpdateBranch",
                   "update_group": "#/$defs/UpdateGroup",
-                  "update_point": "#/$defs/UpdatePoint"
+                  "update_point": "#/$defs/UpdatePoint",
+                  "duplicate": "#/$defs/Duplicate",
+                  "import_project": "#/$defs/ImportProject"
                 },
                 "propertyName": "op"
               },
@@ -4223,6 +4366,12 @@
                 },
                 {
                   "$ref": "#/$defs/RemoveWeightKey"
+                },
+                {
+                  "$ref": "#/$defs/Duplicate"
+                },
+                {
+                  "$ref": "#/$defs/ImportProject"
                 }
               ]
             },
@@ -4611,7 +4760,9 @@
                       "ungroup": "#/$defs/Ungroup",
                       "update_branch": "#/$defs/UpdateBranch",
                       "update_group": "#/$defs/UpdateGroup",
-                      "update_point": "#/$defs/UpdatePoint"
+                      "update_point": "#/$defs/UpdatePoint",
+                      "duplicate": "#/$defs/Duplicate",
+                      "import_project": "#/$defs/ImportProject"
                     },
                     "propertyName": "op"
                   },
@@ -4699,6 +4850,12 @@
                     },
                     {
                       "$ref": "#/$defs/RemoveWeightKey"
+                    },
+                    {
+                      "$ref": "#/$defs/Duplicate"
+                    },
+                    {
+                      "$ref": "#/$defs/ImportProject"
                     }
                   ]
                 },

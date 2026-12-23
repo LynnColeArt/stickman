@@ -148,7 +148,7 @@ pub const Context = struct {
 
     fn doEdits(ctx: *Context, doc: *Document, operations: Value) !void {
         const batch = try wireEdits(ctx.a, operations);
-        if (edits.applyNamed(ctx.a, doc, batch)) |failure| {
+        if (edits.applyNamed(ctx.a, doc, batch, .{ .io = ctx.io, .root = ctx.root })) |failure| {
             return ctx.fail(try std.fmt.allocPrint(ctx.a, "Edit {d} ({s}): {s}", .{ failure.index, failure.name, @errorName(failure.cause) }));
         }
     }

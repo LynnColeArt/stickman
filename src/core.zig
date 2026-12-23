@@ -1,4 +1,5 @@
 pub const document = @import("document.zig");
+pub const compose = @import("compose.zig");
 pub const color = @import("color.zig");
 pub const surface = @import("surface.zig");
 pub const generation = @import("generation.zig");

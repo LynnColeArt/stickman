@@ -57,6 +57,18 @@ pub fn auto(a: std.mem.Allocator, mesh: *const surface.Mesh, rig: *const rigmod.
             }
         }
     }
+    // Index vertices by connected object once. A bone in one copy never
+    // contributes to any of the other copies in a large scene.
+    const heads = try a.alloc(usize, doc.point_count);
+    defer a.free(heads);
+    @memset(heads, positions.len);
+    const next = try a.alloc(usize, positions.len);
+    defer a.free(next);
+    for (vertex_roots, 0..) |layer, i| {
+        const root = doc.index(layer).?;
+        next[i] = heads[root];
+        heads[root] = i;
+    }
     const radii = try a.alloc(f32, rig.boneCount());
     defer a.free(radii);
     for (rig.bones, 0..) |bone, k| {
@@ -83,8 +95,9 @@ pub fn auto(a: std.mem.Allocator, mesh: *const surface.Mesh, rig: *const rigmod.
         const reach = radii[k];
         if (reach <= 0) continue;
         const reach_sq = reach * reach;
-        for (positions, 0..) |point, vi| {
-            if (vertex_roots[vi] != bone.layer) continue;
+        var vi = heads[doc.index(bone.layer).?];
+        while (vi < positions.len) : (vi = next[vi]) {
+            const point = positions[vi];
             const offset = [3]f32{ point[0] - start[0], point[1] - start[1], point[2] - start[2] };
             var t: f32 = if (length_sq > 0)
                 (offset[0] * extent[0] + offset[1] * extent[1] + offset[2] * extent[2]) / length_sq

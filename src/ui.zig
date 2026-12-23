@@ -457,7 +457,7 @@ fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request
                 try anim_ui.selectObject(request.selection orelse return error.MissingSelection);
                 return liveEditorState(try a.dupe(u8, &revision));
             },
-            .edit => if (try applyLiveEdits(a, request.operations, request.named_operations)) |message| {
+            .edit => if (try applyLiveEdits(a, request.workspace, request.operations, request.named_operations)) |message| {
                 return .{ .status = .invalid, .message = message };
             },
             .save_project => {
@@ -497,13 +497,13 @@ fn liveEditorState(revision: []const u8) live.Response {
     };
 }
 
-fn applyLiveEdits(a: std.mem.Allocator, operations: []const edits.Edit, named: ?[]const std.json.Value) !?[]const u8 {
+fn applyLiveEdits(a: std.mem.Allocator, workspace: []const u8, operations: []const edits.Edit, named: ?[]const std.json.Value) !?[]const u8 {
     const candidate = try a.create(D);
     defer a.destroy(candidate);
     candidate.* = try app.doc.clone();
     defer candidate.deinit();
     if (named != null and operations.len > 0) return error.AmbiguousEditBatch;
-    const result = if (named) |batch| edits.applyNamed(a, candidate, batch) else edits.apply(candidate, operations);
+    const result = if (named) |batch| edits.applyNamed(a, candidate, batch, .{ .io = app.io, .root = workspace }) else edits.apply(candidate, operations);
     if (result) |failure| {
         return try std.fmt.allocPrint(a, "Edit {d} ({s}): {s}", .{ failure.index, failure.name, @errorName(failure.cause) });
     }
@@ -1489,7 +1489,10 @@ fn setGuides(active: bool) void {
     refresh();
 }
 fn choose(save: bool, glb: bool) ?[]u8 {
-    const dialog = c.gtk_file_chooser_native_new(if (glb) "Export GLB" else if (save) "Save Stick Man project" else "Open Stick Man project", @ptrCast(app.window), if (save) c.GTK_FILE_CHOOSER_ACTION_SAVE else c.GTK_FILE_CHOOSER_ACTION_OPEN, if (save) "Save" else "Open", "Cancel");
+    return chooseFile(save, glb, false);
+}
+fn chooseFile(save: bool, glb: bool, importing: bool) ?[]u8 {
+    const dialog = c.gtk_file_chooser_native_new(if (glb) "Export GLB" else if (save) "Save Stick Man project" else if (importing) "Import Stick Man project" else "Open Stick Man project", @ptrCast(app.window), if (save) c.GTK_FILE_CHOOSER_ACTION_SAVE else c.GTK_FILE_CHOOSER_ACTION_OPEN, if (save) "Save" else if (importing) "Import" else "Open", "Cancel");
     defer c.g_object_unref(dialog);
     const chooser: ?*c.GtkFileChooser = @ptrCast(dialog);
     const filter = c.gtk_file_filter_new();
@@ -1656,6 +1659,47 @@ fn openClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     defer app.a.free(path);
     loadAt(path) catch |err| report(err);
 }
+fn importClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    finishDrag();
+    stopPlayback();
+    const path = chooseFile(false, false, true) orelse return;
+    defer app.a.free(path);
+    const source = edits.readSource(app.a, app.io, path) catch |err| return report(err);
+    defer source.deinit();
+    const mode = importMode(&source) orelse return;
+    importDocument(&source, edits.projectName(path), mode) catch |err| report(err);
+}
+
+fn importMode(source: *const D) ?core.compose.Mode {
+    const mesh: c_int = 1;
+    const timeline: c_int = 2;
+    const data = &source.anim.data;
+    if (data.track_count == 0 and data.scene.key_count == 0 and source.anim.shape_count == 0) return .mesh_only;
+    const dialog = c.gtk_message_dialog_new(@ptrCast(app.window), c.GTK_DIALOG_MODAL, c.GTK_MESSAGE_QUESTION, c.GTK_BUTTONS_NONE, "%s", @as([*:0]const u8, "Import mesh only, or mesh and timeline?"));
+    defer c.gtk_widget_destroy(dialog);
+    c.gtk_message_dialog_format_secondary_text(@ptrCast(dialog), "%s", @as([*:0]const u8, "Both options add an editable group. Mesh only uses the rest pose. Mesh and timeline keeps the original keyframes at your project's frame rate."));
+    _ = c.gtk_dialog_add_button(@ptrCast(dialog), "Cancel", c.GTK_RESPONSE_CANCEL);
+    _ = c.gtk_dialog_add_button(@ptrCast(dialog), "Mesh only", mesh);
+    _ = c.gtk_dialog_add_button(@ptrCast(dialog), "Mesh and timeline", timeline);
+    app.file_dialog = true;
+    defer app.file_dialog = false;
+    return switch (c.gtk_dialog_run(@ptrCast(dialog))) {
+        mesh => .mesh_only,
+        timeline => .mesh_and_timeline,
+        else => null,
+    };
+}
+
+fn importDocument(source: *const D, name: []const u8, mode: core.compose.Mode) !void {
+    const id = app.doc.anim.data.scene.next_id;
+    var candidate = try app.doc.clone();
+    defer candidate.deinit();
+    try core.compose.importProject(&candidate, source, name, mode, @splat(0));
+    anim_ui.exitRestEdit();
+    std.mem.swap(D, &candidate, &app.doc);
+    if (commitChecked(&candidate)) try anim_ui.selectObject(.{ .group = id });
+}
+
 fn newClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
     if (!confirmDiscard()) return;
@@ -1895,6 +1939,7 @@ fn createMacMenus(night: bool) void {
     defer c.g_object_unref(file);
     _ = macAction(file, "New", "new", &newClicked, &.{ "<Primary>n", null });
     _ = macAction(file, "Open…", "open", &openClicked, &.{ "<Primary>o", null });
+    _ = macAction(file, "Import Stick Man Project…", "import-project", &importClicked, &.{null});
     _ = macAction(file, "Save", "save", &saveClicked, &.{ "<Primary>s", null });
     _ = macAction(file, "Save As…", "save-as", &saveAsClicked, &.{ "<Primary><Shift>s", null });
     const exports = c.g_menu_new();
@@ -1907,6 +1952,7 @@ fn createMacMenus(night: bool) void {
     defer c.g_object_unref(edit);
     app.undo_action = macAction(edit, "Undo", "undo", &undoClicked, &.{ "<Primary>z", null });
     app.redo_action = macAction(edit, "Redo", "redo", &redoClicked, &.{ "<Primary><Shift>z", "<Primary>y", null });
+    _ = macAction(edit, "Duplicate", "duplicate", &anim_ui.duplicateClicked, &.{ "<Primary>d", null });
     _ = macAction(edit, "Group", "group", &anim_ui.groupClicked, &.{ "<Primary>g", null });
     _ = macAction(edit, "Ungroup", "ungroup", &anim_ui.ungroupClicked, &.{ "<Primary><Shift>g", null });
     _ = macAction(edit, "Move into Selected Group", "move-into", &anim_ui.moveInto, &.{null});
@@ -1935,6 +1981,7 @@ fn createWindowMenus(bar: ?*c.GtkWidget, night: bool) void {
     const file = submenu(menus, "_File");
     shortcut(menuAction(file, "_New", &newClicked), group, 'n', false);
     shortcut(menuAction(file, "_Open…", &openClicked), group, 'o', false);
+    _ = menuAction(file, "_Import Stick Man Project…", &importClicked);
     shortcut(menuAction(file, "_Save", &saveClicked), group, 's', false);
     shortcut(menuAction(file, "Save _as…", &saveAsClicked), group, 's', true);
     c.gtk_menu_shell_append(file, c.gtk_separator_menu_item_new());
@@ -1947,6 +1994,7 @@ fn createWindowMenus(bar: ?*c.GtkWidget, night: bool) void {
     shortcut(app.redo_item, group, 'z', true);
     c.gtk_widget_add_accelerator(app.redo_item, "activate", group, 'y', c.GDK_CONTROL_MASK, 0);
     c.gtk_menu_shell_append(edit, c.gtk_separator_menu_item_new());
+    shortcut(menuAction(edit, "_Duplicate", &anim_ui.duplicateClicked), group, 'd', false);
     shortcut(menuAction(edit, "_Group", &anim_ui.groupClicked), group, 'g', false);
     shortcut(menuAction(edit, "Ungroup", &anim_ui.ungroupClicked), group, 'g', true);
     _ = menuAction(edit, "Move into selected group", &anim_ui.moveInto);
@@ -2282,12 +2330,50 @@ noinline fn smokeStartup() !void {
     if (app.doc.point_count != 2 or app.doc.edge_count != 0 or !std.meta.eql(app.doc.points[1].color, app.doc.points[0].color)) return error.IsolatedPointDefaultMismatch;
     try waitSurface();
     try anim_ui.smokeGroups();
+    try smokeComposition();
     while (app.history.undo_count > 1) undoClicked(null, null);
     anim_ui.resetDocument();
     undoClicked(null, null);
     if (!equalSaved()) return error.StartupUndoFailed;
     try smokeLiveProjects();
     newClicked(null, null);
+}
+
+fn smokeComposition() !void {
+    const original = try app.doc.clone();
+    defer original.deinit();
+    try anim_ui.selectObject(.{ .point = 1 });
+    anim_ui.duplicateClicked(null, null);
+    try waitSurface();
+    try std.testing.expect(app.doc.point_count == 3 and app.selected == original.next_id);
+    const controls = app.player.posed.?.controls;
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), controls[2][0] - controls[0][0], 0.0001);
+    undoClicked(null, null);
+    try std.testing.expect(app.doc.eql(&original));
+
+    var source: D = .{ .symmetry = false };
+    defer source.deinit();
+    _ = try source.add(.{ 0, 0, 0 }, 0.1);
+    try source.anim.data.setPositionKey(1, 8, .{ 0, 1, 0 });
+    source.anim.data.fixup();
+    try importDocument(&source, "Flower", .mesh_only);
+    try waitSurface();
+    try std.testing.expect(app.doc.point_count == 3 and app.doc.anim.data.track_count == original.anim.data.track_count);
+    undoClicked(null, null);
+    try std.testing.expect(app.doc.eql(&original));
+    try importDocument(&source, "Flower", .mesh_and_timeline);
+    try waitSurface();
+    anim_ui.duplicateClicked(null, null);
+    try waitSurface();
+    try std.testing.expect(app.doc.point_count == 4 and app.doc.anim.data.scene.count == 2);
+    anim_ui.setPlayheadFrame(8);
+    const posed = app.player.posed.?.controls;
+    try std.testing.expectApproxEqAbs(@as(f32, 1), posed[3][1], 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), posed[3][0] - posed[2][0], 0.0001);
+    undoClicked(null, null);
+    undoClicked(null, null);
+    try std.testing.expect(app.doc.eql(&original));
+    try waitSurface();
 }
 
 pub noinline fn smokeGroupDrag() !void {

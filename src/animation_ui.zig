@@ -116,6 +116,8 @@ pub fn createPanel(root: ?*c.GtkWidget) void {
     const rest = c.gtk_check_button_new_with_label("Edit rest");
     c.gtk_widget_set_tooltip_text(rest, "Edit the base figure instead of recording pose keys");
     ui.pack(transport, rest, false);
+    const duplicate = ui.button(transport, "Duplicate", &duplicateClicked);
+    c.gtk_widget_set_tooltip_text(duplicate, "Copy the selected object or group with its animation");
     const group_button = ui.button(transport, "Group", &groupClicked);
     c.gtk_widget_set_tooltip_text(group_button, "Shift-click layer names to select several, then Group (Ctrl+G)");
     const ungroup_button = ui.button(transport, "Ungroup", &ungroupClicked);
@@ -1295,6 +1297,25 @@ fn appendChildren(rows: *Rows, roots: []const u32, motion: []const ?usize) !void
         }
         if (depth == 0) break;
         depth -= 1;
+    }
+}
+
+pub fn duplicateClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
+    const panel = thePanel();
+    if (ui.app.drag != .none or panel.renaming != null or panel.drag != null) return;
+    const sel = &panel.selection;
+    if (sel.points.items.len + sel.groups.count() != 1) return ui.status("Select one object or group in the timeline to duplicate");
+    ui.stopPlayback();
+    exitRestEdit();
+    const doc = &ui.app.doc;
+    if (sel.active) |group| {
+        const id = doc.anim.data.scene.next_id;
+        commitOps(&.{.{ .duplicate = .{ .group = group } }});
+        if (doc.anim.data.scene.get(id) != null) selectObject(.{ .group = id }) catch |err| ui.report(err);
+    } else if (sel.points.items.len == 1) {
+        const id = doc.next_id;
+        commitOps(&.{.{ .duplicate = .{ .point = sel.points.items[0] } }});
+        if (doc.index(id) != null) selectObject(.{ .point = id }) catch |err| ui.report(err);
     }
 }
 

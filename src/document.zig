@@ -221,7 +221,7 @@ pub const Document = struct {
         self.* = owned;
     }
 
-    fn reservePoints(self: *Document, count: usize) !void {
+    pub fn reservePoints(self: *Document, count: usize) !void {
         try storage.reserve(Point, &self.points, count);
         const names = self.anim.object_names.len;
         try storage.reserve(anim.LayerName, &self.anim.object_names, count);
@@ -232,14 +232,14 @@ pub const Document = struct {
         for (self.anim.shapes[0..self.anim.shape_count]) |*shape| try storage.reserve(Point, &shape.target.points, count);
     }
 
-    fn reserveEdges(self: *Document, count: usize) !void {
+    pub fn reserveEdges(self: *Document, count: usize) !void {
         try storage.reserve(Edge, &self.edges, count);
         for (self.anim.shapes[0..self.anim.shape_count]) |*shape| try storage.reserve(Edge, &shape.target.edges, count);
     }
 
     /// Newly added controls are neutral in every captured shape. Composite
     /// edits call this again after setting sizes, mirrors, and branch scales.
-    fn syncAdded(self: *Document, first_point: usize, first_edge: usize) void {
+    pub fn syncAdded(self: *Document, first_point: usize, first_edge: usize) void {
         for (self.anim.shapes[0..self.anim.shape_count]) |*shape| {
             const t = &shape.target;
             for (t.points[0..first_point]) |*old| old.mirror = self.points[self.index(old.id).?].mirror;

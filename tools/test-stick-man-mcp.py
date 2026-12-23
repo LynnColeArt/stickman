@@ -143,6 +143,25 @@ async def check(workspace: Path) -> None:
         prop, obj = found["objects"]
         assert prop["kind"] == "group" and prop["keyframes"] == [1, 5]
         assert obj["kind"] == "point" and obj["group_path"] == ["New prop rig"]
+        source_bytes = (workspace / "named.stick").read_bytes()
+        scene = "garden.stick"
+        composed = (await call("create_model", path=scene, operations=[
+            {"op": "import_project", "source": "named.stick", "mode": "mesh_and_timeline", "as": "plant"},
+            {"op": "duplicate", "group": "@plant", "as": "copy", "offset": [2, 0, 0]},
+            {"op": "update_group", "group": "@copy", "name": "Second flower"},
+            {"op": "import_project", "source": "named.stick", "mode": "mesh_only"},
+            {"op": "duplicate", "point": 1, "as": "leaf"},
+            {"op": "rename_layer", "point": "@leaf", "name": "New leaf"},
+        ])).structuredContent
+        hierarchy = composed["model"]["animation"]["hierarchy"]
+        assert len(hierarchy["groups"]) == 6 and len(hierarchy["keys"]) == 4
+        assert (await call("inspect_model", path=scene)).structuredContent == composed
+        assert (workspace / "named.stick").read_bytes() == source_bytes
+        await call("edit_model", "InvalidProjectPath", path=scene, revision=composed["revision"], operations=[
+            {"op": "duplicate", "point": 1},
+            {"op": "import_project", "source": "../named.stick", "mode": "mesh_only"},
+        ])
+        assert (await call("inspect_model", path=scene)).structuredContent == composed
         await call("export_glb", path=path, output="model.glb")
         glb = (workspace / "model.glb").read_bytes()
         assert struct.unpack_from("<4sII", glb) == (b"glTF", 2, len(glb))

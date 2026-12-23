@@ -20,7 +20,7 @@ pub fn applyEdits(a: std.mem.Allocator, io: std.Io, source: []const u8, request_
     defer arena.deinit();
     const scratch = arena.allocator();
     const operations = try std.json.parseFromSliceLeaky([]std.json.Value, scratch, request, .{});
-    if (edits.applyNamed(scratch, &doc, operations)) |failure| {
+    if (edits.applyNamed(scratch, &doc, operations, .{ .io = io, .root = try cwd.realPathFileAlloc(io, ".", scratch) })) |failure| {
         std.debug.print("Edit {d} ({s}): {s}\n", .{ failure.index, failure.name, @errorName(failure.cause) });
         return error.InvalidEdit;
     }

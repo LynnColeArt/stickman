@@ -102,6 +102,21 @@ async def check(workspace: Path, binary: Path) -> None:
                 await client.unsubscribe_resource(uri)
                 unchanged = await call("wait_for_model_change", path=session, revision=applied["revision"], timeout_seconds=0)
                 assert unchanged == {"changed": False}
+                await call("create_model", path="flower.stick", operations=[
+                    {"op": "add_point", "position": [0, 0, 0]},
+                    {"op": "set_position_key", "point": 1, "frame": 15, "position": [0, 1, 0]},
+                ])
+                composed = await call("edit_model", path=session, revision=applied["revision"], operations=[
+                    {"op": "import_project", "source": "flower.stick", "mode": "mesh_and_timeline", "as": "flower"},
+                    {"op": "duplicate", "group": "@flower", "offset": [2, 0, 0]},
+                    {"op": "import_project", "source": "flower.stick", "mode": "mesh_only"},
+                    {"op": "add_point", "position": [3, 2, 0], "as": "marker2"},
+                    {"op": "duplicate", "point": "@marker2", "as": "copy"},
+                ])
+                loaded = await call("inspect_model", path=session)
+                assert loaded["revision"] == composed["revision"]
+                assert len(loaded["model"]["points"]) == len(change["model"]["model"]["points"]) + 5
+                assert (workspace / name).read_bytes() == original
             finally:
                 editor.terminate()
                 await asyncio.to_thread(editor.wait, 8)

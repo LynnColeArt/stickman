@@ -39,6 +39,7 @@ pub const RenameLayer = struct {
 };
 
 pub const Edit = union(enum) {
+    duplicate: @import("core").compose.Duplicate,
     create_group: struct { name: []const u8, points: []const u32 = &.{}, groups: []const u32 = &.{}, parent: ?u32 = null, pivot: ?Vec3 = null, frame: u32 = 1 },
     update_group: struct { group: u32, name: ?[]const u8 = null, pivot: ?Vec3 = null, hidden: ?bool = null, locked: ?bool = null },
     reparent: struct { points: []const u32 = &.{}, groups: []const u32 = &.{}, parent: ?u32 = null, frame: u32 = 1 },
@@ -95,6 +96,7 @@ pub const Edit = union(enum) {
     fn perform(edit: Edit, doc: *Document) !void {
         const scene = &doc.anim.data.scene;
         switch (edit) {
+            .duplicate => |op| try @import("core").compose.duplicate(doc, op),
             .create_group => |op| {
                 _ = try scene.create(doc, op);
             },
@@ -286,8 +288,28 @@ pub fn apply(doc: *Document, operations: []const Edit) ?Failure {
 const ReferenceKind = enum { point, group };
 const Reference = struct { kind: ReferenceKind, id: u32 };
 
+pub const Workspace = struct { io: std.Io, root: []const u8 };
+const Import = struct {
+    source: []const u8,
+    mode: @import("core").compose.Mode,
+    name: ?[]const u8 = null,
+    offset: Vec3 = @splat(0),
+};
+
+pub fn projectName(path: []const u8) []const u8 {
+    const base = std.fs.path.basename(path);
+    const name = if (std.mem.endsWith(u8, base, ".stick.json")) base[0 .. base.len - ".stick.json".len] else std.fs.path.stem(base);
+    return if (std.mem.trim(u8, name, " ").len == 0) "Imported project" else name;
+}
+
+pub fn readSource(a: std.mem.Allocator, io: std.Io, path: []const u8) !Document {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(document.file_limit));
+    defer a.free(bytes);
+    return Document.decode(a, bytes);
+}
+
 /// Resolve names against IDs allocated by the native editor as the batch runs.
-pub fn applyNamed(a: std.mem.Allocator, doc: *Document, operations: []const std.json.Value) ?Failure {
+pub fn applyNamed(a: std.mem.Allocator, doc: *Document, operations: []const std.json.Value, workspace: Workspace) ?Failure {
     var references: std.StringHashMapUnmanaged(Reference) = .empty;
     defer references.deinit(a);
     for (operations, 1..) |operation, i| {
@@ -295,7 +317,7 @@ pub fn applyNamed(a: std.mem.Allocator, doc: *Document, operations: []const std.
             operation.object.keys()[0]
         else
             return .{ .index = i, .name = "operation", .cause = error.InvalidEdit };
-        applyNamedEdit(a, doc, operation, name, &references) catch |err| return .{
+        applyNamedEdit(a, doc, operation, name, &references, workspace) catch |err| return .{
             .index = i,
             .name = name,
             .cause = err,
@@ -304,15 +326,15 @@ pub fn applyNamed(a: std.mem.Allocator, doc: *Document, operations: []const std.
     return null;
 }
 
-fn applyNamedEdit(a: std.mem.Allocator, doc: *Document, operation: std.json.Value, name: []const u8, references: *std.StringHashMapUnmanaged(Reference)) !void {
+fn applyNamedEdit(a: std.mem.Allocator, doc: *Document, operation: std.json.Value, name: []const u8, references: *std.StringHashMapUnmanaged(Reference), workspace: Workspace) !void {
     var payload = operation.object.values()[0];
     if (payload != .object) return error.InvalidEdit;
     var binding: ?*Reference = null;
     if (payload.object.fetchOrderedRemove("as")) |alias| {
         if (alias.value != .string or alias.value.string.len == 0) return error.InvalidReferenceName;
-        const kind: ReferenceKind = if (std.mem.eql(u8, name, "create_group"))
+        const kind: ReferenceKind = if (oneOf(name, &.{ "create_group", "import_project" }) or (std.mem.eql(u8, name, "duplicate") and payload.object.contains("group")))
             .group
-        else if (std.mem.eql(u8, name, "add_point") or std.mem.eql(u8, name, "split_branch"))
+        else if (oneOf(name, &.{ "add_point", "split_branch", "duplicate" }))
             .point
         else
             return error.InvalidReferenceBinding;
@@ -334,6 +356,21 @@ fn applyNamedEdit(a: std.mem.Allocator, doc: *Document, operation: std.json.Valu
         if (value.* == .array) {
             for (value.array.items) |*element| try resolveReference(element, kind, references);
         } else try resolveReference(value, kind, references);
+    }
+
+    if (std.mem.eql(u8, name, "import_project")) {
+        const op = try std.json.parseFromValueLeaky(Import, a, payload, .{});
+        const path = try @import("live.zig").projectPath(a, workspace.io, .{
+            .workspace = workspace.root,
+            .file_path = op.source,
+            .action = .open_project,
+        });
+        const source = try readSource(a, workspace.io, path);
+        defer source.deinit();
+        const id = doc.anim.data.scene.next_id;
+        try @import("core").compose.importProject(doc, &source, op.name orelse projectName(op.source), op.mode, op.offset);
+        if (binding) |entry| entry.id = id;
+        return;
     }
 
     var resolved: std.json.ObjectMap = .{};
@@ -473,4 +510,87 @@ test "group membership follows splits, extensions and deletion and rejects cycle
     try std.testing.expectError(error.GroupLocked, (Edit{ .set_position_key = .{ .point = two, .frame = 5, .position = @splat(1) } }).apply(&candidate));
     try (Edit{ .update_group = .{ .group = 2, .locked = false } }).apply(&doc);
     try std.testing.expectError(error.GroupCycle, (Edit{ .reparent = .{ .groups = &.{2}, .parent = 1 } }).apply(&doc));
+}
+
+test "duplicate connected object and nested group with independent keys, shapes and history" {
+    var doc: Document = .{ .symmetry = false };
+    defer doc.deinit();
+    _ = try doc.add(.{ 0, 0, 0 }, 0.2);
+    _ = try doc.add(.{ 0, 1, 0 }, 0.2);
+    _ = try doc.add(.{ 2, 1, 0 }, 0.2);
+    try doc.connect(1, 2);
+    _ = try doc.captureShape("Smile");
+    try doc.move(2, .{ 0, 1.3, 0 });
+    const ops = [_]Edit{
+        .{ .rename_layer = .{ .point = 1, .name = "Sunny" } },
+        .{ .create_group = .{ .name = "Flower", .points = &.{1} } },
+        .{ .create_group = .{ .name = "Garden", .groups = &.{1} } },
+        .{ .set_group_key = .{ .group = 1, .frame = 15, .scale = 1.5 } },
+        .{ .set_position_key = .{ .point = 2, .frame = 8, .position = .{ 0, 1, 0 } } },
+        .{ .set_bend_key = .{ .edge = .{ 1, 2 }, .frame = 7, .radians = .{ 0, 0, 1 } } },
+        .{ .set_weight_key = .{ .shape = 0, .frame = 9, .weight = 0.7 } },
+    };
+    try std.testing.expect(apply(&doc, &ops) == null);
+    var history = document.History.init(std.testing.allocator);
+    defer history.deinit();
+    history.record(&doc);
+    try (Edit{ .duplicate = .{ .group = 2 } }).apply(&doc);
+    const scene = &doc.anim.data.scene;
+    try std.testing.expect(scene.count == 4 and scene.get(4).?.link.parent == 3 and scene.links[3].parent == 4);
+    try std.testing.expect(scene.find(4, 15) != null and doc.point_count == 5 and doc.edge_count == 2);
+    try std.testing.expect(doc.anim.data.track_count == 6 and doc.anim.shape_count == 2);
+    try std.testing.expect(doc.anim.shapes[1].target.points[4].position[1] == 1 and doc.anim.shapes[1].target.points[1].position[1] == 1.3);
+    try std.testing.expect(doc.anim.shapes[0].target.points[4].position[1] == 1.3);
+    try std.testing.expect(history.undo(&doc) and doc.point_count == 3);
+    try std.testing.expect(history.redo(&doc) and doc.point_count == 5);
+    try (Edit{ .duplicate = .{ .point = 2 } }).apply(&doc);
+    try std.testing.expect(doc.point_count == 7 and scene.links[5].parent == 1);
+    try std.testing.expectEqualStrings("Sunny 2", doc.anim.object_names[5].text());
+    try (Edit{ .remove_bend_key = .{ .edge = .{ 6, 7 }, .frame = 7 } }).apply(&doc);
+    try std.testing.expect(doc.anim.data.bendTrack(.{ 1, 2 }) != null);
+    const bytes = try doc.encode(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+    const loaded = try Document.decode(std.testing.allocator, bytes);
+    defer loaded.deinit();
+    try std.testing.expect(loaded.eql(&doc));
+}
+
+test "import modes preserve destination clock, nested locks, root and isolated shape deltas" {
+    const compose = @import("core").compose;
+    var src: Document = .{ .symmetry = false };
+    defer src.deinit();
+    _ = try src.add(.{ 0, 0, 0 }, 0.2);
+    _ = try src.add(.{ 0, 1, 0 }, 0.2);
+    try src.connect(1, 2);
+    _ = try src.captureShape("Smile");
+    try src.move(2, .{ 0, 1.5, 0 });
+    try std.testing.expect(apply(&src, &.{
+        .{ .rename_layer = .{ .point = 1, .name = "Stem" } },
+        .{ .set_animation_root = .{ .root = 2 } },
+        .{ .create_group = .{ .name = "Flower", .points = &.{1} } },
+        .{ .set_group_key = .{ .group = 1, .frame = 12, .scale = 1.2 } },
+        .{ .set_weight_key = .{ .shape = 0, .frame = 12, .weight = 1 } },
+        .{ .update_group = .{ .group = 1, .locked = true } },
+    }) == null);
+    var dst: Document = .{};
+    defer dst.deinit();
+    _ = try dst.add(.{ 1, 1, 1 }, 0.25);
+    _ = try dst.captureShape("Smile");
+    dst.anim.data.clock.fps = 60;
+    dst.anim.data.root = 1;
+    try compose.importProject(&dst, &src, "Sunny", .mesh_only, @splat(0));
+    const data = &dst.anim.data;
+    try std.testing.expect(data.track_count == 0 and data.scene.key_count == 0 and dst.anim.shape_count == 1);
+    try std.testing.expect(data.scene.get(2).?.locked and data.scene.get(2).?.link.parent == 1);
+    try compose.importProject(&dst, &src, "Sunny", .mesh_and_timeline, .{ 3, 0, 0 });
+    try std.testing.expectEqualStrings("Sunny 2", data.scene.get(3).?.name.text());
+    try std.testing.expect(data.clock.fps == 60 and data.root == 1 and data.clock.end == 12);
+    try std.testing.expect(data.scene.find(4, 12) != null and data.weightTrack(1) != null);
+    try std.testing.expect(dst.points[dst.index(4).?].position[1] == 1.5);
+    try std.testing.expectEqualStrings("Stem", dst.anim.object_names[dst.index(4).?].text());
+    try std.testing.expectEqual(@as(Vec3, .{ 3, 1, 0 }), dst.anim.shapes[1].target.points[dst.index(4).?].position);
+    try std.testing.expectEqual(@as(Vec3, .{ 3, 1.5, 0 }), dst.anim.shapes[0].target.points[dst.index(4).?].position);
+    try std.testing.expectError(error.GroupLocked, compose.duplicate(&dst, .{ .group = 4 }));
+    try std.testing.expectError(error.InvalidSelection, compose.duplicate(&dst, .{ .point = 1, .group = 1 }));
+    try std.testing.expectError(error.InvalidSelection, compose.duplicate(&dst, .{}));
 }
