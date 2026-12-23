@@ -45,7 +45,7 @@ The timeline spans the bottom of the editor. Each connected object has an
 object layer, including single points. **Add object layer** creates an isolated
 point. Expand the scene by adding objects or extending branches from their
 points. Object rows show position keys and an overview of their branch keys.
-Bend tracks and shape-weight tracks retain their own editable key diamonds.
+Bend tracks and shape-weight tracks retain their own editable green keyframe circles.
 
 Double-click an object, bend, or shape label to edit it in place. Press
 **Enter** to apply the name or **Escape** to cancel. An empty name restores

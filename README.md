@@ -4,7 +4,7 @@ Stick Man is a 3D modeler and animation editor for Linux and Apple silicon Macs.
 
 [![Milo tips his top hat under the moon at frame 63, with the Point inspector on the right and the full timeline below](assets/timeline.png)](assets/timeline.png)
 
-*The gold diamonds mark keyframes. The orange bar sets the export range, here from frame 1 to 97.*
+*The markers show keyframes. The orange bar sets the export range, here from frame 1 to 97.*
 
 Stick Man 0.4.0 adds a full-width timeline, animated GLB export, object groups and compressed projects. To work alongside a local MCP agent in the same editor, turn on **File → Share Live with MCP**. [Live editing setup](#edit-alongside-the-agent)
 

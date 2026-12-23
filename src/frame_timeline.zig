@@ -186,8 +186,8 @@ pub const Palette = struct {
         .range_label = .{ 0.94, 0.68, 0.42 },
         .range_line = .{ 0.96, 0.48, 0.15 },
         .range_handle = .{ 1, 0.64, 0.27 },
-        .key = .{ 1, 0.72, 0.24 },
-        .selected_key = .{ 1, 0.94, 0.68 },
+        .key = .{ 0.26, 0.90, 0.47 },
+        .selected_key = .{ 0.65, 1, 0.73 },
         .amplitude = .{ 0.33, 0.91, 0.77 },
         .playhead = .{ 0.99, 0.31, 0.32 },
     };
@@ -203,8 +203,8 @@ pub const Palette = struct {
         .range_label = .{ 0.51, 0.25, 0.08 },
         .range_line = .{ 0.76, 0.32, 0.07 },
         .range_handle = .{ 0.66, 0.27, 0.04 },
-        .key = .{ 0.60, 0.36, 0.03 },
-        .selected_key = .{ 0.40, 0.23, 0.02 },
+        .key = .{ 0.03, 0.46, 0.21 },
+        .selected_key = .{ 0.01, 0.31, 0.12 },
         .amplitude = .{ 0.13, 0.43, 0.37 },
         .playhead = .{ 0.79, 0.18, 0.22 },
     };
@@ -286,13 +286,12 @@ pub const Painter = struct {
         const x = painter.grid.left(frame) + cell / 2;
         const y = ruler_height + 14 + asFloat(row) * row_height;
         ink(cr, if (selected) painter.palette.selected_key else painter.palette.key);
-        const size: f64 = if (selected) 5.5 else 4.5;
-        c.cairo_move_to(cr, x, y - size);
-        c.cairo_line_to(cr, x + size, y);
-        c.cairo_line_to(cr, x, y + size);
-        c.cairo_line_to(cr, x - size, y);
-        c.cairo_close_path(cr);
-        c.cairo_fill(cr);
+        const radius: f64 = if (selected) 5 else 4;
+        c.cairo_arc(cr, x, y, radius, 0, 2 * std.math.pi);
+        c.cairo_fill_preserve(cr);
+        ink(cr, painter.palette.background);
+        c.cairo_set_line_width(cr, 1);
+        c.cairo_stroke(cr);
     }
 
     pub fn amplitude(painter: Painter, row: usize, frame: u32, part: usize, peak: f64) void {
