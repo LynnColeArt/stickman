@@ -59,33 +59,41 @@
 #editor:not(.night) .section-label { color: #5f5140; }
 #editor:not(.night) button,
 #editor:not(.night) check {
-    background: linear-gradient(@cream, #e9dbc1);
+    background: white;
     border-color: @seam;
     color: @ink;
     text-shadow: none;
     box-shadow: none;
 }
 #editor:not(.night) button:hover,
-#editor:not(.night) check:hover { background: #faf1de; }
+#editor:not(.night) check:hover { background: #f4f8ff; border-color: #6388aa; }
 #editor:not(.night) button:active,
-#editor:not(.night) button:checked { background: #caba9f; }
-#editor:not(.night) check:checked,
-#editor:not(.night) #command-bar .suggested-action {
+#editor:not(.night) button:checked { background: #dbe9fa; }
+#editor:not(.night) check:checked {
     background: @pine;
     border-color: #185344;
     color: @cream;
 }
-#editor:not(.night) #command-bar .suggested-action:hover { background: #2d7864; }
+#editor:not(.night) #command-bar .suggested-action {
+    background: #ff963d;
+    border-color: #bd5916;
+    color: #351b07;
+    font-weight: 700;
+}
+#editor:not(.night) #command-bar .suggested-action:hover { background: #ffac5e; }
+#editor:not(.night) #command-bar .suggested-action:active { background: #ed8129; }
 #editor:not(.night) entry {
-    background: @cream;
+    background: white;
     color: @ink;
     border-color: @seam;
     box-shadow: none;
 }
 #editor:not(.night) entry:focus { border-color: @pine; box-shadow: inset 0 0 0 1px @pine; }
 #editor:not(.night) scale trough { background: #c6b698; border-color: @seam; }
-#editor:not(.night) scale highlight { background: @pine; border-color: @pine; }
-#editor:not(.night) scale slider { background: @cream; border-color: #796c56; box-shadow: none; }
+#editor:not(.night) scale highlight { background: #2375d1; border-color: #2375d1; }
+#editor:not(.night) scale slider { background: #287ee0; border-color: #114f9f; box-shadow: none; }
+#editor:not(.night) scale slider:hover { background: #4195ef; }
+#editor:not(.night) scale slider:active { background: #145eaf; }
 #editor:not(.night) button:disabled,
 #editor:not(.night) check:disabled,
 #editor:not(.night) entry:disabled,
