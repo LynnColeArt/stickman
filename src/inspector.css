@@ -35,3 +35,65 @@
 #editor.night #inspector entry:disabled { color: #8f9aa2; border-color: #35434c; }
 #editor.night #command-bar .suggested-action { background: #96ddc9; color: #172c2b; border: none; text-shadow: none; box-shadow: none; font-weight: 700; }
 #editor.night #command-bar .suggested-action:hover { background: #b2ecd9; }
+
+/* Warm light surfaces. Keep the viewport and object swatches color-neutral. */
+@define-color paper #e7dac2;
+@define-color sand #d9c8ac;
+@define-color cream #f5ebd7;
+@define-color ink #362f27;
+@define-color seam #aa987b;
+@define-color pine #236856;
+
+#editor:not(.night) { background-color: @paper; color: @ink; }
+#editor:not(.night) #command-bar,
+#editor:not(.night) #status-bar,
+#editor:not(.night) #inspector,
+#editor:not(.night) #inspector header {
+    background-color: @sand;
+    border-color: @seam;
+    color: @ink;
+}
+#editor:not(.night) #inspector viewport,
+#editor:not(.night) #inspector stack { background-color: @paper; }
+#editor:not(.night) #inspector tab:checked { color: #174e40; box-shadow: inset 0 -3px @pine; }
+#editor:not(.night) .section-label { color: #5f5140; }
+#editor:not(.night) button,
+#editor:not(.night) check {
+    background: linear-gradient(@cream, #e9dbc1);
+    border-color: @seam;
+    color: @ink;
+    text-shadow: none;
+    box-shadow: none;
+}
+#editor:not(.night) button:hover,
+#editor:not(.night) check:hover { background: #faf1de; }
+#editor:not(.night) button:active,
+#editor:not(.night) button:checked { background: #caba9f; }
+#editor:not(.night) check:checked,
+#editor:not(.night) #command-bar .suggested-action {
+    background: @pine;
+    border-color: #185344;
+    color: @cream;
+}
+#editor:not(.night) #command-bar .suggested-action:hover { background: #2d7864; }
+#editor:not(.night) entry {
+    background: @cream;
+    color: @ink;
+    border-color: @seam;
+    box-shadow: none;
+}
+#editor:not(.night) entry:focus { border-color: @pine; box-shadow: inset 0 0 0 1px @pine; }
+#editor:not(.night) scale trough { background: #c6b698; border-color: @seam; }
+#editor:not(.night) scale highlight { background: @pine; border-color: @pine; }
+#editor:not(.night) scale slider { background: @cream; border-color: #796c56; box-shadow: none; }
+#editor:not(.night) button:disabled,
+#editor:not(.night) check:disabled,
+#editor:not(.night) entry:disabled,
+#editor:not(.night) scale:disabled slider {
+    background: #ded2bc;
+    color: #7a705f;
+    border-color: #c4b598;
+}
+#editor:not(.night) scale:disabled highlight { background: #a49a85; border-color: #a49a85; }
+#editor:not(.night) scrollbar,
+#editor:not(.night) scrollbar trough { background: @sand; border-color: @seam; }

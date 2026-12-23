@@ -193,13 +193,13 @@ pub const Palette = struct {
     };
 
     pub const day: Palette = .{
-        .background = .{ 0.95, 0.96, 0.97 },
-        .selected_track = .{ 0.78, 0.88, 0.87 },
-        .text = .{ 0.16, 0.21, 0.26 },
-        .track_cell = .{ 0.85, 0.88, 0.91 },
-        .major_cell = .{ 0.79, 0.84, 0.88 },
-        .active_cell = .{ 0.53, 0.72, 0.84 },
-        .tick = .{ 0.40, 0.46, 0.52 },
+        .background = .{ 0.91, 0.85, 0.76 },
+        .selected_track = .{ 0.70, 0.81, 0.73 },
+        .text = .{ 0.21, 0.18, 0.15 },
+        .track_cell = .{ 0.82, 0.76, 0.65 },
+        .major_cell = .{ 0.76, 0.69, 0.57 },
+        .active_cell = .{ 0.50, 0.69, 0.70 },
+        .tick = .{ 0.41, 0.35, 0.28 },
         .range_label = .{ 0.51, 0.25, 0.08 },
         .range_line = .{ 0.76, 0.32, 0.07 },
         .range_handle = .{ 0.66, 0.27, 0.04 },
