@@ -59,16 +59,17 @@
 #editor:not(.night) .section-label { color: #5f5140; }
 #editor:not(.night) button,
 #editor:not(.night) check {
-    background: white;
     border-color: @seam;
     color: @ink;
     text-shadow: none;
     box-shadow: none;
 }
-#editor:not(.night) button:hover,
+#editor:not(.night) button { background: #cde7fb; border-color: #86abc6; color: #173349; }
+#editor:not(.night) button:hover { background: #bedff9; border-color: #6388aa; }
+#editor:not(.night) check { background: white; }
 #editor:not(.night) check:hover { background: #f4f8ff; border-color: #6388aa; }
 #editor:not(.night) button:active,
-#editor:not(.night) button:checked { background: #dbe9fa; }
+#editor:not(.night) button:checked { background: #a5cff1; border-color: #5889b1; }
 #editor:not(.night) check:checked {
     background: @pine;
     border-color: #185344;
