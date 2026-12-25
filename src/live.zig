@@ -14,7 +14,7 @@ const max_clients = 8;
 const timeout_us = 5 * std.time.us_per_s;
 
 pub const Selection = union(enum) { group: u32, point: u32, clear: void };
-pub const Transport = union(enum) { seek: u32, play: void, pause: void };
+pub const Transport = union(enum) { seek: u32, play: void, pause: void, stop: void, rest: void };
 
 pub const Request = struct {
     workspace: []const u8,
@@ -25,12 +25,15 @@ pub const Request = struct {
     selection: ?Selection = null,
     transport: ?Transport = null,
     operations: []const edits.Edit = &.{},
+    mutation_id: ?[]const u8 = null,
     named_operations: ?[]const std.json.Value = null,
 };
 
 pub const Response = struct {
     status: enum { ok, unchanged, conflict, busy, unavailable, invalid },
     file_path: ?[]const u8 = null,
+    applied_revision: ?[]const u8 = null,
+    replayed: ?bool = null,
     dirty: ?bool = null,
     revision: ?[]const u8 = null,
     model: ?[]const u8 = null,
@@ -82,7 +85,26 @@ const Client = struct {
     }
 };
 
+// Keep receipts in the editor so a reconnecting stdio client can retry.
+// A receipt identifies the commit, never a potentially large model snapshot.
+const Receipt = struct {
+    id: [32]u8,
+    request: [32]u8,
+    revision: [64]u8,
+};
+
+fn receiptDigest(bytes: []const u8) [32]u8 {
+    var result: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &result, .{});
+    return result;
+}
+
+const Handler = *const fn (*Server, std.mem.Allocator, Request) anyerror!Response;
+
 pub const Server = struct {
+    receipts: [128]Receipt = undefined,
+    receipt_count: usize = 0,
+    next_receipt: usize = 0,
     a: std.mem.Allocator,
     io: std.Io,
     listener: *c.GSocket,
@@ -160,7 +182,7 @@ pub const Server = struct {
         return std.fmt.bytesToHex(digest, .lower);
     }
 
-    pub fn poll(server: *Server, handle: *const fn (*Server, std.mem.Allocator, Request) anyerror!Response) void {
+    pub fn poll(server: *Server, handle: Handler) void {
         const now = c.g_get_monotonic_time();
         while (server.clients.items.len < max_clients) {
             if (c.g_socket_condition_check(server.listener, c.G_IO_IN) == 0) break;
@@ -183,7 +205,7 @@ pub const Server = struct {
         }
     }
 
-    fn service(server: *Server, client: *Client, handle: *const fn (*Server, std.mem.Allocator, Request) anyerror!Response) bool {
+    fn service(server: *Server, client: *Client, handle: Handler) bool {
         if (client.output == null) {
             if (c.g_socket_condition_check(client.socket, c.G_IO_IN | c.G_IO_HUP | c.G_IO_ERR) == 0) return true;
             var chunk: [8192]u8 = undefined;
@@ -211,9 +233,40 @@ pub const Server = struct {
         return client.sent < client.output.?.len;
     }
 
-    fn respond(server: *Server, a: std.mem.Allocator, bytes: []const u8, handle: *const fn (*Server, std.mem.Allocator, Request) anyerror!Response) ![]const u8 {
+    fn dispatch(server: *Server, a: std.mem.Allocator, request: Request, bytes: []const u8, handle: Handler) !Response {
+        const key = request.mutation_id orelse return handle(server, a, request);
+        if (request.action != .edit or key.len == 0 or key.len > 96) return error.InvalidMutationId;
+        const id = receiptDigest(key);
+        const fingerprint = receiptDigest(bytes);
+        for (server.receipts[0..server.receipt_count]) |*receipt| {
+            if (!std.mem.eql(u8, &receipt.id, &id)) continue;
+            if (!std.mem.eql(u8, &receipt.request, &fingerprint)) return error.MutationIdConflict;
+            // Recheck workspace access and return current state even after undo.
+            var state = try handle(server, a, .{ .action = .inspect, .workspace = request.workspace });
+            if (state.status == .ok) {
+                state.applied_revision = &receipt.revision;
+                state.replayed = true;
+            }
+            return state;
+        }
+        var state = try handle(server, a, request);
+        if (state.status == .ok) {
+            server.receipts[server.next_receipt] = .{
+                .id = id,
+                .request = fingerprint,
+                .revision = server.revision(),
+            };
+            server.next_receipt = (server.next_receipt + 1) % server.receipts.len;
+            server.receipt_count = @min(server.receipt_count + 1, server.receipts.len);
+            state.applied_revision = state.revision;
+            state.replayed = false;
+        }
+        return state;
+    }
+
+    fn respond(server: *Server, a: std.mem.Allocator, bytes: []const u8, handle: Handler) ![]const u8 {
         const response: Response = if (std.json.parseFromSliceLeaky(Request, a, bytes, .{})) |request|
-            handle(server, a, request) catch |err| .{ .status = .invalid, .message = @errorName(err) }
+            server.dispatch(a, request, bytes, handle) catch |err| .{ .status = .invalid, .message = @errorName(err) }
         else |_|
             .{ .status = .invalid, .message = "Invalid live model request." };
         // Closing the stream delimits the response.

@@ -1795,15 +1795,168 @@
       ],
       "title": "ImportProject",
       "type": "object"
+    },
+    "Operation": {
+      "discriminator": {
+        "mapping": {
+          "add_point": "#/$defs/AddPoint",
+          "capture_shape": "#/$defs/CaptureShape",
+          "connect": "#/$defs/Connect",
+          "create_group": "#/$defs/CreateGroup",
+          "delete_point": "#/$defs/DeletePoint",
+          "delete_shape": "#/$defs/DeleteShape",
+          "disconnect": "#/$defs/Disconnect",
+          "remove_bend_key": "#/$defs/RemoveBendKey",
+          "remove_group_key": "#/$defs/RemoveGroupKey",
+          "remove_position_key": "#/$defs/RemovePositionKey",
+          "remove_weight_key": "#/$defs/RemoveWeightKey",
+          "rename_layer": "#/$defs/RenameLayer",
+          "reparent": "#/$defs/Reparent",
+          "set_animation_root": "#/$defs/SetAnimationRoot",
+          "set_bend_key": "#/$defs/SetBendKey",
+          "set_export_range": "#/$defs/SetExportRange",
+          "set_frame_rate": "#/$defs/SetFrameRate",
+          "set_group_key": "#/$defs/SetGroupKey",
+          "set_loop": "#/$defs/SetLoop",
+          "set_object_color": "#/$defs/SetObjectColor",
+          "set_position_key": "#/$defs/SetPositionKey",
+          "set_surface": "#/$defs/SetSurface",
+          "set_weight_key": "#/$defs/SetWeightKey",
+          "split_branch": "#/$defs/SplitBranch",
+          "ungroup": "#/$defs/Ungroup",
+          "update_branch": "#/$defs/UpdateBranch",
+          "update_group": "#/$defs/UpdateGroup",
+          "update_point": "#/$defs/UpdatePoint",
+          "duplicate": "#/$defs/Duplicate",
+          "import_project": "#/$defs/ImportProject"
+        },
+        "propertyName": "op"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/AddPoint"
+        },
+        {
+          "$ref": "#/$defs/UpdatePoint"
+        },
+        {
+          "$ref": "#/$defs/DeletePoint"
+        },
+        {
+          "$ref": "#/$defs/Connect"
+        },
+        {
+          "$ref": "#/$defs/SplitBranch"
+        },
+        {
+          "$ref": "#/$defs/UpdateBranch"
+        },
+        {
+          "$ref": "#/$defs/Disconnect"
+        },
+        {
+          "$ref": "#/$defs/SetObjectColor"
+        },
+        {
+          "$ref": "#/$defs/SetSurface"
+        },
+        {
+          "$ref": "#/$defs/RenameLayer"
+        },
+        {
+          "$ref": "#/$defs/SetFrameRate"
+        },
+        {
+          "$ref": "#/$defs/SetLoop"
+        },
+        {
+          "$ref": "#/$defs/SetExportRange"
+        },
+        {
+          "$ref": "#/$defs/CreateGroup"
+        },
+        {
+          "$ref": "#/$defs/UpdateGroup"
+        },
+        {
+          "$ref": "#/$defs/Reparent"
+        },
+        {
+          "$ref": "#/$defs/Ungroup"
+        },
+        {
+          "$ref": "#/$defs/SetGroupKey"
+        },
+        {
+          "$ref": "#/$defs/RemoveGroupKey"
+        },
+        {
+          "$ref": "#/$defs/SetPositionKey"
+        },
+        {
+          "$ref": "#/$defs/RemovePositionKey"
+        },
+        {
+          "$ref": "#/$defs/SetAnimationRoot"
+        },
+        {
+          "$ref": "#/$defs/SetBendKey"
+        },
+        {
+          "$ref": "#/$defs/RemoveBendKey"
+        },
+        {
+          "$ref": "#/$defs/CaptureShape"
+        },
+        {
+          "$ref": "#/$defs/DeleteShape"
+        },
+        {
+          "$ref": "#/$defs/SetWeightKey"
+        },
+        {
+          "$ref": "#/$defs/RemoveWeightKey"
+        },
+        {
+          "$ref": "#/$defs/Duplicate"
+        },
+        {
+          "$ref": "#/$defs/ImportProject"
+        }
+      ]
     }
   },
   "tools": [
     {
-      "name": "list_live_models",
-      "description": "Find editor documents shared through File → Share Live with MCP.\n\nUse the returned live: ID as path for inspect_model, edit_model, render_preview,\nand export_glb. Untitled shared documents have no file_path.\n",
+      "name": "modeling_guide",
+      "description": "Get a first exercise, guidance by topic or the exact schema of one tool.",
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "string",
+            "enum": [
+              "start",
+              "workflow",
+              "timeline"
+            ]
+          },
+          "tool": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "sessions",
+      "description": "Find editor documents shared through File → Share Live with MCP.\n\nUse the returned live: ID as path for model_info, model_edit, model_preview,\nand model_export. Untitled shared documents have no file_path.\n",
       "inputSchema": {
         "properties": {},
-        "title": "list_live_modelsArguments",
+        "title": "sessionsArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -1871,10 +2024,13 @@
         ],
         "title": "LiveModels",
         "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
       }
     },
     {
-      "name": "wait_for_model_change",
+      "name": "model_wait",
       "description": "Wait for a shared editor model to change. Return its latest snapshot or a timeout.",
       "inputSchema": {
         "properties": {
@@ -1885,7 +2041,8 @@
           "revision": {
             "pattern": "^[0-9a-f]{64}$",
             "title": "Revision",
-            "type": "string"
+            "type": "string",
+            "description": "Revision to wait past."
           },
           "timeout_seconds": {
             "default": 20,
@@ -1899,7 +2056,7 @@
           "path",
           "revision"
         ],
-        "title": "wait_for_model_changeArguments",
+        "title": "model_waitArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -2131,10 +2288,13 @@
         ],
         "title": "LiveChange",
         "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
       }
     },
     {
-      "name": "create_model",
+      "name": "model_new",
       "description": "Create a new .stick or .stick.json project, optionally applying an initial batch of edits.\n\nNew point IDs start at 1 and increase in order. New projects start with symmetry off.\n",
       "inputSchema": {
         "properties": {
@@ -2146,133 +2306,7 @@
             "anyOf": [
               {
                 "items": {
-                  "discriminator": {
-                    "mapping": {
-                      "add_point": "#/$defs/AddPoint",
-                      "capture_shape": "#/$defs/CaptureShape",
-                      "connect": "#/$defs/Connect",
-                      "create_group": "#/$defs/CreateGroup",
-                      "delete_point": "#/$defs/DeletePoint",
-                      "delete_shape": "#/$defs/DeleteShape",
-                      "disconnect": "#/$defs/Disconnect",
-                      "remove_bend_key": "#/$defs/RemoveBendKey",
-                      "remove_group_key": "#/$defs/RemoveGroupKey",
-                      "remove_position_key": "#/$defs/RemovePositionKey",
-                      "remove_weight_key": "#/$defs/RemoveWeightKey",
-                      "rename_layer": "#/$defs/RenameLayer",
-                      "reparent": "#/$defs/Reparent",
-                      "set_animation_root": "#/$defs/SetAnimationRoot",
-                      "set_bend_key": "#/$defs/SetBendKey",
-                      "set_export_range": "#/$defs/SetExportRange",
-                      "set_frame_rate": "#/$defs/SetFrameRate",
-                      "set_group_key": "#/$defs/SetGroupKey",
-                      "set_loop": "#/$defs/SetLoop",
-                      "set_object_color": "#/$defs/SetObjectColor",
-                      "set_position_key": "#/$defs/SetPositionKey",
-                      "set_surface": "#/$defs/SetSurface",
-                      "set_weight_key": "#/$defs/SetWeightKey",
-                      "split_branch": "#/$defs/SplitBranch",
-                      "ungroup": "#/$defs/Ungroup",
-                      "update_branch": "#/$defs/UpdateBranch",
-                      "update_group": "#/$defs/UpdateGroup",
-                      "update_point": "#/$defs/UpdatePoint",
-                      "duplicate": "#/$defs/Duplicate",
-                      "import_project": "#/$defs/ImportProject"
-                    },
-                    "propertyName": "op"
-                  },
-                  "oneOf": [
-                    {
-                      "$ref": "#/$defs/AddPoint"
-                    },
-                    {
-                      "$ref": "#/$defs/UpdatePoint"
-                    },
-                    {
-                      "$ref": "#/$defs/DeletePoint"
-                    },
-                    {
-                      "$ref": "#/$defs/Connect"
-                    },
-                    {
-                      "$ref": "#/$defs/SplitBranch"
-                    },
-                    {
-                      "$ref": "#/$defs/UpdateBranch"
-                    },
-                    {
-                      "$ref": "#/$defs/Disconnect"
-                    },
-                    {
-                      "$ref": "#/$defs/SetObjectColor"
-                    },
-                    {
-                      "$ref": "#/$defs/SetSurface"
-                    },
-                    {
-                      "$ref": "#/$defs/RenameLayer"
-                    },
-                    {
-                      "$ref": "#/$defs/SetFrameRate"
-                    },
-                    {
-                      "$ref": "#/$defs/SetLoop"
-                    },
-                    {
-                      "$ref": "#/$defs/SetExportRange"
-                    },
-                    {
-                      "$ref": "#/$defs/CreateGroup"
-                    },
-                    {
-                      "$ref": "#/$defs/UpdateGroup"
-                    },
-                    {
-                      "$ref": "#/$defs/Reparent"
-                    },
-                    {
-                      "$ref": "#/$defs/Ungroup"
-                    },
-                    {
-                      "$ref": "#/$defs/SetGroupKey"
-                    },
-                    {
-                      "$ref": "#/$defs/RemoveGroupKey"
-                    },
-                    {
-                      "$ref": "#/$defs/SetPositionKey"
-                    },
-                    {
-                      "$ref": "#/$defs/RemovePositionKey"
-                    },
-                    {
-                      "$ref": "#/$defs/SetAnimationRoot"
-                    },
-                    {
-                      "$ref": "#/$defs/SetBendKey"
-                    },
-                    {
-                      "$ref": "#/$defs/RemoveBendKey"
-                    },
-                    {
-                      "$ref": "#/$defs/CaptureShape"
-                    },
-                    {
-                      "$ref": "#/$defs/DeleteShape"
-                    },
-                    {
-                      "$ref": "#/$defs/SetWeightKey"
-                    },
-                    {
-                      "$ref": "#/$defs/RemoveWeightKey"
-                    },
-                    {
-                      "$ref": "#/$defs/Duplicate"
-                    },
-                    {
-                      "$ref": "#/$defs/ImportProject"
-                    }
-                  ]
+                  "$ref": "#/$defs/Operation"
                 },
                 "type": "array"
               },
@@ -2287,7 +2321,7 @@
         "required": [
           "path"
         ],
-        "title": "create_modelArguments",
+        "title": "model_newArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -2498,7 +2532,7 @@
       }
     },
     {
-      "name": "inspect_model",
+      "name": "model_info",
       "description": "Read a .stick or .stick.json file or shared live: model, including its current revision.",
       "inputSchema": {
         "properties": {
@@ -2510,7 +2544,7 @@
         "required": [
           "path"
         ],
-        "title": "inspect_modelArguments",
+        "title": "model_infoArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -2718,11 +2752,14 @@
         ],
         "title": "ModelResult",
         "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
       }
     },
     {
       "name": "set_viewport",
-      "description": "Move a shared live: camera without editing the project or adding an undo step.\n\nUse inspect_model for the current camera and revision. Omitted fields stay unchanged.\nUse render_preview for a private view instead of moving the user's camera.\n",
+      "description": "Move a shared live: camera without editing the project or adding an undo step.\n\nUse model_info for the current camera and revision. Omitted fields stay unchanged.\nUse model_preview for a private view instead of moving the user's camera.\n",
       "inputSchema": {
         "$defs": {
           "View": {
@@ -2814,19 +2851,19 @@
             "title": "Path",
             "type": "string"
           },
-          "revision": {
+          "view": {
+            "$ref": "#/$defs/View"
+          },
+          "expected_revision": {
             "pattern": "^[0-9a-f]{64}$",
             "title": "Revision",
             "type": "string"
-          },
-          "view": {
-            "$ref": "#/$defs/View"
           }
         },
         "required": [
           "path",
-          "revision",
-          "view"
+          "view",
+          "expected_revision"
         ],
         "title": "set_viewportArguments",
         "type": "object"
@@ -2941,24 +2978,22 @@
       }
     },
     {
-      "name": "set_timeline",
-      "description": "Seek, play or pause the shared editor timeline. Seeking pauses and reveals the frame.",
+      "name": "timeline",
+      "description": "Inspect shared transport or seek, play, pause, stop at range start or return to rest. Supply frame only for seek. Only inspect may omit expected_revision.",
       "inputSchema": {
         "properties": {
           "path": {
             "title": "Path",
             "type": "string"
           },
-          "revision": {
-            "pattern": "^[0-9a-f]{64}$",
-            "title": "Revision",
-            "type": "string"
-          },
           "action": {
             "enum": [
               "seek",
               "play",
-              "pause"
+              "pause",
+              "stop",
+              "rest",
+              "inspect"
             ],
             "title": "Action",
             "type": "string"
@@ -2976,14 +3011,18 @@
             ],
             "default": null,
             "title": "Frame"
+          },
+          "expected_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
           }
         },
         "required": [
           "path",
-          "revision",
           "action"
         ],
-        "title": "set_timelineArguments",
+        "title": "timelineArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -3068,17 +3107,12 @@
       }
     },
     {
-      "name": "select_object",
+      "name": "selection_set",
       "description": "Highlight a group or connected object by ID in the viewport and reveal its timeline row.",
       "inputSchema": {
         "properties": {
           "path": {
             "title": "Path",
-            "type": "string"
-          },
-          "revision": {
-            "pattern": "^[0-9a-f]{64}$",
-            "title": "Revision",
             "type": "string"
           },
           "kind": {
@@ -3103,14 +3137,19 @@
             ],
             "default": null,
             "title": "Id"
+          },
+          "expected_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
           }
         },
         "required": [
           "path",
-          "revision",
-          "kind"
+          "kind",
+          "expected_revision"
         ],
-        "title": "select_objectArguments",
+        "title": "selection_setArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -3195,7 +3234,7 @@
       }
     },
     {
-      "name": "find_objects",
+      "name": "objects",
       "description": "Find named groups and objects by case-insensitive substring. Return IDs, parents, pivots and keys.",
       "inputSchema": {
         "properties": {
@@ -3212,7 +3251,7 @@
           "path",
           "name"
         ],
-        "title": "find_objectsArguments",
+        "title": "objectsArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -3303,10 +3342,13 @@
         ],
         "title": "NamedObjects",
         "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
       }
     },
     {
-      "name": "save_project",
+      "name": "project_save",
       "description": "Save a shared editor project to its current file and mark it clean.",
       "inputSchema": {
         "properties": {
@@ -3314,7 +3356,7 @@
             "title": "Path",
             "type": "string"
           },
-          "revision": {
+          "expected_revision": {
             "pattern": "^[0-9a-f]{64}$",
             "title": "Revision",
             "type": "string"
@@ -3322,9 +3364,9 @@
         },
         "required": [
           "path",
-          "revision"
+          "expected_revision"
         ],
-        "title": "save_projectArguments",
+        "title": "project_saveArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -3535,7 +3577,7 @@
       }
     },
     {
-      "name": "save_project_as",
+      "name": "project_save_as",
       "description": "Save the shared project under a new workspace-relative .stick or .stick.json filename.",
       "inputSchema": {
         "properties": {
@@ -3543,22 +3585,22 @@
             "title": "Path",
             "type": "string"
           },
-          "revision": {
-            "pattern": "^[0-9a-f]{64}$",
-            "title": "Revision",
-            "type": "string"
-          },
           "file_path": {
             "title": "File Path",
+            "type": "string"
+          },
+          "expected_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
             "type": "string"
           }
         },
         "required": [
           "path",
-          "revision",
-          "file_path"
+          "file_path",
+          "expected_revision"
         ],
-        "title": "save_project_asArguments",
+        "title": "project_save_asArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -3769,7 +3811,7 @@
       }
     },
     {
-      "name": "new_project",
+      "name": "project_new",
       "description": "Start a blank untitled document in this live session. Save unsaved edits first.",
       "inputSchema": {
         "properties": {
@@ -3777,7 +3819,7 @@
             "title": "Path",
             "type": "string"
           },
-          "revision": {
+          "expected_revision": {
             "pattern": "^[0-9a-f]{64}$",
             "title": "Revision",
             "type": "string"
@@ -3785,9 +3827,9 @@
         },
         "required": [
           "path",
-          "revision"
+          "expected_revision"
         ],
-        "title": "new_projectArguments",
+        "title": "project_newArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -3998,7 +4040,7 @@
       }
     },
     {
-      "name": "open_project",
+      "name": "project_open",
       "description": "Open a workspace-relative .stick or .stick.json in this live session. Save unsaved edits first.",
       "inputSchema": {
         "properties": {
@@ -4006,22 +4048,22 @@
             "title": "Path",
             "type": "string"
           },
-          "revision": {
-            "pattern": "^[0-9a-f]{64}$",
-            "title": "Revision",
-            "type": "string"
-          },
           "file_path": {
             "title": "File Path",
+            "type": "string"
+          },
+          "expected_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
             "type": "string"
           }
         },
         "required": [
           "path",
-          "revision",
-          "file_path"
+          "file_path",
+          "expected_revision"
         ],
-        "title": "open_projectArguments",
+        "title": "project_openArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -4232,159 +4274,39 @@
       }
     },
     {
-      "name": "edit_model",
-      "description": "Apply one batch to a .stick or .stick.json file or shared live: model at its latest revision.\n\nA live batch is one undo step and leaves saving to the editor. New point IDs start at\nmodel.next_id. Use \"as\" on a new point, split or group to refer to its ID as\n\"@name\" in later operations in the same batch. Setting a point or branch negative enables Fused mode.\nFrames start at 1. Position keys translate the connected object relative to rest.\nBend keys use XYZ radians. Shape indices start at 0. Playback stays in the editor.\nFor rename_layer specify exactly one of point, edge or shape.\nGroup IDs start at 1 and are separate from point IDs. See animation.hierarchy.\nSupply any point per connected object to create_group or reparent.\nupdate_group changes the label, pivot, lock or visibility. set_group_key stores\na relative translation, XYZ rotation in radians and uniform scale. Pass the\ncurrent frame to reparent or ungroup to preserve that pose.\n",
+      "name": "model_edit",
+      "description": "Apply one batch to a .stick or .stick.json file or shared live: model at its latest revision.\n\nA live batch is one undo step and leaves saving to the editor. New point IDs start at\nmodel.next_id. Use \"as\" on a new point, split or group to refer to its ID as\n\"@name\" in later operations in the same batch. Setting a point or branch negative enables Fused mode.\nFrames start at 1. Position keys translate the connected object relative to rest.\nBend keys use XYZ radians. Shape indices start at 0. Playback stays in the editor.\nFor rename_layer specify exactly one of point, edge or shape.\nGroup IDs start at 1 and are separate from point IDs. See animation.hierarchy.\nSupply any point per connected object to create_group or reparent.\nupdate_group changes the label, pivot, lock or visibility. set_group_key stores\na relative translation, XYZ rotation in radians and uniform scale. Pass the\ncurrent frame to reparent or ungroup to preserve that pose.\n A repeated live mutation_id returns the current model and the original applied_revision.",
       "inputSchema": {
         "properties": {
           "path": {
             "title": "Path",
             "type": "string"
           },
-          "revision": {
-            "pattern": "^[0-9a-f]{64}$",
-            "title": "Revision",
-            "type": "string"
-          },
           "operations": {
             "items": {
-              "discriminator": {
-                "mapping": {
-                  "add_point": "#/$defs/AddPoint",
-                  "capture_shape": "#/$defs/CaptureShape",
-                  "connect": "#/$defs/Connect",
-                  "create_group": "#/$defs/CreateGroup",
-                  "delete_point": "#/$defs/DeletePoint",
-                  "delete_shape": "#/$defs/DeleteShape",
-                  "disconnect": "#/$defs/Disconnect",
-                  "remove_bend_key": "#/$defs/RemoveBendKey",
-                  "remove_group_key": "#/$defs/RemoveGroupKey",
-                  "remove_position_key": "#/$defs/RemovePositionKey",
-                  "remove_weight_key": "#/$defs/RemoveWeightKey",
-                  "rename_layer": "#/$defs/RenameLayer",
-                  "reparent": "#/$defs/Reparent",
-                  "set_animation_root": "#/$defs/SetAnimationRoot",
-                  "set_bend_key": "#/$defs/SetBendKey",
-                  "set_export_range": "#/$defs/SetExportRange",
-                  "set_frame_rate": "#/$defs/SetFrameRate",
-                  "set_group_key": "#/$defs/SetGroupKey",
-                  "set_loop": "#/$defs/SetLoop",
-                  "set_object_color": "#/$defs/SetObjectColor",
-                  "set_position_key": "#/$defs/SetPositionKey",
-                  "set_surface": "#/$defs/SetSurface",
-                  "set_weight_key": "#/$defs/SetWeightKey",
-                  "split_branch": "#/$defs/SplitBranch",
-                  "ungroup": "#/$defs/Ungroup",
-                  "update_branch": "#/$defs/UpdateBranch",
-                  "update_group": "#/$defs/UpdateGroup",
-                  "update_point": "#/$defs/UpdatePoint",
-                  "duplicate": "#/$defs/Duplicate",
-                  "import_project": "#/$defs/ImportProject"
-                },
-                "propertyName": "op"
-              },
-              "oneOf": [
-                {
-                  "$ref": "#/$defs/AddPoint"
-                },
-                {
-                  "$ref": "#/$defs/UpdatePoint"
-                },
-                {
-                  "$ref": "#/$defs/DeletePoint"
-                },
-                {
-                  "$ref": "#/$defs/Connect"
-                },
-                {
-                  "$ref": "#/$defs/SplitBranch"
-                },
-                {
-                  "$ref": "#/$defs/UpdateBranch"
-                },
-                {
-                  "$ref": "#/$defs/Disconnect"
-                },
-                {
-                  "$ref": "#/$defs/SetObjectColor"
-                },
-                {
-                  "$ref": "#/$defs/SetSurface"
-                },
-                {
-                  "$ref": "#/$defs/RenameLayer"
-                },
-                {
-                  "$ref": "#/$defs/SetFrameRate"
-                },
-                {
-                  "$ref": "#/$defs/SetLoop"
-                },
-                {
-                  "$ref": "#/$defs/SetExportRange"
-                },
-                {
-                  "$ref": "#/$defs/CreateGroup"
-                },
-                {
-                  "$ref": "#/$defs/UpdateGroup"
-                },
-                {
-                  "$ref": "#/$defs/Reparent"
-                },
-                {
-                  "$ref": "#/$defs/Ungroup"
-                },
-                {
-                  "$ref": "#/$defs/SetGroupKey"
-                },
-                {
-                  "$ref": "#/$defs/RemoveGroupKey"
-                },
-                {
-                  "$ref": "#/$defs/SetPositionKey"
-                },
-                {
-                  "$ref": "#/$defs/RemovePositionKey"
-                },
-                {
-                  "$ref": "#/$defs/SetAnimationRoot"
-                },
-                {
-                  "$ref": "#/$defs/SetBendKey"
-                },
-                {
-                  "$ref": "#/$defs/RemoveBendKey"
-                },
-                {
-                  "$ref": "#/$defs/CaptureShape"
-                },
-                {
-                  "$ref": "#/$defs/DeleteShape"
-                },
-                {
-                  "$ref": "#/$defs/SetWeightKey"
-                },
-                {
-                  "$ref": "#/$defs/RemoveWeightKey"
-                },
-                {
-                  "$ref": "#/$defs/Duplicate"
-                },
-                {
-                  "$ref": "#/$defs/ImportProject"
-                }
-              ]
+              "$ref": "#/$defs/Operation"
             },
             "title": "Operations",
             "type": "array"
+          },
+          "mutation_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 96,
+            "description": "Live edits only. Unique ID up to 96 UTF-8 bytes. Retry identical arguments to recover a lost reply."
+          },
+          "expected_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
           }
         },
         "required": [
           "path",
-          "revision",
-          "operations"
+          "operations",
+          "expected_revision"
         ],
-        "title": "edit_modelArguments",
+        "title": "model_editArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -4583,6 +4505,12 @@
             ],
             "default": null,
             "title": "Dirty"
+          },
+          "replayed": {
+            "type": "boolean"
+          },
+          "applied_revision": {
+            "type": "string"
           }
         },
         "required": [
@@ -4595,8 +4523,8 @@
       }
     },
     {
-      "name": "render_preview",
-      "description": "Render a PNG privately. A live: preview starts at the editor's camera and pose.\n\nOverride view with absolute yaw/pitch degrees, zoom, target or fit. Files start at\nthe rest pose. Use frame to sample animation, and guides to show the skeleton.\nSupply operations to preview tentative edits on a scratch copy. Repeat with a\ndifferent view or frame. Supply revision to ensure each preview uses the same base.\n",
+      "name": "model_preview",
+      "description": "Render a PNG privately. A live: preview starts at the editor's camera and pose.\n\nOverride view with absolute yaw/pitch degrees, zoom, target or fit. Files start at\nthe rest pose. Use frame to sample animation, and guides to show the skeleton.\nSupply operations to preview tentative edits on a scratch copy. Repeat with a\ndifferent view or frame. Supply revision to ensure each preview uses the same base.\nOmit output for an inline-only image.",
       "inputSchema": {
         "$defs": {
           "View": {
@@ -4731,133 +4659,7 @@
             "anyOf": [
               {
                 "items": {
-                  "discriminator": {
-                    "mapping": {
-                      "add_point": "#/$defs/AddPoint",
-                      "capture_shape": "#/$defs/CaptureShape",
-                      "connect": "#/$defs/Connect",
-                      "create_group": "#/$defs/CreateGroup",
-                      "delete_point": "#/$defs/DeletePoint",
-                      "delete_shape": "#/$defs/DeleteShape",
-                      "disconnect": "#/$defs/Disconnect",
-                      "remove_bend_key": "#/$defs/RemoveBendKey",
-                      "remove_group_key": "#/$defs/RemoveGroupKey",
-                      "remove_position_key": "#/$defs/RemovePositionKey",
-                      "remove_weight_key": "#/$defs/RemoveWeightKey",
-                      "rename_layer": "#/$defs/RenameLayer",
-                      "reparent": "#/$defs/Reparent",
-                      "set_animation_root": "#/$defs/SetAnimationRoot",
-                      "set_bend_key": "#/$defs/SetBendKey",
-                      "set_export_range": "#/$defs/SetExportRange",
-                      "set_frame_rate": "#/$defs/SetFrameRate",
-                      "set_group_key": "#/$defs/SetGroupKey",
-                      "set_loop": "#/$defs/SetLoop",
-                      "set_object_color": "#/$defs/SetObjectColor",
-                      "set_position_key": "#/$defs/SetPositionKey",
-                      "set_surface": "#/$defs/SetSurface",
-                      "set_weight_key": "#/$defs/SetWeightKey",
-                      "split_branch": "#/$defs/SplitBranch",
-                      "ungroup": "#/$defs/Ungroup",
-                      "update_branch": "#/$defs/UpdateBranch",
-                      "update_group": "#/$defs/UpdateGroup",
-                      "update_point": "#/$defs/UpdatePoint",
-                      "duplicate": "#/$defs/Duplicate",
-                      "import_project": "#/$defs/ImportProject"
-                    },
-                    "propertyName": "op"
-                  },
-                  "oneOf": [
-                    {
-                      "$ref": "#/$defs/AddPoint"
-                    },
-                    {
-                      "$ref": "#/$defs/UpdatePoint"
-                    },
-                    {
-                      "$ref": "#/$defs/DeletePoint"
-                    },
-                    {
-                      "$ref": "#/$defs/Connect"
-                    },
-                    {
-                      "$ref": "#/$defs/SplitBranch"
-                    },
-                    {
-                      "$ref": "#/$defs/UpdateBranch"
-                    },
-                    {
-                      "$ref": "#/$defs/Disconnect"
-                    },
-                    {
-                      "$ref": "#/$defs/SetObjectColor"
-                    },
-                    {
-                      "$ref": "#/$defs/SetSurface"
-                    },
-                    {
-                      "$ref": "#/$defs/RenameLayer"
-                    },
-                    {
-                      "$ref": "#/$defs/SetFrameRate"
-                    },
-                    {
-                      "$ref": "#/$defs/SetLoop"
-                    },
-                    {
-                      "$ref": "#/$defs/SetExportRange"
-                    },
-                    {
-                      "$ref": "#/$defs/CreateGroup"
-                    },
-                    {
-                      "$ref": "#/$defs/UpdateGroup"
-                    },
-                    {
-                      "$ref": "#/$defs/Reparent"
-                    },
-                    {
-                      "$ref": "#/$defs/Ungroup"
-                    },
-                    {
-                      "$ref": "#/$defs/SetGroupKey"
-                    },
-                    {
-                      "$ref": "#/$defs/RemoveGroupKey"
-                    },
-                    {
-                      "$ref": "#/$defs/SetPositionKey"
-                    },
-                    {
-                      "$ref": "#/$defs/RemovePositionKey"
-                    },
-                    {
-                      "$ref": "#/$defs/SetAnimationRoot"
-                    },
-                    {
-                      "$ref": "#/$defs/SetBendKey"
-                    },
-                    {
-                      "$ref": "#/$defs/RemoveBendKey"
-                    },
-                    {
-                      "$ref": "#/$defs/CaptureShape"
-                    },
-                    {
-                      "$ref": "#/$defs/DeleteShape"
-                    },
-                    {
-                      "$ref": "#/$defs/SetWeightKey"
-                    },
-                    {
-                      "$ref": "#/$defs/RemoveWeightKey"
-                    },
-                    {
-                      "$ref": "#/$defs/Duplicate"
-                    },
-                    {
-                      "$ref": "#/$defs/ImportProject"
-                    }
-                  ]
+                  "$ref": "#/$defs/Operation"
                 },
                 "type": "array"
               },
@@ -4868,30 +4670,21 @@
             "default": null,
             "title": "Operations"
           },
-          "revision": {
-            "anyOf": [
-              {
-                "pattern": "^[0-9a-f]{64}$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Revision"
+          "expected_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
           }
         },
         "required": [
-          "path",
-          "output"
+          "path"
         ],
-        "title": "render_previewArguments",
+        "title": "model_previewArguments",
         "type": "object"
       }
     },
     {
-      "name": "export_glb",
+      "name": "model_export",
       "description": "Export the surface and vertex colors from a .stick or .stick.json file or shared live: model to GLB.",
       "inputSchema": {
         "properties": {
@@ -4907,13 +4700,18 @@
             "default": false,
             "title": "Overwrite",
             "type": "boolean"
+          },
+          "expected_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
           }
         },
         "required": [
           "path",
           "output"
         ],
-        "title": "export_glbArguments",
+        "title": "model_exportArguments",
         "type": "object"
       },
       "outputSchema": {
@@ -4928,6 +4726,45 @@
         ],
         "title": "SavedFile",
         "type": "object"
+      }
+    },
+    {
+      "name": "model_stats",
+      "description": "Count objects, points, edges, groups and keys and measure rest point centers. Optional operations simulate an edit without writing.",
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "operations": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/$defs/Operation"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Operations"
+          },
+          "expected_revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ]
       }
     }
   ]

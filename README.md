@@ -169,31 +169,45 @@ For a package-manager install, `command -v stick-man` prints the executable path
 
 Model and output paths are relative to the workspace. Parent directories must exist.
 
+Start with `modeling_guide {}` for a runnable exercise. Ask for `{"topic":"workflow"}`, `{"topic":"timeline"}` or `{"tool":"model_edit"}` for the exact schema of a tool. The [guide](src/modeling.md) is also available at `stickman://guide/modeling`.
+
+The catalog follows Underpaint Studio naming. Model calls correspond to Studio canvas calls, and shared controls use names such as `sessions`, `selection_set` and `timeline`. Earlier names such as `inspect_model` and `edit_model` and the old `revision` guard still work in direct calls. Clients that restrict calls to listed tools should use the names below.
+
 | Tool | What it does |
 | --- | --- |
-| `create_model` | Save a new project, optionally applying an initial batch of operations |
-| `inspect_model` | Read a project's points, branches, surface settings, and revision |
-| `edit_model` | Apply an ordered batch using the latest revision returned for that project |
-| `render_preview` | Save a PNG and return the image inline |
-| `export_glb` | Save a GLB with vertex colors |
-| `new_project` | Start a new project in a shared editor |
-| `open_project` | Open an existing project in a shared editor |
-| `save_project` | Save the current shared project |
-| `save_project_as` | Save to a new path or convert between project formats |
-| `list_live_models` | Find documents that the editor is sharing |
-| `wait_for_model_change` | Wait for a newer revision of a shared document |
+| `modeling_guide` | Read the first exercise, a chapter or a tool schema |
+| `model_stats` | Measure rest point bounds and count objects, points, edges, groups and keys, optionally after a proposed edit |
+| `objects` | Find named objects and groups by substring |
+| `selection_set` | Select a point or group, or clear the shared selection |
+| `set_viewport` | Move the shared camera |
+| `timeline` | Inspect, seek, play, pause, stop or return to rest in the shared editor |
+| `model_new` | Save a new project, optionally applying an initial batch of operations |
+| `model_info` | Read a project's points, branches, surface settings, and revision |
+| `model_edit` | Apply an ordered batch using the latest revision returned for that project |
+| `model_preview` | Return an inline PNG and optionally save it to `output` |
+| `model_export` | Save a GLB with vertex colors |
+| `project_new` | Start a new project in a shared editor |
+| `project_open` | Open an existing project in a shared editor |
+| `project_save` | Save the current shared project |
+| `project_save_as` | Save to a new path or convert between project formats |
+| `sessions` | Find documents that the editor is sharing |
+| `model_wait` | Wait for a newer revision of a shared document |
 
 ### Edit alongside the agent
 
-In Stick Man, turn on **File → Share Live with MCP** for the current document. Sharing is local to your user account. Ask the agent to call `list_live_models` and use the returned `live:` ID as the `path` for inspect, edit, preview, and export. A shared document can be untitled. Saved projects must be inside the server's workspace.
+In Stick Man, turn on **File → Share Live with MCP** for the current document. Sharing is local to your user account. Ask the agent to call `sessions` and use the returned `live:` ID as the `path` for inspect, edit, preview, and export. A shared document can be untitled. Saved projects must be inside the server's workspace.
 
-Changes from the agent appear in the viewport as one undo step per batch and stay in the editor until you save. The agent can read your changes as soon as you finish the gesture. It can subscribe to the returned resource URI in clients that support MCP subscriptions, or use `wait_for_model_change` with its last revision.
+Changes from the agent appear in the viewport as one undo step per batch and stay in the editor until you save. The agent can read your changes as soon as you finish the gesture. It can subscribe to the returned resource URI in clients that support MCP subscriptions, or use `model_wait` with its last revision.
 
-If you edit the document after the agent reads it, Stick Man refuses the stale batch. The agent can inspect again and decide what to reapply. Opening a different document, creating a new one, or closing the editor ends the sharing session.
+If you edit the document after the agent reads it, Stick Man refuses the stale batch. The agent can inspect again and decide what to reapply. Replacing the project invalidates prior revisions and retry receipts.
+
+Pass the returned `revision` as `expected_revision` when changing a model or controlling the editor. Use the same guard on `model_stats`, `model_preview` and `model_export` to check the source snapshot. For `model_wait`, `revision` is the starting cursor.
+
+For a live `model_edit`, supply a unique `mutation_id` of 1–96 UTF-8 bytes. After a lost reply, resend identical arguments including the original guard and field order. The editor remembers the last 128 successful keyed batches across client reconnects. A replay reports `replayed: true`, the original `applied_revision` and the current model and revision. Reusing a retained ID with different arguments fails. After eviction, document replacement or closing the shared session, inspect before retrying.
 
 ### Create a model with MCP
 
-For example, call `create_model` with the following arguments to make a tapered limb.
+For example, call `model_new` with the following arguments to make a tapered limb.
 
 ```json
 {
@@ -206,7 +220,7 @@ For example, call `create_model` with the following arguments to make a tapered 
 }
 ```
 
-Call `render_preview` with `{"path": "limb.stick.json", "output": "limb.png"}` or `export_glb` with `{"path": "limb.stick.json", "output": "limb.glb"}`. Pass `"overwrite": true` to replace an existing PNG or GLB.
+Call `model_preview` with `{"path": "limb.stick.json", "output": "limb.png"}` or `model_export` with `{"path": "limb.stick.json", "output": "limb.glb"}`. Pass `"overwrite": true` to replace an existing PNG or GLB.
 
 Positions are XYZ in meters with Y up. Point sizes are width, height, and depth. New models start with symmetry off and point IDs start at 1. In an existing project, added points are assigned IDs from the returned `model.next_id`. Branch operations identify branches by their two endpoint IDs. Tool discovery exposes the accepted operations and their fields. An invalid edit leaves the project untouched. If a revision is stale, inspect the project again before retrying. The desktop editor can open the same project files.
 

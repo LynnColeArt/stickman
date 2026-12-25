@@ -40,14 +40,14 @@ async def check(workspace: Path, binary: Path) -> None:
             assert not result.isError, (tool, result.content)
             return result.structuredContent
 
-        existing = {m["path"] for m in (await call("list_live_models"))["models"]}
+        existing = {m["path"] for m in (await call("sessions"))["models"]}
         env = dict(os.environ, XDG_CONFIG_HOME=str(workspace / "config"), NO_AT_BRIDGE="1")
         (workspace / "config").mkdir()
         with (workspace / "editor.log").open("wb") as log:
             editor = subprocess.Popen([binary, "--share-live"], env=env, stdout=log, stderr=log)
             try:
                 for _ in range(70):
-                    models = (await call("list_live_models"))["models"]
+                    models = (await call("sessions"))["models"]
                     new = [m for m in models if m["path"] not in existing]
                     if new:
                         assert len(new) == 1, "Multiple new live editors appeared"
@@ -58,22 +58,22 @@ async def check(workspace: Path, binary: Path) -> None:
                     raise AssertionError("The editor did not publish a live session")
                 session = new[0]["path"]
                 uri = AnyUrl(new[0]["resource_uri"])
-                loaded = await call("open_project", path=session, revision=new[0]["revision"], file_path=name)
+                loaded = await call("project_open", path=session, expected_revision=new[0]["revision"], file_path=name)
                 rev = loaded["revision"]
                 await client.subscribe_resource(uri)
                 actual_resource = await client.read_resource(uri)
                 assert actual_resource.contents[0].mimeType == "application/json"
 
                 if fixture:
-                    found = await call("find_objects", path=session, name="Pip Tail")
+                    found = await call("objects", path=session, name="Pip Tail")
                     tail = next(item for item in found["objects"] if item["kind"] == "group")
                     group = tail["id"]
                     if tail["name"] == "Pip Tail":
-                        await call("set_viewport", path=session, revision=rev, view={"yaw": 54, "pitch": 16, "fit": True})
-                        selected = await call("select_object", path=session, revision=rev, kind="group", id=group)
+                        await call("set_viewport", path=session, expected_revision=rev, view={"yaw": 54, "pitch": 16, "fit": True})
+                        selected = await call("selection_set", path=session, expected_revision=rev, kind="group", id=group)
                         assert selected["selection"] == {"group": group}
                         for _ in range(35):
-                            result = await client.call_tool("set_timeline", dict(path=session, revision=rev, action="seek", frame=138))
+                            result = await client.call_tool("timeline", dict(path=session, expected_revision=rev, action="seek", frame=138))
                             if not result.isError:
                                 assert result.structuredContent["pose_frame"] == 138
                                 break
@@ -81,39 +81,54 @@ async def check(workspace: Path, binary: Path) -> None:
                             await asyncio.sleep(0.2)
                         else:
                             raise AssertionError("The mesh was still pending")
-                        await call("render_preview", path=session, output="side.png", frame=138,
-                                   view={"yaw": 90, "pitch": 0}, revision=rev,
+                        await call("model_preview", path=session, output="side.png", frame=138,
+                                   view={"yaw": 90, "pitch": 0}, expected_revision=rev,
                                    operations=[{"op": "set_group_key", "group": group, "frame": 138, "radians": [0, 0.1, 0.9]}])
                         assert (workspace / "side.png").read_bytes().startswith(b"\x89PNG")
-                        after_preview = await call("inspect_model", path=session)
+                        after_preview = await call("model_info", path=session)
                         assert after_preview["revision"] == rev and after_preview["playhead"] == 138
                         assert after_preview["selection"] == selected["selection"]
                         assert not after_preview["dirty"]
-                wait = asyncio.create_task(call("wait_for_model_change", path=session, revision=rev, timeout_seconds=5))
+                wait = asyncio.create_task(call("model_wait", path=session, revision=rev, timeout_seconds=5))
                 await asyncio.sleep(0.15)
-                applied = await call("edit_model", path=session, revision=rev, operations=[
+                state = await call("timeline", path=session, action="inspect")
+                assert state["revision"] == rev and "model" not in state
+                await call("timeline", path=session, action="rest", expected_revision=rev)
+                assert (await call("timeline", path=session, action="stop", expected_revision=rev))["revision"] == rev
+                edit = dict(path=session, expected_revision=rev, mutation_id="marker-1", operations=[
                     {"op": "add_point", "as": "marker", "position": [2, 2, 2]},
                     {"op": "rename_layer", "point": "@marker", "name": "Test marker"},
                 ])
+                applied = await call("model_edit", **edit)
+                assert not applied["replayed"] and applied["applied_revision"] == applied["revision"]
+                replay = await call("model_edit", **edit)
+                assert replay["replayed"] and replay["revision"] == applied["revision"]
+                conflict = await client.call_tool("model_edit", dict(edit, operations=[]))
+                assert conflict.isError and "MutationIdConflict" in str(conflict.content)
                 change = await asyncio.wait_for(wait, timeout=6)
                 assert change["changed"] and change["model"]["revision"] == applied["revision"]
                 assert await asyncio.wait_for(notifications.get(), timeout=4) == str(uri)
                 assert (workspace / name).read_bytes() == original
                 await client.unsubscribe_resource(uri)
-                unchanged = await call("wait_for_model_change", path=session, revision=applied["revision"], timeout_seconds=0)
+                unchanged = await call("model_wait", path=session, revision=applied["revision"], timeout_seconds=0)
                 assert unchanged == {"changed": False}
-                await call("create_model", path="flower.stick", operations=[
+                await call("model_new", path="flower.stick", operations=[
                     {"op": "add_point", "position": [0, 0, 0]},
                     {"op": "set_position_key", "point": 1, "frame": 15, "position": [0, 1, 0]},
                 ])
-                composed = await call("edit_model", path=session, revision=applied["revision"], operations=[
+                composed = await call("model_edit", path=session, expected_revision=applied["revision"], operations=[
                     {"op": "import_project", "source": "flower.stick", "mode": "mesh_and_timeline", "as": "flower"},
                     {"op": "duplicate", "group": "@flower", "offset": [2, 0, 0]},
                     {"op": "import_project", "source": "flower.stick", "mode": "mesh_only"},
                     {"op": "add_point", "position": [3, 2, 0], "as": "marker2"},
                     {"op": "duplicate", "point": "@marker2", "as": "copy"},
                 ])
-                loaded = await call("inspect_model", path=session)
+                loaded = await call("model_info", path=session)
+                async with stdio_client(spec) as streams, ClientSession(*streams) as peer:
+                    await peer.initialize()
+                    retry = (await peer.call_tool("model_edit", edit)).structuredContent
+                    assert retry["replayed"] and retry["applied_revision"] == applied["revision"]
+                    assert retry["revision"] == composed["revision"] and retry["model"] == loaded["model"]
                 assert loaded["revision"] == composed["revision"]
                 assert len(loaded["model"]["points"]) == len(change["model"]["model"]["points"]) + 5
                 assert (workspace / name).read_bytes() == original

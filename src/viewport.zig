@@ -721,7 +721,7 @@ pub fn png(a: std.mem.Allocator, path: [*:0]const u8, doc: core.document.Documen
     return pngWithSamples(a, path, doc, mesh, 2);
 }
 pub fn pngWithSamples(a: std.mem.Allocator, path: [*:0]const u8, doc: core.document.Document, mesh: core.surface.Mesh, sample_axis: usize) !void {
-    return writePreview(a, path, doc, mesh, .{}, 4, true, sample_axis);
+    return writePreview(a, .{ .file = path }, doc, mesh, .{}, 4, true, sample_axis);
 }
 
 pub const Preview = struct {
@@ -731,7 +731,7 @@ pub const Preview = struct {
     frame: ?f64 = null,
 };
 
-pub fn preview(a: std.mem.Allocator, path: [*:0]const u8, doc: *const core.document.Document, mesh: core.surface.Mesh, options: Preview) !void {
+pub fn preview(a: std.mem.Allocator, target: PngTarget, doc: *const core.document.Document, mesh: core.surface.Mesh, options: Preview) !void {
     var shown = doc.*;
     var surface = mesh;
     var player = core.playback.Player.init(a);
@@ -750,16 +750,28 @@ pub fn preview(a: std.mem.Allocator, path: [*:0]const u8, doc: *const core.docum
     }
     const base = try options.camera.apply(.{}, &shown, 1200, 900);
     const camera = try options.view.apply(base, &shown, 1200, 900);
-    try writePreview(a, path, shown, surface, camera, null, options.guides, 2);
+    try writePreview(a, target, shown, surface, camera, null, options.guides, 2);
 }
 
-fn writePreview(a: std.mem.Allocator, path: [*:0]const u8, doc: core.document.Document, mesh: core.surface.Mesh, camera: Camera, selected: ?u32, guides: bool, sample_axis: usize) !void {
+pub const PngTarget = union(enum) { file: [*:0]const u8, memory: *std.Io.Writer };
+
+fn writeChunk(context: ?*anyopaque, bytes: [*c]const u8, len: c_uint) callconv(.c) c_int {
+    const writer: *std.Io.Writer = @ptrCast(@alignCast(context.?));
+    writer.writeAll(bytes[0..len]) catch return c.CAIRO_STATUS_WRITE_ERROR;
+    return c.CAIRO_STATUS_SUCCESS;
+}
+
+fn writePreview(a: std.mem.Allocator, target: PngTarget, doc: core.document.Document, mesh: core.surface.Mesh, camera: Camera, selected: ?u32, guides: bool, sample_axis: usize) !void {
     const image = c.cairo_image_surface_create(c.CAIRO_FORMAT_RGB24, 1200, 900);
     defer c.cairo_surface_destroy(image);
     const cr = c.cairo_create(image);
     defer c.cairo_destroy(cr);
     try drawWithSamples(a, cr, 1200, 900, doc, mesh, camera, selected, null, guides, sample_axis);
-    if (c.cairo_surface_write_to_png(image, path) != c.CAIRO_STATUS_SUCCESS) return error.ImageWriteFailed;
+    const status = switch (target) {
+        .file => |path| c.cairo_surface_write_to_png(image, path),
+        .memory => |writer| c.cairo_surface_write_to_png_stream(image, &writeChunk, writer),
+    };
+    if (status != c.CAIRO_STATUS_SUCCESS) return error.ImageWriteFailed;
 }
 
 test "view overrides preserve framing, support overhead views and reject invalid inputs" {

@@ -450,6 +450,12 @@ fn liveRequest(server: *live.Server, a: std.mem.Allocator, request: live.Request
                         if (!app.player.playing) return error.NoAnimation;
                     },
                     .pause => stopPlayback(),
+                    .stop => {
+                        if (app.job != null or app.queued != null) return error.SurfacePending;
+                        anim_ui.exitRestEdit();
+                        resetPlaybackClicked(null, null);
+                    },
+                    .rest => c.gtk_toggle_button_set_active(@ptrCast(app.panel.?.rest_toggle), 1),
                 }
                 return liveEditorState(try a.dupe(u8, &revision));
             },
@@ -1616,6 +1622,8 @@ fn replaceProject(path: ?[]const u8, session: ?*live.Server) !void {
     errdefer mesh.deinit(app.a);
     if (session) |server| {
         try server.setPath(path);
+        server.receipt_count = 0;
+        server.next_receipt = 0;
         // Even identical documents start a new history and invalidate old edits.
         server.generation += 1;
     } else closeLive();

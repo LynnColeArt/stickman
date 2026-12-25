@@ -59,7 +59,7 @@ noinline fn runCommand(init: std.process.Init, a: std.mem.Allocator, args: []con
     defer mesh.deinit(a);
     if (custom_view) {
         const options = try std.json.parseFromSliceLeaky(view.Preview, init.arena.allocator(), args[4], .{});
-        return view.preview(a, args[3], &doc, mesh, options);
+        return view.preview(a, .{ .file = args[3] }, &doc, mesh, options);
     }
     if (std.mem.eql(u8, args[1], "--render") or std.mem.eql(u8, args[1], "--render-raw")) {
         const path = try a.dupeZ(u8, args[3]);

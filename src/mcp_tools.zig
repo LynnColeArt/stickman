@@ -13,26 +13,49 @@ const Value = std.json.Value;
 const Dir = std.Io.Dir;
 
 pub const Tool = enum {
-    list_live_models,
-    wait_for_model_change,
-    create_model,
-    inspect_model,
+    modeling_guide,
+    model_stats,
+    sessions,
+    model_wait,
+    model_new,
+    model_info,
     set_viewport,
-    set_timeline,
-    select_object,
-    find_objects,
-    save_project,
-    save_project_as,
-    new_project,
-    open_project,
-    edit_model,
-    render_preview,
-    export_glb,
+    timeline,
+    selection_set,
+    objects,
+    project_save,
+    project_save_as,
+    project_new,
+    project_open,
+    model_edit,
+    model_preview,
+    model_export,
 };
+
+// Accept pre-Studio names without sending duplicate edit schemas to every client.
+pub fn lookup(name: []const u8) ?Tool {
+    const legacy = std.StaticStringMap(Tool).initComptime(.{
+        .{ "list_live_models", .sessions },
+        .{ "create_model", .model_new },
+        .{ "inspect_model", .model_info },
+        .{ "edit_model", .model_edit },
+        .{ "render_preview", .model_preview },
+        .{ "set_timeline", .timeline },
+        .{ "find_objects", .objects },
+        .{ "select_object", .selection_set },
+        .{ "save_project", .project_save },
+        .{ "save_project_as", .project_save_as },
+        .{ "open_project", .project_open },
+        .{ "new_project", .project_new },
+        .{ "wait_for_model_change", .model_wait },
+        .{ "export_glb", .model_export },
+    });
+    return std.meta.stringToEnum(Tool, name) orelse legacy.get(name);
+}
 
 pub const Result = union(enum) {
     json: Value,
-    image: struct { path: []const u8, bytes: []const u8, revision: []const u8 },
+    image: struct { path: ?[]const u8, bytes: []const u8, revision: []const u8 },
 };
 
 pub fn get(value: Value, key: []const u8) ?Value {
@@ -75,8 +98,8 @@ pub fn requiredString(args: Value, key: []const u8) ![]const u8 {
     return string(get(args, key)) orelse error.InvalidArgument;
 }
 
-pub fn requiredRevision(args: Value) ![]const u8 {
-    const value = try requiredString(args, "revision");
+pub fn requiredRevision(args: Value, key: []const u8) ![]const u8 {
+    const value = try requiredString(args, key);
     if (value.len != 64) return error.InvalidRevision;
     for (value) |ch| if (!(std.ascii.isDigit(ch) or (ch >= 'a' and ch <= 'f'))) return error.InvalidRevision;
     return value;
@@ -121,12 +144,13 @@ pub const Context = struct {
     pub fn errorText(ctx: Context, err: anyerror) []const u8 {
         return ctx.detail orelse switch (err) {
             error.InvalidArgument, error.InvalidPitch, error.InvalidYaw, error.InvalidTarget, error.InvalidZoom, error.InvalidFrame => "Input validation error.",
+            error.InvalidRevision => "Supply expected_revision from the latest model_info.",
             error.InvalidProjectPath => "Use a workspace-relative path with the expected extension.",
             error.PathAlreadyExists => "A file already exists at that path.",
             error.FileNotFound => "Project file or output directory does not exist.",
             error.LiveUnavailable => "The editor is no longer sharing this model or it is outside this workspace.",
             error.LiveTimeout => "The editor did not answer. Try again when it is responsive.",
-            error.InvalidLiveId => "Use a live: ID returned by list_live_models.",
+            error.InvalidLiveId => "Use a live: ID returned by sessions.",
             error.WorkspaceBusy => "Another project write is in progress. Try again.",
             else => @errorName(err),
         };
@@ -154,24 +178,24 @@ pub const Context = struct {
     }
 
     fn fileTool(ctx: *Context, tool: Tool, name: []const u8, args: Value) !Result {
-        const creating = tool == .create_model;
+        const creating = tool == .model_new;
         const path = try ctx.resolvedPath(name, null, creating);
         var source: []const u8 = "";
         var doc: Document = .{ .symmetry = false };
         defer doc.deinit();
         if (!creating) {
             source = try readProject(ctx, path);
-            if (tool == .edit_model and !std.mem.eql(u8, try requiredRevision(args), try revision(ctx.a, source)))
+            if (tool == .model_edit and !std.mem.eql(u8, try requiredRevision(args, "expected_revision"), try revision(ctx.a, source)))
                 return ctx.fail("The project has changed. Inspect it again before editing.");
             doc = try Document.decode(ctx.a, source);
         }
-        if (tool != .inspect_model) try ctx.doEdits(&doc, field(args, "operations"));
+        if (tool != .model_info) try ctx.doEdits(&doc, field(args, "operations"));
         const encoded = try doc.encode(ctx.a);
-        const saved = if (tool == .inspect_model) source else if (format.compressedPath(path)) try format.pack(ctx.a, encoded) else encoded;
-        if (tool != .inspect_model) {
+        const saved = if (tool == .model_info) source else if (format.compressedPath(path)) try format.pack(ctx.a, encoded) else encoded;
+        if (tool != .model_info) {
             const workspace = try ctx.lockWorkspace();
             defer workspace.close(ctx.io);
-            const replacing = tool == .edit_model;
+            const replacing = tool == .model_edit;
             if (replacing and !std.mem.eql(u8, try readProject(ctx, path), source))
                 return ctx.fail("The project changed during the edit. Inspect it again before retrying.");
             const mode = if (replacing) (try Dir.cwd().statFile(ctx.io, path, .{})).permissions else .default_file;
@@ -361,21 +385,57 @@ pub const Context = struct {
         return .{ .bytes = bytes, .revision = try revision(ctx.a, bytes) };
     }
 
-    fn artifact(ctx: *Context, tool: Tool, name: []const u8, args: Value) !Result {
-        const output = try requiredString(args, "output");
-        const png = tool == .render_preview;
-        const destination = try ctx.resolvedPath(output, if (png) ".png" else ".glb", true);
-        const overwrite = try optionalBool(field(args, "overwrite"));
-        const source = try ctx.snapshot(name);
-        if (png and field(args, "revision") != .null) {
-            if (!std.mem.eql(u8, try requiredRevision(args), source.revision))
-                return ctx.fail("The model changed. Inspect its latest revision before previewing.");
+    fn checkRevision(ctx: *Context, args: Value, current: []const u8) !void {
+        if (get(args, "expected_revision") == null) return;
+        if (!std.mem.eql(u8, try requiredRevision(args, "expected_revision"), current))
+            return ctx.fail("The model changed. Read model_info and review the new revision.");
+    }
+
+    fn stats(ctx: *Context, path: []const u8, args: Value) !Result {
+        const source = try ctx.snapshot(path);
+        try ctx.checkRevision(args, source.revision);
+        var doc = try Document.decode(ctx.a, source.bytes);
+        defer doc.deinit();
+        const operations = field(args, "operations");
+        try ctx.doEdits(&doc, operations);
+        const roots = try doc.objectRoots(ctx.a);
+        var objects: usize = 0;
+        var low = @as([3]f32, @splat(std.math.inf(f32)));
+        var high = @as([3]f32, @splat(-std.math.inf(f32)));
+        for (doc.pointSlice(), roots) |point, root| {
+            if (point.id == root) objects += 1;
+            for (point.position, 0..) |v, i| {
+                low[i] = @min(low[i], v);
+                high[i] = @max(high[i], v);
+            }
         }
+        const data = &doc.anim.data;
+        return .{ .json = try json(ctx.a, .{
+            .path = path,
+            .revision = source.revision,
+            .proposed = operations != .null,
+            .points = doc.point_count,
+            .edges = doc.edge_count,
+            .objects = objects,
+            .groups = data.scene.count,
+            .keys = data.used + data.scene.key_count,
+            .point_bounds = if (doc.point_count == 0) null else .{ .min = low, .max = high },
+        }) };
+    }
+
+    fn artifact(ctx: *Context, tool: Tool, name: []const u8, args: Value) !Result {
+        const png = tool == .model_preview;
+        const output = if (png and get(args, "output") == null) null else try requiredString(args, "output");
+        const destination = if (output) |file| try ctx.resolvedPath(file, if (png) ".png" else ".glb", true) else null;
+        const overwrite = try optionalBool(field(args, "overwrite"));
+        if (overwrite and destination == null) return error.InvalidArgument;
+        const source = try ctx.snapshot(name);
+        try ctx.checkRevision(args, source.revision);
         var doc = try Document.decode(ctx.a, source.bytes);
         defer doc.deinit();
         if (!png) {
             const bytes = try core.exportGlb(ctx.a, doc);
-            try ctx.publish(destination, bytes, overwrite, .default_file);
+            try ctx.publish(destination.?, bytes, overwrite, .default_file);
             return .{ .json = try json(ctx.a, .{ .path = output }) };
         }
         try ctx.doEdits(&doc, field(args, "operations"));
@@ -389,39 +449,47 @@ pub const Context = struct {
         };
         var mesh = try core.generation.generate(ctx.a, .{ .document = doc });
         defer mesh.deinit(ctx.a);
-        const folder = try std.fmt.allocPrintSentinel(ctx.a, "{s}/.stick-preview-XXXXXX", .{std.fs.path.dirname(destination).?}, 0);
-        if (c.g_mkdtemp(folder.ptr) == null) return error.PreviewDirectoryFailed;
-        defer Dir.deleteDirAbsolute(ctx.io, folder) catch {};
-        const scratch = try std.fmt.allocPrintSentinel(ctx.a, "{s}/preview.png", .{folder}, 0);
-        defer Dir.deleteFileAbsolute(ctx.io, scratch) catch {};
-        try viewport.preview(ctx.a, scratch, &doc, mesh, options);
-        const bytes = try Dir.cwd().readFileAlloc(ctx.io, scratch, ctx.a, .limited(16 * 1024 * 1024));
-        try ctx.publish(destination, bytes, overwrite, .default_file);
+        var buffer = std.Io.Writer.Allocating.init(ctx.a);
+        try viewport.preview(ctx.a, .{ .memory = &buffer.writer }, &doc, mesh, options);
+        const bytes = buffer.written();
+        if (destination) |file| try ctx.publish(file, bytes, overwrite, .default_file);
         return .{ .image = .{ .path = output, .bytes = bytes, .revision = source.revision } };
     }
 
     pub fn call(ctx: *Context, tool: Tool, args: Value) !Result {
-        if (tool == .list_live_models) return ctx.listLive();
+        if (tool == .sessions) return ctx.listLive();
         const path = try requiredString(args, "path");
         switch (tool) {
-            .list_live_models, .wait_for_model_change => unreachable,
-            .create_model => return ctx.fileTool(tool, path, args),
-            .inspect_model, .edit_model => {
-                const id = sessionId(path, live_prefix) orelse return ctx.fileTool(tool, path, args);
-                const response = if (tool == .inspect_model)
+            .sessions, .model_wait, .modeling_guide => unreachable,
+            .model_stats => return ctx.stats(path, args),
+            .model_new => return ctx.fileTool(tool, path, args),
+            .model_info, .model_edit => {
+                const key = if (get(args, "mutation_id") != null) try requiredString(args, "mutation_id") else null;
+                const id = sessionId(path, live_prefix) orelse {
+                    if (key != null) return ctx.fail("mutation_id requires a live: model.");
+                    return ctx.fileTool(tool, path, args);
+                };
+                const response = if (tool == .model_info)
                     try ctx.editor(id, .{ .action = "inspect" })
                 else
-                    try ctx.editor(id, .{ .action = "edit", .revision = try requiredRevision(args), .named_operations = try wireEdits(ctx.a, field(args, "operations")) });
+                    try ctx.editor(id, .{ .action = "edit", .mutation_id = key, .revision = try requiredRevision(args, "expected_revision"), .named_operations = try wireEdits(ctx.a, field(args, "operations")) });
                 return .{ .json = try ctx.editorModel(path, response) };
             },
-            .find_objects => return ctx.findObjects(path, args),
-            .render_preview, .export_glb => return ctx.artifact(tool, path, args),
+            .objects => return ctx.findObjects(path, args),
+            .model_preview, .model_export => return ctx.artifact(tool, path, args),
             else => {
                 const id = sessionId(path, live_prefix) orelse return error.InvalidLiveId;
-                const expected = try requiredRevision(args);
+                if (tool == .timeline and std.mem.eql(u8, try requiredString(args, "action"), "inspect")) {
+                    if (field(args, "frame") != .null) return error.InvalidArgument;
+                    var response = try ctx.editor(id, .{ .action = "inspect" });
+                    try ctx.checkRevision(args, try requiredString(response, "revision"));
+                    _ = response.object.swapRemove("model");
+                    return .{ .json = try ctx.editorModel(path, response) };
+                }
+                const expected = try requiredRevision(args, "expected_revision");
                 const response = switch (tool) {
                     .set_viewport => try ctx.editor(id, .{ .action = "set_viewport", .revision = expected, .view = field(args, "view") }),
-                    .set_timeline => blk: {
+                    .timeline => blk: {
                         const action = try requiredString(args, "action");
                         const frame = field(args, "frame");
                         const transport: live.Transport = if (std.mem.eql(u8, action, "seek"))
@@ -432,11 +500,15 @@ pub const Context = struct {
                             .play
                         else if (std.mem.eql(u8, action, "pause"))
                             .pause
+                        else if (std.mem.eql(u8, action, "rest"))
+                            .rest
+                        else if (std.mem.eql(u8, action, "stop"))
+                            .stop
                         else
                             return error.InvalidArgument;
                         break :blk try ctx.editor(id, .{ .action = "set_timeline", .revision = expected, .transport = transport });
                     },
-                    .select_object => blk: {
+                    .selection_set => blk: {
                         const kind = try requiredString(args, "kind");
                         const target = field(args, "id");
                         const selection: live.Selection = if (std.mem.eql(u8, kind, "point"))
@@ -449,19 +521,19 @@ pub const Context = struct {
                             return error.InvalidArgument;
                         break :blk try ctx.editor(id, .{ .action = "select_object", .revision = expected, .selection = selection });
                     },
-                    .new_project => try ctx.editor(id, .{ .action = "new_project", .revision = expected }),
-                    .save_project => blk: {
+                    .project_new => try ctx.editor(id, .{ .action = "new_project", .revision = expected }),
+                    .project_save => blk: {
                         const lock = try ctx.lockWorkspace();
                         defer lock.close(ctx.io);
                         break :blk try ctx.editor(id, .{ .action = "save_project", .revision = expected });
                     },
-                    .save_project_as, .open_project => blk: {
+                    .project_save_as, .project_open => blk: {
                         const file = try requiredString(args, "file_path");
-                        const save_as = tool == .save_project_as;
+                        const save_as = tool == .project_save_as;
                         _ = try ctx.resolvedPath(file, null, save_as);
                         const lock = if (save_as) try ctx.lockWorkspace() else null;
                         defer if (lock) |handle| handle.close(ctx.io);
-                        break :blk try ctx.editor(id, .{ .action = @tagName(tool), .revision = expected, .file_path = file });
+                        break :blk try ctx.editor(id, .{ .action = if (save_as) "save_project_as" else "open_project", .revision = expected, .file_path = file });
                     },
                     else => unreachable,
                 };

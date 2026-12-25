@@ -12,6 +12,8 @@ const max_message_bytes = 8 * 1024 * 1024;
 const poll_interval_ms = 100;
 const max_watchers = 64;
 const empty = struct {};
+const guide = @embedFile("modeling.md");
+const guide_resource = .{ .uri = "stickman://guide/modeling", .name = "Stick Man modeling", .mimeType = "text/markdown" };
 
 const Watch = struct {
     id: [6]u8,
@@ -71,7 +73,10 @@ const Server = struct {
             .image => |image| {
                 const encoder = std.base64.standard.Encoder;
                 const buffer = try a.alloc(u8, encoder.calcSize(image.bytes.len));
-                const text = try std.fmt.allocPrint(a, "Saved preview to {s} (model revision {s})", .{ image.path, image.revision });
+                const text = if (image.path) |path|
+                    try std.fmt.allocPrint(a, "Saved preview to {s} (model revision {s})", .{ path, image.revision })
+                else
+                    try std.fmt.allocPrint(a, "Preview of model revision {s}", .{image.revision});
                 try server.result(id, .{ .content = .{
                     .{ .type = "text", .text = text },
                     .{ .type = "image", .mimeType = "image/png", .data = encoder.encode(buffer, image.bytes) },
@@ -110,14 +115,14 @@ const Server = struct {
                         .protocolVersion = negotiate(version),
                         .capabilities = .{ .tools = .{ .listChanged = false }, .resources = .{ .subscribe = true, .listChanged = false } },
                         .serverInfo = .{ .name = "Stick Man", .version = "0.5.0" },
-                        .instructions = "Use list_live_models and the returned live: ID to work together in a shared editor. Use render_preview to check a private angle or edit before applying it.",
+                        .instructions = "Start with modeling_guide. Call sessions for shared live: paths. Check model_info and model_preview before model_edit with expected_revision.",
                     });
                 }
                 if (std.mem.eql(u8, method, "ping")) return server.result(id, empty{});
                 if (!server.initialized) return server.rpcError(id, -32002, "Initialize before using the server");
                 if (std.mem.eql(u8, method, "tools/list")) return server.result(id, server.tools_result);
                 if (std.mem.eql(u8, method, "tools/call")) return server.handleTool(a, id, params);
-                if (std.mem.eql(u8, method, "resources/list")) return server.result(id, .{ .resources = &[_]Value{} });
+                if (std.mem.eql(u8, method, "resources/list")) return server.result(id, .{ .resources = .{guide_resource} });
                 if (std.mem.eql(u8, method, "resources/templates/list")) return server.result(id, .{ .resourceTemplates = .{.{
                     .uriTemplate = "stickman://live/{session_id}",
                     .name = "Shared Stick Man project",
@@ -134,10 +139,36 @@ const Server = struct {
         if (id == .string) server.a.free(id.string);
     }
 
+    fn definition(server: Server, tool: tools.Tool) Value {
+        for (tools.get(server.tools_result, "tools").?.array.items) |schema| {
+            if (std.mem.eql(u8, tools.string(tools.get(schema, "name")).?, @tagName(tool))) return schema;
+        }
+        unreachable;
+    }
+
+    fn modelingGuide(server: Server, a: Allocator, id: Value, args: Value) !void {
+        if (tools.get(args, "tool") != null) {
+            if (tools.get(args, "topic") != null) return server.toolError(id, "Choose tool or topic.");
+            const name = tools.string(tools.get(args, "tool")) orelse return server.toolError(id, "Supply a tool name.");
+            const tool = tools.lookup(name) orelse return server.toolError(id, "Unknown tool.");
+            return server.toolResult(a, id, .{ .json = server.definition(tool) });
+        }
+        const topic = if (tools.get(args, "topic")) |value|
+            tools.string(value) orelse return server.toolError(id, "Supply a topic name.")
+        else
+            "start";
+        var sections = std.mem.splitSequence(u8, guide, "\n## ");
+        _ = sections.next();
+        while (sections.next()) |section| {
+            const title = std.mem.sliceTo(section, '\n');
+            if (std.mem.eql(u8, title, topic))
+                return server.result(id, .{ .content = .{.{ .type = "text", .text = section[title.len + 1 ..] }} });
+        }
+        return server.toolError(id, "Choose start, workflow or timeline.");
+    }
+
     fn validateArguments(server: Server, tool: tools.Tool, args: Value) bool {
-        const schema = for (tools.get(server.tools_result, "tools").?.array.items) |schema| {
-            if (std.mem.eql(u8, tools.string(tools.get(schema, "name")).?, @tagName(tool))) break schema;
-        } else return false;
+        const schema = server.definition(tool);
         const input = tools.get(schema, "inputSchema").?;
         const allowed = tools.get(input, "properties").?;
         if (args == .object) {
@@ -152,14 +183,24 @@ const Server = struct {
 
     fn handleTool(server: *Server, a: Allocator, id: Value, params: Value) !void {
         const name = tools.requiredString(params, "name") catch return server.rpcError(id, -32602, "Missing tool name");
-        const tool = std.meta.stringToEnum(tools.Tool, name) orelse return server.rpcError(id, -32602, "Unknown tool");
-        const args = tools.get(params, "arguments") orelse .null;
+        const tool = tools.lookup(name) orelse return server.rpcError(id, -32602, "Unknown tool");
+        var args = tools.get(params, "arguments") orelse .null;
+        // model_wait uses revision as a cursor. Normalize legacy guards at the boundary.
+        if (tool != .model_wait and args == .object) {
+            if (args.object.fetchOrderedRemove("revision")) |legacy| {
+                if (args.object.contains("expected_revision")) return server.toolError(id, "Supply only one revision guard.");
+                // Earlier preview schemas explicitly defaulted revision to null.
+                if (tool != .model_preview or legacy.value != .null)
+                    try args.object.put(a, "expected_revision", legacy.value);
+            }
+        }
         if (!server.validateArguments(tool, args)) return server.toolError(id, "Input validation error.");
-        if (tool == .wait_for_model_change) {
+        if (tool == .modeling_guide) return server.modelingGuide(a, id, args);
+        if (tool == .model_wait) {
             if (server.waits.items.len >= max_watchers) return server.toolError(id, "Too many pending model waits.");
             const path = tools.requiredString(args, "path") catch return server.toolError(id, "Supply a live model path.");
-            const session = tools.sessionId(path, tools.live_prefix) orelse return server.toolError(id, "Use a live: ID returned by list_live_models.");
-            const revision = tools.requiredRevision(args) catch return server.toolError(id, "Invalid model revision.");
+            const session = tools.sessionId(path, tools.live_prefix) orelse return server.toolError(id, "Use a live: ID returned by sessions.");
+            const revision = tools.requiredRevision(args, "revision") catch return server.toolError(id, "Invalid model revision.");
             const duration = tools.timeout(args) catch return server.toolError(id, "Timeout must be between 0 and 30 seconds.");
             const deadline = c.g_get_monotonic_time() + duration;
             const owned_id: Value = if (id == .string) .{ .string = try server.a.dupe(u8, id.string) } else id;
@@ -178,6 +219,8 @@ const Server = struct {
         const unsubscribing = std.mem.eql(u8, method, "resources/unsubscribe");
         if (!reading and !subscribing and !unsubscribing) return server.rpcError(request_id, -32601, "Method not found");
         const uri = tools.requiredString(params, "uri") catch return server.rpcError(request_id, -32602, "Missing resource URI");
+        if (reading and std.mem.eql(u8, uri, guide_resource.uri))
+            return server.result(request_id, .{ .contents = .{.{ .uri = uri, .mimeType = guide_resource.mimeType, .text = guide }} });
         const id = tools.sessionId(uri, tools.resource_prefix) orelse return server.rpcError(request_id, -32602, "Invalid live resource URI");
         for (server.watches.items, 0..) |watch, index| {
             if (!std.mem.eql(u8, &watch.id, id)) continue;

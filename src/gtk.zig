@@ -27,6 +27,7 @@ pub const GdkEventScroll = extern struct { type: c_int, window: ?*anyopaque, sen
 pub const GdkEventKey = extern struct { type: c_int, window: ?*anyopaque, send_event: i8, time: u32, state: c_uint, keyval: c_uint, length: c_int, string: ?[*:0]u8, hardware_keycode: u16, group: u8, modifier_bits: c_uint };
 pub const CAIRO_FORMAT_RGB24 = 1;
 pub const CAIRO_STATUS_SUCCESS = 0;
+pub const CAIRO_STATUS_WRITE_ERROR = 11;
 pub const GDK_BUTTON_PRESS_MASK = 1 << 8;
 pub const GDK_DOUBLE_BUTTON_PRESS = 5;
 pub const GTK_ALIGN_START = 1;
@@ -81,6 +82,7 @@ pub extern "c" fn cairo_set_source_surface(?*cairo_t, ?*cairo_surface_t, f64, f6
 pub extern "c" fn cairo_stroke(?*cairo_t) void;
 pub extern "c" fn cairo_surface_destroy(?*cairo_surface_t) void;
 pub extern "c" fn cairo_surface_write_to_png(?*cairo_surface_t, [*:0]const u8) c_int;
+pub extern "c" fn cairo_surface_write_to_png_stream(?*cairo_surface_t, *const fn (?*anyopaque, [*c]const u8, c_uint) callconv(.c) c_int, ?*anyopaque) c_int;
 pub extern "c" fn g_free(?*anyopaque) void;
 pub extern "c" fn g_object_set(?*anyopaque, [*:0]const u8, ...) void;
 pub extern "c" fn g_utf8_casefold([*]const u8, isize) ?[*:0]u8;
