@@ -331,8 +331,8 @@ As built for the playback slices:
 ## 14. MCP / live co-editing
 
 Enable **File → Share Live with MCP** and use the `live:` path returned by
-`list_live_models`. Read the revision and point IDs with `inspect_model`.
-An `edit_model` batch is one undo step. The timeline shows new keys and the
+`sessions`. Read the revision and point IDs with `model_info`.
+An `model_edit` batch is one undo step. The timeline shows new keys and the
 viewport resamples the current frame, including after a surface rebuild.
 **Edit rest** keeps the base figure visible. Playback controls stay local.
 
@@ -368,16 +368,16 @@ The underlying shape name stays available to animation and export.
 ### Live projects
 
 Use **File → Share Live with MCP** or start the editor with `--share-live`.
-Each command takes the `live:` path and the latest `revision`. It returns
+Each command takes the `live:` path and the latest revision as `expected_revision`. It returns
 the same session ID, an updated revision, the model, its workspace-relative
 `file_path` when saved, and a `dirty` flag for unsaved work.
 
 | Tool | Behavior |
 | --- | --- |
-| `save_project_as` | Write a new `.stick` or `.stick.json` at `file_path` and make it the current file. |
-| `save_project` | Save the current file. If it changed on disk, save a copy with a new name. |
-| `new_project` | Start a blank untitled project in the shared window. |
-| `open_project` | Load an existing project from `file_path` in the shared window. |
+| `project_save_as` | Write a new `.stick` or `.stick.json` at `file_path` and make it the current file. |
+| `project_save` | Save the current file. If it changed on disk, save a copy with a new name. |
+| `project_new` | Start a blank untitled project in the shared window. |
+| `project_open` | Load an existing project from `file_path` in the shared window. |
 
 Save changes before switching projects. Use paths inside the MCP workspace
 with existing parent directories. MCP project switches reset history and the

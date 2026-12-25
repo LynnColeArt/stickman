@@ -114,7 +114,7 @@ const Server = struct {
                     return server.result(id, .{
                         .protocolVersion = negotiate(version),
                         .capabilities = .{ .tools = .{ .listChanged = false }, .resources = .{ .subscribe = true, .listChanged = false } },
-                        .serverInfo = .{ .name = "Stick Man", .version = "0.5.0" },
+                        .serverInfo = .{ .name = "Stick Man", .version = "0.6.0" },
                         .instructions = "Start with modeling_guide. Call sessions for shared live: paths. Check model_info and model_preview before model_edit with expected_revision.",
                     });
                 }

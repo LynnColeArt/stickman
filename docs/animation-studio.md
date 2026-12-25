@@ -99,7 +99,7 @@ Undo restores it. GLB export includes group joints above the object joints.
 The equivalent MCP operations are `create_group`, `update_group`,
 `reparent`, `ungroup`, `set_group_key` and `remove_group_key`. For
 example, with two ungrouped objects and no existing hierarchy, apply this
-batch through `edit_model`.
+batch through `model_edit`.
 
 ```json
 [

@@ -17,8 +17,8 @@ file does not convert it.
 
 ## MCP and the command line
 
-Use either suffix with `create_model`, `inspect_model`, `edit_model`,
-`render_preview`, `export_glb`, `open_project` and `save_project_as`.
+Use either suffix with `model_new`, `model_info`, `model_edit`,
+`model_preview`, `model_export`, `project_open` and `project_save_as`.
 The MCP server sends structured JSON for both formats. File revisions cover the
 actual saved bytes. Inspect again after a conversion or an external change.
 Live edits still use the shared editor's revision. Each batch is one undo step.

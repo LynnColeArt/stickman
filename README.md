@@ -6,7 +6,7 @@ Stick Man is a 3D modeler and animation editor for Linux and Apple silicon Macs.
 
 *The markers show keyframes. The orange bar sets the export range, here from frame 1 to 97.*
 
-Stick Man 0.4.0 adds a full-width timeline, animated GLB export, object groups and compressed projects. To work alongside a local MCP agent in the same editor, turn on **File → Share Live with MCP**. [Live editing setup](#edit-alongside-the-agent)
+Stick Man 0.6.0 adds an embedded MCP modeling guide, private edit previews without files, and retry protection for shared edits. You can also duplicate groups and import editable projects. To work alongside a local MCP agent in the same editor, turn on **File → Share Live with MCP**. [Live editing setup](#edit-alongside-the-agent)
 
 ## MCP gallery
 
@@ -59,7 +59,7 @@ You can also open **Stick Man** from the desktop application menu. Example proje
 
 ### Linux x86-64 archive
 
-Download `stick-man-0.4.0-linux-x86_64.tar.gz` and `SHA256SUMS`. Verify the archive before extracting it. The executable uses the system GTK 3, Cairo and Zstandard libraries. [Stick Man v0.4.0 release](https://github.com/LynnColeArt/stickman/releases/tag/v0.4.0)
+Download `stick-man-0.6.0-linux-x86_64.tar.gz` and `SHA256SUMS`. Verify the archive before extracting it. The executable uses the system GTK 3, Cairo and Zstandard libraries. [Stick Man v0.6.0 release](https://github.com/LynnColeArt/stickman/releases/tag/v0.6.0)
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
@@ -86,7 +86,7 @@ Stick Man requires an Apple silicon Mac running macOS 26 Tahoe or later. The Fil
 
 ### Apple silicon ZIP
 
-Download `stick-man-0.4.0-macos-arm64.zip` and `SHA256SUMS-macos`. In the download directory, verify the ZIP and install the runtime libraries with Homebrew. [Stick Man v0.4.0 release](https://github.com/LynnColeArt/stickman/releases/tag/v0.4.0)
+Download `stick-man-0.6.0-macos-arm64.zip` and `SHA256SUMS-macos`. In the download directory, verify the ZIP and install the runtime libraries with Homebrew. [Stick Man v0.6.0 release](https://github.com/LynnColeArt/stickman/releases/tag/v0.6.0)
 
 ```sh
 shasum -a 256 -c SHA256SUMS-macos

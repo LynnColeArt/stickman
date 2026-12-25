@@ -6,7 +6,7 @@ During orbit, pan, zoom and playback the software renderer uses one sample per p
 
 ## Check privately with MCP
 
-Use the editor binary and MCP script from the same build. For a quick depth check, call `render_preview` with each of the following inputs. Replace the path with a shared `live:` ID to check the open model. Use different output filenames or set `overwrite` to true when repeating a check.
+Start the editor and native MCP server from the same build. For a quick depth check, call `model_preview` with each of the following inputs. Replace the path with a shared `live:` ID to check the open model. Use different output filenames or set `overwrite` to true when repeating a check.
 
 ```json
 {"path":"scene.stick","output":"front.png","view":{"yaw":0,"pitch":0,"fit":true}}
@@ -30,9 +30,9 @@ File previews start at the rest pose. Live previews use the camera and displayed
 
 ## Move the shared camera
 
-1. Call `inspect_model` on the shared ID. Keep its `camera` object if you want to restore the view.
-2. Call `set_viewport` with that same `path`, the current model `revision`, and a `view` object like the ones above.
-3. Call `render_preview` without a view override to inspect the new angle. To restore the original framing, pass the saved camera as `view`.
+1. Call `model_info` on the shared ID. Keep its `camera` object if you want to restore the view.
+2. Call `set_viewport` with that same `path`, the current model revision as `expected_revision`, and a `view` object like the ones above.
+3. Call `model_preview` without a view override to inspect the new angle. To restore the original framing, pass the saved camera as `view`.
 
 Yaw and pitch are absolute angles in degrees. Pitch runs from −90 to 90. The target is a world-space point with Y up. Smaller zoom values bring the camera closer, within 0.3 to 100. Omitted fields keep their current values. When `fit` is true the editor fits the model to the chosen angle, then applies any explicit zoom and target.
 
@@ -40,13 +40,13 @@ Camera movement does not dirty the project, add an undo step, change the model r
 
 ## Direct attention to an object and frame
 
-Use `find_objects` with a name or part of a name. Each match includes its ID, kind, parent groups and keyframes. If names overlap, choose the result by kind and parent groups. Pass the kind, ID and returned revision to `select_object` to highlight it and reveal its timeline row. Pass `kind: "clear"` to clear the selection.
+Use `objects` with a name or part of a name. Each match includes its ID, kind, parent groups and keyframes. If names overlap, choose the result by kind and parent groups. Pass the kind, ID and returned revision to `selection_set` to highlight it and reveal its timeline row. Pass `kind: "clear"` to clear the selection.
 
-Use `set_timeline` with `action: "seek"` and a one-based frame to pause, sample the pose and reveal the playhead. Use `action: "play"` or `action: "pause"` to control playback. These operations leave document history alone.
+Use `timeline` with `action: "seek"` and a one-based frame to pause, sample the pose and reveal the playhead. Use `action: "play"` or `action: "pause"` to control playback. These operations leave document history alone.
 
 ## Preview a proposed batch
 
-Pass `operations` to `render_preview` to draw the proposed edits from a scratch document. The preview reports the base revision. Supply that revision when requesting more angles or animation frames. Pass the same batch and revision to `edit_model` to commit it.
+Pass `operations` to `model_preview` to draw the proposed edits from a scratch document. The preview reports the base revision. Supply that revision when requesting more angles or animation frames. Pass the same batch and revision to `model_edit` to commit it.
 
 A new point, split midpoint or group can declare a temporary name with `as`. Later edits in that batch can use `@name` in place of the new point or group ID.
 

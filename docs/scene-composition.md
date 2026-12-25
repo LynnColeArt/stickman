@@ -23,8 +23,8 @@ can use fewer polygons to stay inside the triangle budget, including on export.
 
 ## MCP
 
-Use these operations in `edit_model` with the current revision, including
-on a shared editor's `live:` path. Use the same batch in `render_preview`
+Use these operations in `model_edit` with the current revision as `expected_revision`, including
+on a shared editor's `live:` path. Use the same batch in `model_preview`
 to try it without committing. Import paths are relative to the MCP workspace.
 
 ```json
