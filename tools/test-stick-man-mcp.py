@@ -39,7 +39,7 @@ async def check(workspace: Path) -> None:
         initialized = await client.initialize()
         assert initialized.capabilities.resources.subscribe
         assert {tool.name for tool in (await client.list_tools()).tools} == {
-            "modeling_guide", "model_stats",
+            "modeling_guide", "model_stats", "surface_sample",
             "model_new", "model_info", "model_edit", "model_preview", "model_export",
             "sessions", "model_wait", "set_viewport",
             "objects", "selection_set", "timeline",
@@ -68,6 +68,36 @@ async def check(workspace: Path) -> None:
             if tool == "model_stats":
                 stats = result.structuredContent
                 assert (stats["points"], stats["edges"], stats["objects"]) == (2, 1, 1)
+        # Spline edits are revision-guarded and preserve the attached rest pose.
+        patch = "terrain.stick"
+        net = [[u - 1, 0, v - 1] for v in range(4) for u in range(4)]
+        built = (await call("model_new", path=patch, operations=[
+            {"op":"surface_create", "columns":4, "rows":4, "controls":net, "as":"floor"},
+            {"op":"add_point", "position":[0,0,0], "as":"root"},
+            {"op":"create_group", "points":["@root"], "name":"Fern", "as":"plant"},
+            {"op":"surface_attach", "point":"@floor", "group":"@plant", "uv":[0.5,0.5]},
+        ])).structuredContent
+        assert built["model"]["version"] == 8
+        guard = dict(path=patch, expected_revision=built["revision"])
+        sample = (await call("surface_sample", point=1, uv=[0,1], **guard)).structuredContent
+        assert sample["sample"]["position"] == [0,0,1]
+        assert sample["sample"]["normal"] == [0,1,0]
+        await call("model_edit", "InvalidLattice", operations=[
+            {"op":"surface_update","point":1,"controls":net[:-1]}], **guard)
+        assert (await call("model_info",path=patch)).structuredContent == built
+        raised = (await call("model_edit", operations=[
+            {"op":"surface_update","point":1,"controls":[[x,1,z] for x,_,z in net]},
+        ], **guard)).structuredContent
+        assert raised["model"]["points"][1]["position"] == [0.5,1,0.5]
+        await call("model_preview", path=patch, view={"fit":True})
+        await call("model_export", path=patch, output="terrain.glb")
+        copied = (await call("model_new",path="garden-surface.stick",operations=[
+            {"op":"add_point","position":[1,0,2]},
+            {"op":"import_project","source":patch,"mode":"mesh_and_timeline","offset":[1,0,0]},
+        ])).structuredContent["model"]
+        assert copied["surfaces"][0]["point"] == 2
+        assert copied["animation"]["hierarchy"]["groups"][1]["attachment"]["point"] == 2
+
         inspected = await call("model_info", path=legacy.name)
         assert (await call("inspect_model", path=legacy.name)).structuredContent == inspected.structuredContent
         legacy_result = inspected.structuredContent

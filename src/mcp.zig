@@ -164,7 +164,7 @@ const Server = struct {
             if (std.mem.eql(u8, title, topic))
                 return server.result(id, .{ .content = .{.{ .type = "text", .text = section[title.len + 1 ..] }} });
         }
-        return server.toolError(id, "Choose start, workflow or timeline.");
+        return server.toolError(id, "Choose start, workflow, surfaces or timeline.");
     }
 
     fn validateArguments(server: Server, tool: tools.Tool, args: Value) bool {

@@ -15,6 +15,7 @@ const Dir = std.Io.Dir;
 pub const Tool = enum {
     modeling_guide,
     model_stats,
+    surface_sample,
     sessions,
     model_wait,
     model_new,
@@ -461,6 +462,16 @@ pub const Context = struct {
         const path = try requiredString(args, "path");
         switch (tool) {
             .sessions, .model_wait, .modeling_guide => unreachable,
+            .surface_sample => {
+                const source = try ctx.snapshot(path);
+                try ctx.checkRevision(args, source.revision);
+                const doc = try Document.decode(ctx.a, source.bytes);
+                defer doc.deinit();
+                const point = try std.json.parseFromValueLeaky(u32, ctx.a, field(args, "point"), .{});
+                const uv = try std.json.parseFromValueLeaky([2]f32, ctx.a, field(args, "uv"), .{});
+                const value = try core.document.patches_api.sample(&doc, .{ .point = point, .uv = uv });
+                return .{ .json = try json(ctx.a, .{ .revision = source.revision, .sample = value }) };
+            },
             .model_stats => return ctx.stats(path, args),
             .model_new => return ctx.fileTool(tool, path, args),
             .model_info, .model_edit => {

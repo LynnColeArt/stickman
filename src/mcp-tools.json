@@ -1828,7 +1828,11 @@
           "update_group": "#/$defs/UpdateGroup",
           "update_point": "#/$defs/UpdatePoint",
           "duplicate": "#/$defs/Duplicate",
-          "import_project": "#/$defs/ImportProject"
+          "import_project": "#/$defs/ImportProject",
+          "surface_create": "#/$defs/SurfaceCreate",
+          "surface_update": "#/$defs/SurfaceUpdate",
+          "surface_attach": "#/$defs/SurfaceAttach",
+          "surface_detach": "#/$defs/SurfaceDetach"
         },
         "propertyName": "op"
       },
@@ -1922,7 +1926,227 @@
         },
         {
           "$ref": "#/$defs/ImportProject"
+        },
+        {
+          "$ref": "#/$defs/SurfaceCreate"
+        },
+        {
+          "$ref": "#/$defs/SurfaceUpdate"
+        },
+        {
+          "$ref": "#/$defs/SurfaceAttach"
+        },
+        {
+          "$ref": "#/$defs/SurfaceDetach"
         }
+      ]
+    },
+    "SurfaceCreate": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Create a regular-mode cubic B-spline patch. The returned point is its origin.",
+      "properties": {
+        "op": {
+          "const": "surface_create"
+        },
+        "as": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Reference this new ID later in this batch as @name",
+          "title": "As"
+        },
+        "columns": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 64
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 64
+        },
+        "controls": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "minItems": 16,
+          "maxItems": 4096,
+          "description": "Row-major local XYZ controls, u fastest. Outer rows and columns provide cubic support."
+        },
+        "position": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "rgb": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "minItems": 3,
+          "maxItems": 3
+        }
+      },
+      "required": [
+        "op",
+        "columns",
+        "rows",
+        "controls"
+      ]
+    },
+    "SurfaceUpdate": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Replace controls or tessellation and reposition attached rest pivots.",
+      "properties": {
+        "op": {
+          "const": "surface_update"
+        },
+        "point": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            {
+              "type": "string",
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$"
+            }
+          ]
+        },
+        "controls": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "minItems": 16,
+          "maxItems": 4096,
+          "description": "Row-major local XYZ controls, u fastest. Outer rows and columns provide cubic support."
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        }
+      },
+      "required": [
+        "op",
+        "point"
+      ]
+    },
+    "SurfaceAttach": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Snap the group pivot to surface UV. Optional child selects a named direct child of group.",
+      "properties": {
+        "op": {
+          "const": "surface_attach"
+        },
+        "point": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            {
+              "type": "string",
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$"
+            }
+          ]
+        },
+        "group": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            {
+              "type": "string",
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$"
+            }
+          ]
+        },
+        "uv": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "offset": {
+          "type": "number"
+        },
+        "child": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "point",
+        "group",
+        "uv"
+      ]
+    },
+    "SurfaceDetach": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Keep the current rest pose and release the binding.",
+      "properties": {
+        "op": {
+          "const": "surface_detach"
+        },
+        "group": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            {
+              "type": "string",
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$"
+            }
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "group"
       ]
     }
   },
@@ -1941,6 +2165,7 @@
             "enum": [
               "start",
               "workflow",
+              "surfaces",
               "timeline"
             ]
           },
@@ -4765,6 +4990,41 @@
         "required": [
           "path"
         ]
+      }
+    },
+    {
+      "name": "surface_sample",
+      "description": "Evaluate rest position, analytic tangents and unit normal at normalized UV.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "point": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "uv": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "expected_revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "point",
+          "uv"
+        ],
+        "additionalProperties": false
       }
     }
   ]

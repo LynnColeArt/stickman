@@ -366,13 +366,14 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
     defer for (ends[0..doc.edge_count]) |*pair| {
         for (pair) |*p| p.ring.deinit(a);
     };
-    const sources = try a.alloc(s.Mesh.Source, doc.point_count + doc.edge_count);
+    const sources = try a.alloc(s.Mesh.Source, doc.point_count + doc.edge_count + doc.patches.len);
     defer a.free(sources);
     const incident = try a.alloc(*Port, doc.edge_count);
     defer a.free(incident);
     for (doc.pointSlice(), 0..) |point, i_point| {
         try request.checkCancelled();
         sources[i_point] = .{ .first_vertex = b.positions.items.len, .point = point.id };
+        if (d.patches_api.find(doc, point.id) != null) continue;
         const joint = Joint.init(point);
         var count: usize = 0;
         for (doc.edgeSlice(), 0..) |edge, i| {
@@ -429,13 +430,32 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
         const normal = wide(n.*);
         n.* = if (dot(normal, normal) > 0) narrow(unit(normal)) else .{ 0, 1, 0 };
     }
+    // The regular shell is closed. Open patches have their own winding and
+    // analytical normals, and use the anchor as their sole skinning source.
+    for (doc.patches, 0..) |patch, i| {
+        try request.checkCancelled();
+        const n: usize = patch.steps;
+        const count = (n + 1) * (n + 1);
+        if (b.indices.items.len / 3 + 2 * n * n > request.limits.max_triangles) return error.MeshBudgetExceeded;
+        const base: u32 = @intCast(b.positions.items.len);
+        sources[doc.point_count + doc.edge_count + i] = .{ .first_vertex = base, .point = patch.point };
+        const anchor = doc.points[doc.index(patch.point).?];
+        const grid = try patch.grid();
+        const xyz = try b.positions.addManyAsSlice(a, count);
+        const normals = try b.normals.addManyAsSlice(a, count);
+        const indices = try b.indices.addManyAsSlice(a, 6 * n * n);
+        try grid.tessellate(patch.steps, xyz, normals, indices);
+        for (xyz) |*p| p.* = s.add(p.*, anchor.position);
+        for (indices) |*index| index.* += base;
+        @memset(try b.colors.addManyAsSlice(a, count), color.linear(anchor.color));
+    }
     const positions = try b.positions.toOwnedSlice(a);
     errdefer a.free(positions);
     const normals = try b.normals.toOwnedSlice(a);
     errdefer a.free(normals);
     const colors = try b.colors.toOwnedSlice(a);
     errdefer a.free(colors);
-    const owned_sources = try a.dupe(s.Mesh.Source, sources[0 .. doc.point_count + doc.edge_count]);
+    const owned_sources = try a.dupe(s.Mesh.Source, sources);
     errdefer a.free(owned_sources);
     return .{ .positions = positions, .normals = normals, .colors = colors, .sources = owned_sources, .indices = try b.indices.toOwnedSlice(a) };
 }

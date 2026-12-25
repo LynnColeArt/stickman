@@ -39,6 +39,10 @@ pub const RenameLayer = struct {
 };
 
 pub const Edit = union(enum) {
+    surface_create: struct { columns: u16, rows: u16, controls: []const Vec3, steps: u16 = 32, position: Vec3 = @splat(0), rgb: Vec3 = @splat(0.5) },
+    surface_update: struct { point: u32, controls: ?[]const Vec3 = null, steps: ?u16 = null },
+    surface_attach: struct { point: u32, group: u32, child: ?[]const u8 = null, uv: [2]f32, offset: f32 = 0 },
+    surface_detach: struct { group: u32 },
     duplicate: @import("core").compose.Duplicate,
     create_group: struct { name: []const u8, points: []const u32 = &.{}, groups: []const u32 = &.{}, parent: ?u32 = null, pivot: ?Vec3 = null, frame: u32 = 1 },
     update_group: struct { group: u32, name: ?[]const u8 = null, pivot: ?Vec3 = null, hidden: ?bool = null, locked: ?bool = null },
@@ -96,6 +100,31 @@ pub const Edit = union(enum) {
     fn perform(edit: Edit, doc: *Document) !void {
         const scene = &doc.anim.data.scene;
         switch (edit) {
+            .surface_create => |op| {
+                const id = try doc.addSized(op.position, @splat(0.08), op.rgb);
+                try document.patches_api.put(doc, .{ .point = id, .columns = op.columns, .rows = op.rows, .steps = op.steps, .controls = op.controls });
+            },
+            .surface_update => |op| {
+                var p = (document.patches_api.find(doc, op.point) orelse return error.UnknownSurface).*;
+                try scene.editable(scene.links[doc.index(p.point).?].parent);
+                if (op.controls) |v| p.controls = v;
+                if (op.steps) |v| p.steps = v;
+                try document.patches_api.put(doc, p);
+                try document.patches_api.refresh(doc, op.point);
+            },
+            .surface_attach => |op| {
+                var group = op.group;
+                if (op.child) |name| {
+                    var found: ?u32 = null;
+                    for (scene.items[0..scene.count]) |*g| if (g.link.parent == op.group and std.mem.eql(u8, g.name.text(), name)) {
+                        if (found != null) return error.AmbiguousGroup;
+                        found = g.id;
+                    };
+                    group = found orelse return error.InvalidGroup;
+                }
+                try document.patches_api.attach(doc, group, .{ .point = op.point, .uv = op.uv, .offset = op.offset });
+            },
+            .surface_detach => |op| try document.patches_api.attach(doc, op.group, null),
             .duplicate => |op| try @import("core").compose.duplicate(doc, op),
             .create_group => |op| {
                 _ = try scene.create(doc, op);
@@ -334,7 +363,7 @@ fn applyNamedEdit(a: std.mem.Allocator, doc: *Document, operation: std.json.Valu
         if (alias.value != .string or alias.value.string.len == 0) return error.InvalidReferenceName;
         const kind: ReferenceKind = if (oneOf(name, &.{ "create_group", "import_project" }) or (std.mem.eql(u8, name, "duplicate") and payload.object.contains("group")))
             .group
-        else if (oneOf(name, &.{ "add_point", "split_branch", "duplicate" }))
+        else if (oneOf(name, &.{ "add_point", "split_branch", "duplicate", "surface_create" }))
             .point
         else
             return error.InvalidReferenceBinding;
@@ -593,4 +622,36 @@ test "import modes preserve destination clock, nested locks, root and isolated s
     try std.testing.expectError(error.GroupLocked, compose.duplicate(&dst, .{ .group = 4 }));
     try std.testing.expectError(error.InvalidSelection, compose.duplicate(&dst, .{ .point = 1, .group = 1 }));
     try std.testing.expectError(error.InvalidSelection, compose.duplicate(&dst, .{}));
+}
+
+test "patch edits move rest pivots without extra joints and survive history" {
+    const a = std.testing.allocator;
+    var doc: Document = .{ .symmetry = false };
+    defer doc.deinit();
+    var controls: [16]Vec3 = undefined;
+    for (&controls, 0..) |*p, i| p.* = .{ @floatFromInt(i % 4), 0, @floatFromInt(i / 4) };
+    try (Edit{ .surface_create = .{ .columns = 4, .rows = 4, .controls = &controls, .steps = 8 } }).apply(&doc);
+    _ = try doc.add(.{ 0, 0, 0 }, 0.1);
+    try (Edit{ .create_group = .{ .points = &.{2}, .name = "Fern" } }).apply(&doc);
+    try (Edit{ .surface_attach = .{ .group = 1, .point = 1, .uv = .{ 0.5, 0.5 }, .offset = 0.25 } }).apply(&doc);
+    var history = document.History.init(a);
+    defer history.deinit();
+    history.record(&doc);
+    for (&controls) |*p| p[1] = 2;
+    try (Edit{ .surface_update = .{ .point = 1, .controls = &controls, .steps = 16 } }).apply(&doc);
+    try std.testing.expectEqual(Vec3{ 1.5, 2.25, 1.5 }, doc.points[1].position);
+    try std.testing.expectEqual(@as(usize, 2), doc.point_count);
+    try std.testing.expect(history.undo(&doc));
+    try std.testing.expectEqual(@as(f32, 0.25), doc.points[1].position[1]);
+    try std.testing.expect(history.redo(&doc));
+    const encoded = try doc.encode(a);
+    defer a.free(encoded);
+    var reopened = try Document.decode(a, encoded);
+    defer reopened.deinit();
+    try std.testing.expect(doc.eql(&reopened));
+    try (Edit{ .surface_detach = .{ .group = 1 } }).apply(&reopened);
+    try reopened.move(1, .{ 0, 1, 0 });
+    try std.testing.expectEqual(@as(f32, 2.25), reopened.points[1].position[1]);
+    try reopened.delete(1);
+    try std.testing.expectEqual(@as(usize, 0), reopened.patches.len);
 }

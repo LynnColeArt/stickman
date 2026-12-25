@@ -8,6 +8,10 @@ Stick Man is a 3D modeler and animation editor for Linux and Apple silicon Macs.
 
 Stick Man 0.6.0 adds an embedded MCP modeling guide, private edit previews without files, and retry protection for shared edits. You can also duplicate groups and import editable projects. To work alongside a local MCP agent in the same editor, turn on **File → Share Live with MCP**. [Live editing setup](#edit-alongside-the-agent)
 
+## Spline surfaces (source build)
+
+Create and sculpt regular B-spline patches in the Surface inspector. Attach groups by UV and offset, or call the same operations through MCP. [Editor and MCP example](docs/spline-surfaces.md)
+
 ## MCP gallery
 
 These models were built, colored, and rendered through the MCP server. Click a preview for the full-size PNG or open the linked model in Stick Man.

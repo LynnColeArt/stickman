@@ -161,8 +161,10 @@ fn freeAnimDiskOwned(a: std.mem.Allocator, owned: *AnimDiskOwned) void {
     a.free(owned.disk.tracks);
 }
 
-pub const Disk = struct { version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const Edge, animation: ?AnimDisk = null };
+pub const patches_api = @import("patches.zig");
+pub const Disk = struct { surfaces: ?[]const patches_api.Patch = null, version: u32, next_id: u32, symmetry: bool, segments: u32, rings: u32, generation: Generation, points: []const Point, edges: []const Edge, animation: ?AnimDisk = null };
 pub const Document = struct {
+    patches: []patches_api.Patch = &.{},
     points: []Point = &.{},
     edges: []Edge = &.{},
     point_count: usize = 0,
@@ -178,6 +180,7 @@ pub const Document = struct {
     /// edits, history, and any snapshot that can outlive this owner.
     pub fn clone(self: *const Document) !Document {
         var result = self.*;
+        result.patches = &.{};
         result.points = &.{};
         result.edges = &.{};
         result.anim.object_names = &.{};
@@ -189,6 +192,12 @@ pub const Document = struct {
         result.anim.shapes = &.{};
         result.anim.shape_count = 0;
         errdefer result.deinit();
+        // Already validated. Clone the lattice without re-evaluating the mesh.
+        if (self.patches.len > 0) {
+            result.patches = try heap.dupe(patches_api.Patch, self.patches);
+            for (result.patches) |*patch| patch.controls = &.{};
+            for (result.patches, self.patches) |*patch, source| patch.controls = try heap.dupe(Vec3, source.controls);
+        }
         result.points = try heap.dupe(Point, self.pointSlice());
         result.edges = try heap.dupe(Edge, self.edgeSlice());
         result.anim.object_names = try heap.dupe(anim.LayerName, self.anim.object_names[0..self.point_count]);
@@ -208,6 +217,8 @@ pub const Document = struct {
     }
 
     pub fn deinit(self: *const Document) void {
+        for (self.patches) |p| heap.free(p.controls);
+        heap.free(self.patches);
         heap.free(self.points);
         heap.free(self.edges);
         heap.free(self.anim.object_names);
@@ -451,6 +462,7 @@ pub const Document = struct {
                 p.position[k] += delta[k];
             };
         }
+        if (patches_api.find(&next, id) != null) try patches_api.refresh(&next, id);
         try next.validate();
         self.replace(next);
     }
@@ -470,6 +482,7 @@ pub const Document = struct {
         var adjusted = position;
         if (next.symmetry and next.points[i].mirror == null and @abs(next.points[i].position[0]) < 0.0001) adjusted[0] = 0;
         next.points[i].position = adjusted;
+        if (patches_api.find(&next, id) != null) try patches_api.refresh(&next, id);
         if (next.symmetry) if (next.points[i].mirror) |mirror| {
             const j = next.index(mirror) orelse return error.InvalidMirror;
             next.points[j].position = .{ -adjusted[0], adjusted[1], adjusted[2] };
@@ -822,6 +835,7 @@ pub const Document = struct {
     pub fn delete(self: *Document, id: u32) !void {
         const i = self.index(id) orelse return error.InvalidSelection;
         const other = if (self.symmetry) self.points[i].mirror else null;
+        try patches_api.remove(self, id);
         var n: usize = 0;
         for (self.pointSlice(), 0..) |p, slot| if (p.id != id and p.id != (other orelse id)) {
             self.points[n] = p;
@@ -1016,10 +1030,13 @@ pub const Document = struct {
             for (self.edges[0..i]) |q| if ((e.a == q.a and e.b == q.b) or (e.a == q.b and e.b == q.a)) return error.DuplicateEdge;
         }
         try self.validateAnimation();
+        try patches_api.validate(self);
     }
     /// Control-structure equality: everything but animation state. Feeds the
     /// two-revision commit classification.
     pub fn controlEql(self: *const Document, other: *const Document) bool {
+        if (self.patches.len != other.patches.len) return false;
+        for (self.patches, other.patches) |a, b| if (a.point != b.point or a.columns != b.columns or a.rows != b.rows or a.steps != b.steps or !storage.equal(Vec3, a.controls, b.controls)) return false;
         if (self.point_count != other.point_count or self.edge_count != other.edge_count or self.next_id != other.next_id or self.symmetry != other.symmetry or self.segments != other.segments or self.rings != other.rings or !std.meta.eql(self.generation, other.generation)) return false;
         for (self.pointSlice(), other.pointSlice()) |a, b| if (!std.meta.eql(a, b)) return false;
         for (self.edgeSlice(), other.edgeSlice()) |a, b| if (!std.meta.eql(a, b)) return false;
@@ -1034,7 +1051,8 @@ pub const Document = struct {
         defer if (animation) |*owned| freeAnimDiskOwned(a, owned);
         const encoded = try std.json.Stringify.valueAlloc(a, Disk{
             // Older v6 readers have fixed geometry arrays.
-            .version = if (animation == null and self.point_count <= 128 and self.edge_count <= 256) 6 else 7,
+            .surfaces = if (self.patches.len > 0) self.patches else null,
+            .version = if (self.patches.len > 0) 8 else if (animation == null and self.point_count <= 128 and self.edge_count <= 256) 6 else 7,
             .next_id = self.next_id,
             .symmetry = self.symmetry,
             .segments = self.segments,
@@ -1241,7 +1259,7 @@ pub const Document = struct {
                 @memcpy(doc.points[0..doc.point_count], disk.points);
                 for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b, .width_scale = e.width_scale, .depth_scale = e.depth_scale, .negative = e.negative };
             },
-            6, 7 => {
+            6, 7, 8 => {
                 const parsed = try std.json.parseFromSlice(Disk, a, bytes, .{});
                 defer parsed.deinit();
                 const disk = parsed.value;
@@ -1250,6 +1268,10 @@ pub const Document = struct {
                 try doc.reserveEdges(disk.edges.len);
                 @memcpy(doc.points[0..doc.point_count], disk.points);
                 @memcpy(doc.edges[0..doc.edge_count], disk.edges);
+                for (disk.surfaces orelse &.{}) |patch| {
+                    if (disk.version != 8 or patches_api.find(&doc, patch.point) != null) return error.InvalidSurface;
+                    try patches_api.put(&doc, patch);
+                }
                 if (disk.animation) |animation| try doc.applyAnim(animation);
                 // Recompute derived clock state without pruning: a file with
                 // a dangling track is rejected by validate(), not repaired.
@@ -1281,7 +1303,8 @@ pub const History = struct {
     fn size(doc: *const Document) usize {
         const data = &doc.anim.data;
         var total: usize = @sizeOf(Document) + @sizeOf(*Document);
-        inline for (.{ doc.points, doc.edges, doc.anim.object_names, doc.anim.shapes, data.pool, data.tracks, data.scene.items, data.scene.links, data.scene.keys }) |buf| {
+        for (doc.patches) |patch| total += std.mem.sliceAsBytes(patch.controls).len;
+        inline for (.{ doc.patches, doc.points, doc.edges, doc.anim.object_names, doc.anim.shapes, data.pool, data.tracks, data.scene.items, data.scene.links, data.scene.keys }) |buf| {
             total += std.mem.sliceAsBytes(buf).len;
         }
         for (doc.anim.shapes[0..doc.anim.shape_count]) |*shape| {
@@ -1428,7 +1451,7 @@ test "version migration, anisotropic profiles and subtractive structures roundtr
     defer before.deinit();
     try std.testing.expectError(error.InvalidDimensions, doc.dimensions(1, .{ 0, 1, 1 }));
     try std.testing.expect(doc.eql(&before));
-    try std.testing.expectError(error.UnsupportedVersion, Document.decode(a, "{\"version\":8,\"points\":[],\"edges\":[]}"));
+    try std.testing.expectError(error.UnsupportedVersion, Document.decode(a, "{\"version\":9,\"points\":[],\"edges\":[]}"));
 }
 
 test "object colors isolate disconnected structures and survive history and format migration" {

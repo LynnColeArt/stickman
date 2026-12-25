@@ -503,7 +503,7 @@ fn liveEditorState(revision: []const u8) live.Response {
     };
 }
 
-fn applyLiveEdits(a: std.mem.Allocator, workspace: []const u8, operations: []const edits.Edit, named: ?[]const std.json.Value) !?[]const u8 {
+pub fn applyLiveEdits(a: std.mem.Allocator, workspace: []const u8, operations: []const edits.Edit, named: ?[]const std.json.Value) !?[]const u8 {
     const candidate = try a.create(D);
     defer a.destroy(candidate);
     candidate.* = try app.doc.clone();
@@ -977,7 +977,7 @@ fn sliderGrabBroken(_: ?*c.GtkWidget, _: ?*c.GdkEvent, _: ?*anyopaque) callconv(
     app.slider_cancelled = false;
     return 0;
 }
-fn finishDrag() void {
+pub fn finishDrag() void {
     // A menu accelerator may run before the readout loses focus.
     const focused = c.gtk_window_get_focus(app.window);
     for (&app.sliders) |*field| if (focused == field.entry) {
@@ -2142,6 +2142,8 @@ fn surfaceInspector() void {
     pack(surface, presets, false);
     _ = button(presets, "Smooth", &smoothQuality);
     _ = button(presets, "Fine", &fineQuality);
+    heading(surface, "Spline patches");
+    @import("patch_panel.zig").build(surface);
     heading(surface, "Selected structure");
     app.structure_actions = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 6);
     pack(surface, app.structure_actions, false);

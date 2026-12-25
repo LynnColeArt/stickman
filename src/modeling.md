@@ -12,7 +12,7 @@ model_preview {"path":"sprout.stick","view":{"fit":true}}
 
 Expect one connected object, two points and one edge. XYZ positions are meters with Y up. Size is width, height and depth. References like @tip last one batch. Use objects with name Stem to find the stored ID.
 
-Ask modeling_guide for topic workflow or timeline, or supply tool to see its exact schema.
+Ask modeling_guide for topic workflow, surfaces or timeline, or supply tool to see its exact schema.
 
 ## workflow
 
@@ -27,3 +27,9 @@ A live batch is one undo step. Leave saving to the artist unless requested. For 
 Use timeline with the shared path and action inspect. Supply expected_revision for transport. Seek takes a one-based frame and pauses. Play resumes. Pause holds the pose. Stop returns to the playback range start. Rest displays the unposed model. Transport does not add undo steps.
 
 Use model_preview with frame for a private sample. Author keys through model_edit operations. Position keys translate an object relative to rest. Bend keys use XYZ radians. Camera yaw and pitch use degrees. Model saves preserve the editable animation. Use model_export for GLB.
+
+## surfaces
+
+In regular mode use surface_create inside model_new or model_edit. Give it columns and rows (4–64), row-major local XYZ controls, optional origin position, rgb, steps (1–256 per axis) and an as name. The result is a point ID. The first and last controls in each direction provide cubic support. A flat XZ plane with 4 columns and 4 rows uses controls [column-1, 0, row-1] for zero-based indices. Its visible domain is the unit square.
+
+Use surface_sample with path, point and uv to read rest position, du, dv and the unit normal dv × du. surface_attach takes point, group, uv and optional offset in meters along the normal. It snaps the rest pivot and translates the whole group. Optional child names a direct child of the given group. Replace the lattice or change tessellation with surface_update (point, controls or steps). Release with surface_detach (group). Nested attachments and attaching a surface to itself are unsupported. Existing animation runs after the rest edit. An animated surface transform does not drive a separate animated group.

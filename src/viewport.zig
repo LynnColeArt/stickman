@@ -35,6 +35,13 @@ pub const Camera = struct {
                 low[k] = @min(low[k], p.position[k] - p.size()[k] / 2);
                 high[k] = @max(high[k], p.position[k] + p.size()[k] / 2);
             };
+            for (doc.patches) |patch| {
+                const origin = doc.points[doc.index(patch.point).?].position;
+                for (patch.controls) |p| for (0..3) |k| {
+                    low[k] = @min(low[k], origin[k] + p[k]);
+                    high[k] = @max(high[k], origin[k] + p[k]);
+                };
+            }
             self.target = core.surface.scale(core.surface.add(low, high), 0.5);
             var extent_x: f32 = 0;
             var extent_y: f32 = 0;
@@ -43,6 +50,14 @@ pub const Camera = struct {
                 const r = @max(p.radius, @max(p.size()[0], p.size()[2]) / 2);
                 extent_x = @max(extent_x, @abs(core.surface.dot(q, self.right())) + r);
                 extent_y = @max(extent_y, @abs(core.surface.dot(q, self.up())) + r);
+            }
+            for (doc.patches) |patch| {
+                const origin = doc.points[doc.index(patch.point).?].position;
+                for (patch.controls) |p| {
+                    const q = s.sub(s.add(origin, p), self.target);
+                    extent_x = @max(extent_x, @abs(s.dot(q, self.right())));
+                    extent_y = @max(extent_y, @abs(s.dot(q, self.up())));
+                }
             }
             const scale = self.factor(width, height);
             self.zoom = @max(0.3, @max(extent_x * scale / (width * 0.43), extent_y * scale / (height * 0.43)));

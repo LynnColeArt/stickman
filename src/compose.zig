@@ -16,7 +16,7 @@ pub const Duplicate = struct {
 };
 pub const Mode = enum { mesh_only, mesh_and_timeline };
 
-fn descendant(scene: *const Scene, from: ?u32, ancestor: u32) bool {
+pub fn descendant(scene: *const Scene, from: ?u32, ancestor: u32) bool {
     var at = from;
     while (at) |id| {
         if (id == ancestor) return true;
@@ -69,7 +69,7 @@ fn translate(v: *V, offset: V) void {
 // Move the rest geometry, so the copy is also distinct during rest editing,
 // surface generation and previews. Conjugate existing binds by the same
 // translation so rotated and scaled parents retain the original local motion.
-fn translateBind(link: *anim.groups.Link, offset: V) !void {
+pub fn translateBind(link: *anim.groups.Link, offset: V) !void {
     if (link.bind) |*bind| {
         const matrix = try link.matrix();
         for (&bind.translation, 0..) |*x, row| {
@@ -206,6 +206,14 @@ fn transfer(dst: *Document, src: *const Document, pick: Duplicate, wrapper: ?[]c
         dst.edges[dst.edge_count] = remapEdge(e, &ids);
         dst.edge_count += 1;
     }
+    for (src.patches) |p| if (ids.get(p.point)) |mapped| {
+        var patch = p;
+        patch.point = mapped;
+        try d.patches_api.put(dst, patch);
+    };
+    for (scene.items[first_group..scene.count]) |*g| if (g.attachment) |*link| {
+        if (ids.get(link.point)) |mapped| link.point = mapped else g.attachment = null;
+    };
     dst.syncAdded(first, edge_start);
     if (animated) try copyAnimation(a, dst, src, &ids, &groups, wrapper != null);
     try place(dst, first, first_group, offset);

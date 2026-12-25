@@ -54,6 +54,7 @@ pub const Link = struct {
 };
 
 pub const Group = struct {
+    attachment: ?@import("patches.zig").Attachment = null,
     id: u32 = 0,
     name: Name = .{},
     link: Link = .{},

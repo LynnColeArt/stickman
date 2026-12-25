@@ -289,3 +289,8 @@ pub extern "c" fn g_socket_send(*GSocket, [*]const u8, usize, ?*anyopaque, ?*any
 pub extern "c" fn g_mkdtemp([*:0]u8) ?[*:0]u8;
 pub extern "c" fn g_get_monotonic_time() i64;
 pub extern "c" fn g_source_remove(c_uint) gboolean;
+
+pub extern "c" fn gtk_dialog_get_content_area(?*anyopaque) ?*GtkWidget;
+pub extern "c" fn gtk_spin_button_new_with_range(f64, f64, f64) ?*GtkWidget;
+pub extern "c" fn gtk_spin_button_get_value(?*GtkWidget) f64;
+pub extern "c" fn gtk_spin_button_set_value(?*GtkWidget, f64) void;

@@ -1,6 +1,7 @@
 //! Headless geometry operations.
 const std = @import("std");
 pub const math = @import("math.zig");
+pub const patch = @import("patch.zig");
 pub const Vec3 = math.Vec3;
 pub const Vec2 = math.Vec2;
 pub const gltf = @import("gltf.zig");
