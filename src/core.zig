@@ -71,6 +71,14 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
     return (try exportTo(a, doc, null)).?;
 }
 
+/// Large mesh buffers should return to the OS between export phases.
+/// Keep the application allocator for debug diagnostics and single-thread builds.
+pub fn fileExportAllocator(default: std.mem.Allocator) std.mem.Allocator {
+    const builtin = @import("builtin");
+    if (builtin.mode == .Debug or builtin.single_threaded) return default;
+    return std.heap.smp_allocator;
+}
+
 /// Keep partial GLBs private until every chunk has reached the file.
 pub fn exportGlbFile(a: std.mem.Allocator, io: std.Io, doc: document.Document, path: []const u8, overwrite: bool) !void {
     var staged = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = overwrite, .permissions = .default_file });

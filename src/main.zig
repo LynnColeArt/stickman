@@ -122,7 +122,7 @@ fn writeAnimDemos(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     }
 }
 fn exportFile(a: std.mem.Allocator, io: std.Io, doc: core.document.Document, path: []const u8) !void {
-    try core.exportGlbFile(a, io, doc, path, true);
+    try core.exportGlbFile(core.fileExportAllocator(a), io, doc, path, true);
 }
 
 test {

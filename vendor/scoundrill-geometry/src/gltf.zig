@@ -128,9 +128,13 @@ const Writer = struct {
         try self.accessors.array.append(accessor);
         return self.accessors.array.items.len - 1;
     }
-    fn indices(self: *Writer, ids: []const u32) !usize {
+    fn indices(self: *Writer, ids: []const u32, remap: ?[]const u32) !usize {
         const offset = self.len;
-        for (ids) |id| try self.word(id);
+        // First-use ordering needs only a vertex map, even for large index buffers.
+        if (self.sink) |sink| {
+            for (ids) |id| try sink.writeInt(u32, if (remap) |map| map[id] else id, .little);
+        }
+        self.len += ids.len * 4;
         return self.finish(offset, ids.len * 4, ids.len, 5125, "SCALAR", null, 1, 34963);
     }
     fn joints(self: *Writer, ids: []const [4]u16) !usize {
@@ -397,9 +401,12 @@ const Layout = struct {
     draws: []const g.render.Draw,
     attributes: []const g.attributes.Layer,
     weights: []const g.Influence,
-    remap: ?[]const ?u32 = null,
+    remap: ?[]const u32 = null,
     vertices: []const g.render.Vertex = &.{},
     triangle_faces: []const u32 = &.{},
+
+    // Mesh.validate limits vertex count to maxInt(u32), leaving this ID free.
+    const unused = std.math.maxInt(u32);
 
     fn indexed(mesh: g.Mesh, implicit: bool) bool {
         if (mesh.corner_uvs.len != 0 or mesh.face_materials.len != 0 or mesh.corner_vertices.len != mesh.faceCount() * 3) return false;
@@ -420,18 +427,17 @@ const Layout = struct {
             return .{ .vertex_sources = r.vertex_sources, .indices = r.indices, .draws = r.draws, .attributes = try g.attributes.clone(a, r.attributes), .weights = r.weights, .vertices = r.vertices, .triangle_faces = r.triangle_faces };
         }
         if (implicit and (mesh.corner_normals.len != 0 or mesh.normal_coordinates.len != mesh.positions.len)) return error.InvalidNormalCount;
-        const ids = try temp.alloc(?u32, mesh.positions.len);
-        @memset(ids, null);
+        const ids = try temp.alloc(u32, mesh.positions.len);
+        @memset(ids, unused);
         const order = try temp.alloc(u32, mesh.positions.len);
-        const indices = try temp.alloc(u32, mesh.corner_vertices.len);
+        const indices = mesh.corner_vertices;
         var count: usize = 0;
-        for (mesh.corner_vertices, indices) |source, *index| {
-            if (ids[source] == null) {
+        for (indices) |source| {
+            if (ids[source] == unused) {
                 ids[source] = @intCast(count);
                 order[count] = source;
                 count += 1;
             }
-            index.* = ids[source].?;
         }
         const layers = try a.alloc(g.attributes.Layer, mesh.attributes.len);
         for (mesh.attributes, layers) |layer, *out| {
@@ -469,30 +475,15 @@ fn FaceColumn(comptime T: type) type {
     };
 }
 
-// GLB orders the JSON before the data it describes. Plan the accessors
-// without storing BIN, then replay the same packing order into the sink.
-const Pass = enum { text, header, payload };
-fn encodeAsset(backing: A, asset: Asset, implicit: bool, comptime pass: Pass, out: *std.Io.Writer, buffer: ?*std.Io.Writer.Allocating) !usize {
-    if (asset.schema_version != 1) return error.UnsupportedSchema;
-    var arena = std.heap.ArenaAllocator.init(backing);
-    defer arena.deinit();
-    const a = arena.allocator();
-    // Retire the render buffers and attribute packing scratch before writing
-    // the JSON metadata.
-    var scratch = std.heap.ArenaAllocator.init(backing);
-    defer scratch.deinit();
-    const temp = scratch.allocator();
-    const rendered = try Layout.init(a, temp, asset, implicit);
-    if (rendered.indices.len == 0) return error.EmptyGltfMesh;
-    var writer = Writer.init(a, switch (pass) {
-        .text => &buffer.?.writer,
-        .header => null,
-        .payload => out,
-    });
+// Release gathered geometry before allocating joint and morph buffers.
+fn packAttributes(writer: *Writer, backing: A, temp: A, asset: Asset, rendered: Layout) !V {
+    const a = writer.a;
     const n = rendered.vertex_sources.len;
-    const positions = try temp.alloc(g.Vec3, n);
-    const normals = try temp.alloc(g.Vec3, n);
     var attributes = object(a);
+    const positions = try backing.alloc(g.Vec3, n);
+    defer backing.free(positions);
+    const normals = try backing.alloc(g.Vec3, n);
+    defer backing.free(normals);
     if (rendered.remap != null) {
         for (rendered.vertex_sources, positions, normals) |source, *position, *normal| {
             position.* = asset.mesh.positions[source];
@@ -555,6 +546,31 @@ fn encodeAsset(backing: A, asset: Asset, implicit: bool, comptime pass: Pass, ou
         };
         try set(a, &attributes, "COLOR_0", try writer.floats(try flatten(temp, colors), 4, "VEC4", false));
     }
+    return attributes;
+}
+
+// GLB orders the JSON before the data it describes. Plan the accessors
+// without storing BIN, then replay the same packing order into the sink.
+const Pass = enum { text, header, payload };
+fn encodeAsset(backing: A, asset: Asset, implicit: bool, comptime pass: Pass, out: *std.Io.Writer, buffer: ?*std.Io.Writer.Allocating) !usize {
+    if (asset.schema_version != 1) return error.UnsupportedSchema;
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Retire the render buffers and attribute packing scratch before writing
+    // the JSON metadata.
+    var scratch = std.heap.ArenaAllocator.init(backing);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    const rendered = try Layout.init(a, temp, asset, implicit);
+    if (rendered.indices.len == 0) return error.EmptyGltfMesh;
+    var writer = Writer.init(a, switch (pass) {
+        .text => &buffer.?.writer,
+        .header => null,
+        .payload => out,
+    });
+    const n = rendered.vertex_sources.len;
+    var attributes = try packAttributes(&writer, backing, temp, asset, rendered);
     var nodes = array(a);
     var mesh_node = object(a);
     try set(a, &mesh_node, "mesh", @as(u32, 0));
@@ -585,7 +601,8 @@ fn encodeAsset(backing: A, asset: Asset, implicit: bool, comptime pass: Pass, ou
             @memset(counts, 0);
             for (rendered.weights) |w| {
                 if (w.weight == 0) continue;
-                const vertex = if (rendered.remap) |map| map[w.vertex] orelse continue else w.vertex;
+                const vertex = if (rendered.remap) |map| map[w.vertex] else w.vertex;
+                if (vertex == Layout.unused) continue;
                 const count = counts[vertex];
                 if (count == 4) return error.TooManyGltfInfluences;
                 for (0..count) |j| if (ids[vertex][j] == w.group) return error.DuplicateInfluence;
@@ -650,8 +667,8 @@ fn encodeAsset(backing: A, asset: Asset, implicit: bool, comptime pass: Pass, ou
     var target_names = array(a);
     var shape_contexts = array(a);
     var has_contexts = false;
-    // Positions are already packed into the binary stream.
-    const rows = positions;
+    // Morph scratch need not overlap position, normal or skin packing.
+    const rows = try temp.alloc(g.Vec3, if (asset.shapes.len == 0) 0 else n);
     for (asset.shapes) |shape| {
         try g.morph.validateRange(asset.mesh.positions.len, shape.first_vertex, shape.deltas.len);
 
@@ -680,7 +697,7 @@ fn encodeAsset(backing: A, asset: Asset, implicit: bool, comptime pass: Pass, ou
     for (rendered.draws) |draw| {
         var primitive = object(a);
         try primitive.object.put(a, "attributes", attributes);
-        try set(a, &primitive, "indices", try writer.indices(rendered.indices[draw.first_index..][0..draw.index_count]));
+        try set(a, &primitive, "indices", try writer.indices(rendered.indices[draw.first_index..][0..draw.index_count], rendered.remap));
         if (draw.material) |material| try set(a, &primitive, "material", material);
         try set(a, &primitive, "mode", @as(u32, 4));
         if (asset.shapes.len != 0) try primitive.object.put(a, "targets", targets);
@@ -1585,4 +1602,21 @@ test "forward GLB propagates header and payload failures" {
     var sink = std.Io.Writer.fixed(storage);
     try writeGlb(a, fixture, &sink);
     try std.testing.expectEqualSlices(u8, bytes, sink.buffered());
+}
+
+test "indexed packing skips unused points and remaps repeated corners in first-use order" {
+    const a = std.testing.allocator;
+    const normals = [_]g.Vec3{.{ 0, 0, 1 }} ** 5;
+    const asset = Asset{ .mesh = .{
+        .positions = &.{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 9, 9, 9 }, .{ 0, 0, 0 }, .{ 1, 1, 0 } },
+        .normal_coordinates = &normals,
+        .face_offsets = &.{ 0, 3, 6 },
+        .corner_vertices = &.{ 3, 0, 1, 1, 0, 4 },
+    } };
+    const bytes = try encodeIndexedGlb(a, asset);
+    defer a.free(bytes);
+    var decoded = try decode(a, bytes);
+    defer decoded.deinit();
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 2, 1, 3 }, decoded.asset.mesh.corner_vertices);
+    try std.testing.expectEqualSlices(g.Vec3, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 1, 1, 0 } }, decoded.asset.mesh.positions);
 }

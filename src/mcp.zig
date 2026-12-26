@@ -43,7 +43,7 @@ const Server = struct {
     }
 
     fn context(server: Server, a: Allocator) tools.Context {
-        return .{ .a = a, .export_allocator = server.a, .io = server.io, .root = server.root };
+        return .{ .a = a, .export_allocator = @import("core").fileExportAllocator(server.a), .io = server.io, .root = server.root };
     }
 
     fn emit(server: Server, payload: anytype) !void {

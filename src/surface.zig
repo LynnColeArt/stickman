@@ -40,26 +40,52 @@ pub const Mesh = struct {
         self.* = undefined;
     }
 };
-pub fn validateClosed(a: std.mem.Allocator, request: @import("generation_types.zig").Request, indices: []const u32) !void {
-    const Incidence = struct { count: u8 = 0, direction: i8 = 0 };
-    var edges = std.AutoHashMap(u64, Incidence).init(a);
-    defer edges.deinit();
+/// A closed oriented shell has a simple, symmetric directed adjacency
+/// matrix. Store one u32 per corner, with no hash table or growth slack.
+pub fn validateClosed(a: std.mem.Allocator, request: @import("generation_types.zig").Request, vertex_count: usize, indices: []const u32) !void {
+    try request.checkCancelled();
+    if (indices.len % 6 != 0) return error.NonManifoldExtraction;
+    if (indices.len == 0) return;
+    if (indices.len > std.math.maxInt(u32)) return error.MeshBudgetExceeded;
+    const offsets = try a.alloc(u32, vertex_count + 1);
+    defer a.free(offsets);
+    @memset(offsets, 0);
+    for (indices, 0..) |v, i| {
+        if (i % 12288 == 0) try request.checkCancelled();
+        if (v >= vertex_count) return error.NonManifoldExtraction;
+        offsets[v + 1] += 1;
+    }
+    for (0..vertex_count) |v| offsets[v + 1] += offsets[v];
+    const cursor = try a.dupe(u32, offsets[0..vertex_count]);
+    defer a.free(cursor);
+    const adjacent = try a.alloc(u32, indices.len);
+    defer a.free(adjacent);
     var i: usize = 0;
     while (i < indices.len) : (i += 3) {
         if (i % 12288 == 0) try request.checkCancelled();
         for (0..3) |j| {
-            const first = indices[i + j];
-            const second = indices[i + (j + 1) % 3];
-            const key = (@as(u64, @min(first, second)) << 32) | @max(first, second);
-            const entry = try edges.getOrPut(key);
-            if (!entry.found_existing) entry.value_ptr.* = .{};
-            entry.value_ptr.count += 1;
-            if (entry.value_ptr.count > 2) return error.NonManifoldExtraction;
-            entry.value_ptr.direction += if (first < second) @as(i8, 1) else -1;
+            const v = indices[i + j];
+            adjacent[cursor[v]] = indices[i + (j + 1) % 3];
+            cursor[v] += 1;
         }
     }
-    var it = edges.valueIterator();
-    while (it.next()) |entry| if (entry.count != 2 or entry.direction != 0) return error.NonManifoldExtraction;
+    for (cursor, 0..) |*next, v| {
+        if (v % 4096 == 0) try request.checkCancelled();
+        std.mem.sortUnstable(u32, adjacent[offsets[v]..next.*], {}, std.sort.asc(u32));
+        next.* = offsets[v];
+    }
+    // Visiting sources in order gives each destination its incoming edges
+    // in sorted order. Consume exactly one reverse edge per visit.
+    for (0..vertex_count) |v| {
+        if (v % 4096 == 0) try request.checkCancelled();
+        var previous: ?u32 = null;
+        for (adjacent[offsets[v]..offsets[v + 1]]) |w| {
+            if (v == w or previous == w) return error.NonManifoldExtraction;
+            if (cursor[w] == offsets[w + 1] or adjacent[cursor[w]] != v) return error.NonManifoldExtraction;
+            cursor[w] += 1;
+            previous = w;
+        }
+    }
 }
 
 const Builder = struct {
@@ -177,4 +203,27 @@ fn allocationProbe(a: std.mem.Allocator) !void {
 }
 test "surface allocation failures free partial buffers" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationProbe, .{});
+}
+
+test "closed shell requires one reverse for every distinct directed edge" {
+    const a = std.testing.allocator;
+    const request = @import("generation_types.zig").Request{ .document = .{} };
+    defer request.document.deinit();
+    const tetra = [_]u32{ 0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3 };
+    // Four bytes per corner plus two offsets per vertex and one sentinel.
+    var storage: [(tetra.len + 2 * 5 + 1) * @sizeOf(u32)]u8 align(@alignOf(u32)) = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    try validateClosed(fixed.allocator(), request, 5, &tetra); // isolated vertex
+    try validateClosed(a, request, 0, &.{});
+    const invalid = error.NonManifoldExtraction;
+    try std.testing.expectError(invalid, validateClosed(a, request, 3, &tetra));
+    try std.testing.expectError(invalid, validateClosed(a, request, 4, tetra[0..6]));
+    try std.testing.expectError(invalid, validateClosed(a, request, 4, tetra[0..9]));
+    try std.testing.expectError(invalid, validateClosed(a, request, 4, &(tetra ++ tetra)));
+    try std.testing.expectError(invalid, validateClosed(a, request, 2, &.{ 0, 0, 1, 1, 0, 0 }));
+    var flipped = tetra;
+    std.mem.swap(u32, &flipped[0], &flipped[1]);
+    try std.testing.expectError(invalid, validateClosed(a, request, 4, &flipped));
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, validateClosed(a, .{ .document = request.document, .cancel = &cancelled }, 4, &tetra));
 }

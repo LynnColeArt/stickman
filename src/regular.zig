@@ -312,9 +312,13 @@ fn tangent(axis: W, n: W) W {
     const v = axis - n * scalar(dot(axis, n));
     return if (dot(v, v) > 1e-12) unit(v) else axis;
 }
+fn loftSteps(doc: *const d.Document) usize {
+    return @max(4, doc.rings / 2);
+}
+
 fn loft(b: *Builder, edge: d.Edge, start: Joint, end: Joint, a: Port, c: Port) !void {
     const segments = b.request.document.segments;
-    const steps = @max(4, b.request.document.rings / 2);
+    const steps = loftSteps(&b.request.document);
     const frame = a.frame;
     const delta = end.center - start.center;
     const length = @sqrt(dot(delta, delta));
@@ -348,10 +352,22 @@ fn loft(b: *Builder, edge: d.Edge, start: Joint, end: Joint, a: Port, c: Port) !
     }
     try b.stitch(previous, c.ring.items, false);
 }
-pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
+// Port rings and junction scratch are dead before topology validation.
+fn buildShell(b: *Builder, sources: []s.Mesh.Source) !void {
+    const a = b.a;
+    const request = b.request;
     const doc = &request.document;
-    var b: Builder = .{ .a = a, .request = &request };
-    defer b.deinit();
+    // Each intermediate loft ring is stitched on both sides. Even before
+    // building the joints this gives a lower bound on the final face count.
+    const interior = doc.edge_count * (loftSteps(doc) - 1) * doc.segments;
+    var triangles = 2 * interior;
+    var patch_vertices: usize = 0;
+    for (doc.patches) |patch| {
+        const n: usize = patch.steps;
+        triangles += 2 * n * n;
+        patch_vertices += (n + 1) * (n + 1);
+    }
+    if (triangles > request.limits.max_triangles) return error.MeshBudgetExceeded;
     const ends = try a.alloc([2]Port, doc.edge_count);
     defer a.free(ends);
     for (doc.edgeSlice(), 0..) |edge, i| {
@@ -366,8 +382,6 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
     defer for (ends[0..doc.edge_count]) |*pair| {
         for (pair) |*p| p.ring.deinit(a);
     };
-    const sources = try a.alloc(s.Mesh.Source, doc.point_count + doc.edge_count + doc.patches.len);
-    defer a.free(sources);
     const incident = try a.alloc(*Port, doc.edge_count);
     defer a.free(incident);
     for (doc.pointSlice(), 0..) |point, i_point| {
@@ -385,25 +399,25 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
         if (count == 0) {
             var p: Port = .{ .frame = Frame.init(.{ 0, 1, 0 }), .profile = Frame.init(.{ 0, 1, 0 }), .site = .{ 0, 1, 0 } };
             defer p.ring.deinit(a);
-            try equator(&b, joint, &p);
-            try cap(&b, joint, p, p.site, false);
-            try cap(&b, joint, p, -p.site, true);
+            try equator(b, joint, &p);
+            try cap(b, joint, p, p.site, false);
+            try cap(b, joint, p, -p.site, true);
             continue;
         }
         if (count == 1) {
             const p = incident[0];
-            try equator(&b, joint, p);
-            try cap(&b, joint, p.*, -p.site, dot(p.site, p.frame.axis) > 0);
+            try equator(b, joint, p);
+            try cap(b, joint, p.*, -p.site, dot(p.site, p.frame.axis) > 0);
             continue;
         }
-        if (count == 2 and try bend(&b, joint, incident[0], incident[1])) continue;
+        if (count == 2 and try bend(b, joint, incident[0], incident[1])) continue;
         const ports = incident[0..count];
         separateSites(ports);
         var corners: std.ArrayList(Corner) = .empty;
         defer corners.deinit(a);
         for (0..count) |i| {
             try request.checkCancelled();
-            for (i + 1..count) |j| try seam(&b, joint, ports, i, j, &corners);
+            for (i + 1..count) |j| try seam(b, joint, ports, i, j, &corners);
         }
         for (ports) |p| {
             std.mem.sort(Knot, p.ring.items, {}, Knot.less);
@@ -417,15 +431,34 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
             if (n > 1 and p.ring.items[0].id == p.ring.items[n - 1].id) n -= 1;
             if (n < 3) return error.DegenerateJunction;
             p.ring.shrinkRetainingCapacity(n);
-            try roundJoint(&b, joint, p);
+            try roundJoint(b, joint, p);
         }
     }
+    // With the port boundaries fixed, each endpoint contributes one
+    // triangle per rim edge. Reserve all remaining geometry in one step.
+    triangles += b.indices.items.len / 3;
+    for (ends) |pair| triangles += pair[0].ring.items.len + pair[1].ring.items.len;
+    if (triangles > request.limits.max_triangles) return error.MeshBudgetExceeded;
+    const vertices = b.positions.items.len + interior + patch_vertices;
+    try b.positions.ensureTotalCapacityPrecise(a, vertices);
+    try b.normals.ensureTotalCapacityPrecise(a, vertices);
+    try b.colors.ensureTotalCapacityPrecise(a, vertices);
+    try b.indices.ensureTotalCapacityPrecise(a, 3 * triangles);
     for (doc.edgeSlice(), ends[0..doc.edge_count], 0..) |edge, pair, i| {
         try request.checkCancelled();
         sources[doc.point_count + i] = .{ .first_vertex = b.positions.items.len, .point = edge.a };
-        try loft(&b, edge, Joint.init(doc.points[doc.index(edge.a).?]), Joint.init(doc.points[doc.index(edge.b).?]), pair[0], pair[1]);
+        try loft(b, edge, Joint.init(doc.points[doc.index(edge.a).?]), Joint.init(doc.points[doc.index(edge.b).?]), pair[0], pair[1]);
     }
-    try s.validateClosed(a, request, b.indices.items);
+}
+
+pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
+    const doc = &request.document;
+    var b: Builder = .{ .a = a, .request = &request };
+    defer b.deinit();
+    const sources = try a.alloc(s.Mesh.Source, doc.point_count + doc.edge_count + doc.patches.len);
+    errdefer a.free(sources);
+    try buildShell(&b, sources);
+    try s.validateClosed(a, request, b.positions.items.len, b.indices.items);
     for (b.normals.items) |*n| {
         const normal = wide(n.*);
         n.* = if (dot(normal, normal) > 0) narrow(unit(normal)) else .{ 0, 1, 0 };
@@ -455,9 +488,7 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
     errdefer a.free(normals);
     const colors = try b.colors.toOwnedSlice(a);
     errdefer a.free(colors);
-    const owned_sources = try a.dupe(s.Mesh.Source, sources);
-    errdefer a.free(owned_sources);
-    return .{ .positions = positions, .normals = normals, .colors = colors, .sources = owned_sources, .indices = try b.indices.toOwnedSlice(a) };
+    return .{ .positions = positions, .normals = normals, .colors = colors, .sources = sources, .indices = try b.indices.toOwnedSlice(a) };
 }
 
 test "regular graph skin joins forks and loops and keeps coincident arms closed" {
@@ -512,4 +543,19 @@ test "regular branch scale changes the middle of the span and keeps the narrow t
     try std.testing.expectApproxEqAbs(@as(f32, 0.325), width, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.08125), depth, 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 1.025), top, 1e-5);
+}
+
+test "loft reservation admits the exact budget and rejects one fewer triangle" {
+    const a = std.testing.allocator;
+    var doc: d.Document = .{ .symmetry = false, .segments = 9, .rings = 11 };
+    defer doc.deinit();
+    const center = try doc.add(.{ 0, 0, 0 }, 0.2);
+    for ([_]s.V{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }) |pos| try doc.connect(center, try doc.add(pos, 0.1));
+    var reference = try generate(a, .{ .document = doc });
+    defer reference.deinit(a);
+    const faces = reference.indices.len / 3;
+    var exact = try generate(a, .{ .document = doc, .limits = .{ .max_triangles = faces } });
+    defer exact.deinit(a);
+    try std.testing.expectEqualSlices(u32, reference.indices, exact.indices);
+    try std.testing.expectError(error.MeshBudgetExceeded, generate(a, .{ .document = doc, .limits = .{ .max_triangles = faces - 1 } }));
 }

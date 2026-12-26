@@ -405,34 +405,38 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
     const total = std.math.mul(usize, count, dimensions[2]) catch return error.GridBudgetExceeded;
     if (total > request.limits.max_grid_points or total > std.math.maxInt(u32)) return error.GridBudgetExceeded;
     if (total * field.count > request.limits.max_field_evaluations) return error.WorkBudgetExceeded;
-    const values = try a.alloc(f32, total);
-    defer a.free(values);
-    var builder: Builder = .{ .a = a, .request = request, .cache = std.AutoHashMap(u64, u32).init(a), .values = values, .field = &field, .evaluations = total * field.count, .low = low, .cell = cell, .nx = dimensions[0], .ny = dimensions[1] };
-    defer builder.cache.deinit();
+    var builder: Builder = .{ .a = a, .request = request, .cache = std.AutoHashMap(u64, u32).init(a), .values = &.{}, .field = &field, .evaluations = total * field.count, .low = low, .cell = cell, .nx = dimensions[0], .ny = dimensions[1] };
     errdefer {
         builder.p.deinit(a);
         builder.n.deinit(a);
         builder.ids.deinit(a);
     }
-    for (values, 0..) |*value, i| {
-        if (i % count == 0) try request.checkCancelled();
-        value.* = field.sample(builder.point(@intCast(i)));
-        const x = i % dimensions[0];
-        const y = (i / dimensions[0]) % dimensions[1];
-        const z = i / count;
-        if (value.* < 0 and (x == 0 or y == 0 or z == 0 or x == dimensions[0] - 1 or y == dimensions[1] - 1 or z == dimensions[2] - 1)) return error.ClippedSurface;
-        if (@abs(value.*) < 1e-7) value.* = 1e-7;
-    }
-    const tets = [_][4]usize{ .{ 0, 1, 3, 7 }, .{ 0, 3, 2, 7 }, .{ 0, 2, 6, 7 }, .{ 0, 6, 4, 7 }, .{ 0, 4, 5, 7 }, .{ 0, 5, 1, 7 } };
-    for (0..dimensions[2] - 1) |z| {
-        try request.checkCancelled();
-        for (0..dimensions[1] - 1) |y| for (0..dimensions[0] - 1) |x| {
-            const base: u32 = @intCast(z * count + y * dimensions[0] + x);
-            const nx: u32 = @intCast(dimensions[0]);
-            const plane: u32 = @intCast(count);
-            const corners = [_]u32{ base, base + 1, base + nx, base + nx + 1, base + plane, base + plane + 1, base + plane + nx, base + plane + nx + 1 };
-            for (tets) |tet| try builder.tetra(.{ corners[tet[0]], corners[tet[1]], corners[tet[2]], corners[tet[3]] });
-        };
+    {
+        // Field samples and the crossing cache are only needed during extraction.
+        defer builder.cache.deinit();
+        const values = try a.alloc(f32, total);
+        defer a.free(values);
+        builder.values = values;
+        for (values, 0..) |*value, i| {
+            if (i % count == 0) try request.checkCancelled();
+            value.* = field.sample(builder.point(@intCast(i)));
+            const x = i % dimensions[0];
+            const y = (i / dimensions[0]) % dimensions[1];
+            const z = i / count;
+            if (value.* < 0 and (x == 0 or y == 0 or z == 0 or x == dimensions[0] - 1 or y == dimensions[1] - 1 or z == dimensions[2] - 1)) return error.ClippedSurface;
+            if (@abs(value.*) < 1e-7) value.* = 1e-7;
+        }
+        const tets = [_][4]usize{ .{ 0, 1, 3, 7 }, .{ 0, 3, 2, 7 }, .{ 0, 2, 6, 7 }, .{ 0, 6, 4, 7 }, .{ 0, 4, 5, 7 }, .{ 0, 5, 1, 7 } };
+        for (0..dimensions[2] - 1) |z| {
+            try request.checkCancelled();
+            for (0..dimensions[1] - 1) |y| for (0..dimensions[0] - 1) |x| {
+                const base: u32 = @intCast(z * count + y * dimensions[0] + x);
+                const nx: u32 = @intCast(dimensions[0]);
+                const plane: u32 = @intCast(count);
+                const corners = [_]u32{ base, base + 1, base + nx, base + nx + 1, base + plane, base + plane + 1, base + plane + nx, base + plane + nx + 1 };
+                for (tets) |tet| try builder.tetra(.{ corners[tet[0]], corners[tet[1]], corners[tet[2]], corners[tet[3]] });
+            };
+        }
     }
     if (doc.generation.refine) try @import("refinement.zig").apply(a, &field, &request, &builder.p, &builder.n, &builder.ids, &builder.evaluations);
     if (builder.evaluations + builder.p.items.len * 7 * field.count > request.limits.max_field_evaluations) return error.WorkBudgetExceeded;
@@ -449,7 +453,7 @@ pub fn generate(a: std.mem.Allocator, request: Request) !s.Mesh {
         }
         n.* = s.unit(if (s.dot(gradient, gradient) > 1e-14) gradient else n.*);
     }
-    try s.validateClosed(a, request, builder.ids.items);
+    try s.validateClosed(a, request, builder.p.items.len, builder.ids.items);
     const vertex_colors = try a.alloc(colors.RGBA, builder.p.items.len);
     errdefer a.free(vertex_colors);
     for (builder.p.items, vertex_colors, 0..) |p, *tint, i| {

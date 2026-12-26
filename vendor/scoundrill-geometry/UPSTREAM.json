@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/LynnColeArt/scoundrill-geometry.git",
-  "commit": "c4014407850e8a63a3a0a1bbe1b1f302109b8772",
+  "commit": "9536899917a368ce0ac23d379640565a4f5e10d9",
   "files": {
     "LICENSE": "97b28f48a124012b50eb8477e00fadeefba128f9fa8056763e86250c1ea12129",
     "src/animation.zig": "367a45ab9f34175c12f4a132b0025f48104d328e578703744f288928b733f66b",
@@ -13,7 +13,7 @@
     "src/deform.zig": "5c6629e2359a9fb5c53c8e04e77dab161c8c55a9684fb36183d4a1f2917c82e6",
     "src/diagnostics.zig": "abecaa966c7e3b84bb93c6c50d4121d2ae25b8a294017c1d85911b9e277a6381",
     "src/eval.zig": "75a9727df90ebe09d7a4e4ba38f9cfc423cae29e7ea77f6f521f43a1f9a3f0eb",
-    "src/gltf.zig": "433c83f5ada1ae091772b972611682a6dfb6f89e1cea5e588d42d76e5c02e404",
+    "src/gltf.zig": "b486cfd00824c8b50872c109511dc27286d82db5d8079727e74cdde04fd4fe01",
     "src/main.zig": "215e1821b99405d64625e23697f4903bb9fb087307fb92f6a7ce7fd4886ffb17",
     "src/math.zig": "ba02c5c5bfd3951bae29aa7e93dd72466718fc8f563f21680b1ba03e0914d417",
     "src/mesh_edit.zig": "d7c91fc7941efaca456b36b2ab04c078dcb55fc18025c22724be9fdb7cf34f59",

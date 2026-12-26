@@ -57,47 +57,52 @@ pub fn auto(a: std.mem.Allocator, mesh: *const surface.Mesh, rig: *const rigmod.
             }
         }
     }
-    // Index vertices by connected object once. A bone in one copy never
-    // contributes to any of the other copies in a large scene.
+    // Index segments by object instead of linking every mesh vertex. Build
+    // chains backwards so equal weights still favor the earlier bone.
+    const Segment = struct {
+        next: usize,
+        start: surface.V,
+        extent: surface.V,
+        length_sq: f32,
+        reach_sq: f32,
+    };
     const heads = try a.alloc(usize, doc.point_count);
     defer a.free(heads);
-    @memset(heads, positions.len);
-    const next = try a.alloc(usize, positions.len);
-    defer a.free(next);
-    for (vertex_roots, 0..) |layer, i| {
-        const root = doc.index(layer).?;
-        next[i] = heads[root];
-        heads[root] = i;
-    }
-    const radii = try a.alloc(f32, rig.boneCount());
-    defer a.free(radii);
-    for (rig.bones, 0..) |bone, k| {
+    const segments = try a.alloc(Segment, rig.bones.len);
+    defer a.free(segments);
+    @memset(heads, segments.len);
+    var index = rig.bones.len;
+    while (index != 0) {
+        index -= 1;
+        const bone = rig.bones[index];
         if (bone.edge == null) continue;
         const from = doc.index(bone.from).?;
         const to = doc.index(bone.to).?;
-        radii[k] = reach_factor * @max(doc.points[from].radius, doc.points[to].radius);
-    }
-    const best = try a.alloc([max_influences]Slot, positions.len);
-    defer a.free(best);
-    for (positions, 0..) |vertex, i| {
-        _ = vertex;
-        best[i] = @splat(.{});
-    }
-    for (rig.bones, 0..) |bone, k| {
-        if (bone.edge == null) continue;
-        const start = bone.from_pos;
-        const extent = [3]f32{
-            bone.to_pos[0] - start[0],
-            bone.to_pos[1] - start[1],
-            bone.to_pos[2] - start[2],
-        };
-        const length_sq = extent[0] * extent[0] + extent[1] * extent[1] + extent[2] * extent[2];
-        const reach = radii[k];
+        const reach = reach_factor * @max(doc.points[from].radius, doc.points[to].radius);
         if (reach <= 0) continue;
-        const reach_sq = reach * reach;
-        var vi = heads[doc.index(bone.layer).?];
-        while (vi < positions.len) : (vi = next[vi]) {
-            const point = positions[vi];
+        const extent = surface.sub(bone.to_pos, bone.from_pos);
+        const root = doc.index(bone.layer).?;
+        segments[index] = .{
+            .next = heads[root],
+            .start = bone.from_pos,
+            .extent = extent,
+            .length_sq = surface.dot(extent, extent),
+            .reach_sq = reach * reach,
+        };
+        heads[root] = index;
+    }
+    var out: std.ArrayList(g.Influence) = .empty;
+    errdefer out.deinit(a);
+    for (positions, vertex_roots, 0..) |point, layer, vi| {
+        const root = doc.index(layer).?;
+        var row: [max_influences]Slot = @splat(.{});
+        var k = heads[root];
+        while (k < segments.len) : (k = segments[k].next) {
+            const segment = segments[k];
+            const start = segment.start;
+            const extent = segment.extent;
+            const length_sq = segment.length_sq;
+            const reach_sq = segment.reach_sq;
             const offset = [3]f32{ point[0] - start[0], point[1] - start[1], point[2] - start[2] };
             var t: f32 = if (length_sq > 0)
                 (offset[0] * extent[0] + offset[1] * extent[1] + offset[2] * extent[2]) / length_sq
@@ -117,16 +122,12 @@ pub fn auto(a: std.mem.Allocator, mesh: *const surface.Mesh, rig: *const rigmod.
             if (x <= 0) continue;
             const weight = x * x;
             if (weight <= 1e-6) continue;
-            keepSlot(&best[vi], weight, @intCast(k));
+            keepSlot(&row, weight, @intCast(k));
         }
-    }
-    var out: std.ArrayList(g.Influence) = .empty;
-    errdefer out.deinit(a);
-    for (best, 0..) |row, vi| {
         var sum: f32 = 0;
         for (row) |slot| sum += slot.weight;
         if (sum <= 1e-6) {
-            if (rig.motion_joints[doc.index(vertex_roots[vi]).?]) |group| {
+            if (rig.motion_joints[root]) |group| {
                 try out.append(a, .{ .vertex = @intCast(vi), .group = group, .weight = 1 });
             }
             continue;

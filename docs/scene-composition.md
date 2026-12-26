@@ -20,6 +20,16 @@ Static projects go straight into the scene. One undo removes the import.
 Surface settings apply to the whole document. Importing a fused project into
 an ordinary one switches the scene to fused surfaces. Large ordinary scenes
 can use fewer polygons to stay inside the triangle budget, including on export.
+The generator counts the intermediate rings and spline grids first. Once the
+joint boundaries are known, it can reserve the remaining vertices and triangles
+or retry at lower detail before filling the branches. Retries leave the saved
+quality settings and spline resolution unchanged.
+
+Ordinary and fused shells must have exactly one reverse edge for every
+directed triangle edge. Validation stores sorted outgoing neighbors and
+compares each row with its incoming edges. For V vertices and C triangle
+corners, nonempty shells require 4 × (C + 2V + 1) bytes of array storage.
+Open spline grids are appended after this check.
 
 ## MCP
 
