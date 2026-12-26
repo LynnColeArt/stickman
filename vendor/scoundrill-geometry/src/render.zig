@@ -29,7 +29,7 @@ pub const Buffers = struct {
     }
 };
 pub const Tangent = struct { valid: bool, tangent: [4]f32 };
-fn normalized(value: [3]f64) [3]f64 {
+pub fn normalized(value: [3]f64) [3]f64 {
     var length: f64 = 0;
     for (value) |x| length += x * x;
     if (length == 0) return .{ 0, 0, 0 };
@@ -155,6 +155,7 @@ pub fn build(backing: A, mesh: g.Mesh, options: Options) !Buffers {
     var tangent_u: std.ArrayList([3]f64) = .empty;
     var tangent_v: std.ArrayList([3]f64) = .empty;
     var draws: std.ArrayList(Draw) = .empty;
+    var key: std.ArrayList(u8) = .empty;
     var lookup = std.StringHashMap(u32).init(a);
     for (faces.items, derivatives, 0..) |face, frame, triangle| {
         const tri = corners.items[triangle * 3 ..][0..3];
@@ -182,7 +183,7 @@ pub fn build(backing: A, mesh: g.Mesh, options: Options) !Buffers {
             const unit = normalized(.{ normal[0], normal[1], normal[2] });
             for (0..3) |axis| normal[axis] = @floatCast(unit[axis]);
             const paint = if (color) |layer| layer.data.color4[g.attributes.sourceIndex(layer, source, corner, face)] else g.attributes.Color{ 1, 1, 1, 1 };
-            var key: std.ArrayList(u8) = .empty;
+            key.clearRetainingCapacity();
             try appendU32(a, &key, source);
             try appendValue(a, &key, normal);
             try appendValue(a, &key, source_uvs[corner]);
@@ -196,6 +197,7 @@ pub fn build(backing: A, mesh: g.Mesh, options: Options) !Buffers {
             }
             const entry = try lookup.getOrPut(key.items);
             if (!entry.found_existing) {
+                entry.key_ptr.* = try a.dupe(u8, key.items);
                 entry.value_ptr.* = std.math.cast(u32, vertices.items.len) orelse return error.MeshTooLarge;
                 try vertices.append(a, .{ .position = mesh.positions[source], .normal = normal, .uv = source_uvs[corner], .tangent = .{ 0, 0, 0, 0 }, .color = paint, .flags = (if (uv_valid[corner]) has_uv else @as(u32, 0)) | (if (!std.meta.eql(normal, g.Vec3{ 0, 0, 0 })) has_normal else @as(u32, 0)) | (if (color != null) has_color else @as(u32, 0)) });
                 try vertex_sources.append(a, source);
@@ -304,4 +306,24 @@ fn allocationExercise(a: A) !void {
 }
 test "render allocation failures release interleaved buffers remapped layers and source maps" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationExercise, .{});
+}
+
+test "indexed point triangles preserve general seam order and source maps" {
+    const a = std.testing.allocator;
+    var mesh = fixture;
+    mesh.corner_uvs = &.{};
+    mesh.uv_coordinates = &.{};
+    mesh.corner_vertices = &.{ 2, 0, 1, 2, 3, 0 };
+    mesh.normal_coordinates = &.{ .{ 0, 0, 2 }, .{ 0, 0, 2 }, .{ 0, 0, 2 }, .{ 0, 0, 2 } };
+    mesh.corner_normals = &.{ 2, 0, 1, 2, 3, 0 };
+    mesh.attributes = &.{.{ .name = "paint", .domain = .point, .data = .{ .color4 = &.{ .{ 1, 0, 0, 1 }, .{ 0, 1, 0, 1 }, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 } } } }};
+    mesh.weights = &.{ .{ .vertex = 0, .group = 0, .weight = 1 }, .{ .vertex = 1, .group = 0, .weight = 1 }, .{ .vertex = 2, .group = 0, .weight = 1 }, .{ .vertex = 3, .group = 0, .weight = 1 } };
+    const asset = g.gltf.Asset{ .mesh = mesh, .color_attribute = "paint", .skeleton = .{ .parents = &.{null}, .rest_local = &.{g.math.identity} } };
+    const indexed = try g.gltf.encodeGlb(a, asset);
+    defer a.free(indexed);
+    var expanded = asset;
+    expanded.mesh.corner_normals = &.{ 0, 0, 0, 0, 0, 0 };
+    const general = try g.gltf.encodeGlb(a, expanded);
+    defer a.free(general);
+    try std.testing.expectEqualSlices(u8, general, indexed);
 }

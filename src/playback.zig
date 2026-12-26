@@ -85,11 +85,11 @@ pub const Pose = struct {
 };
 
 /// Write the keyed regions in regular mesh order. Playback supplies already
-/// interpolated nets. Export samples the document at each clip breakpoint.
+/// interpolated nets. Export supplies only the suffix covering keyed patches.
 pub fn sampleSurfaces(doc: *const d.Document, mesh: *const s.Mesh, time: ?f64, positions: []Vec3, normals: []Vec3) !void {
     for (doc.patches, 0..) |patch, i| {
         if (patch.keys == null) continue;
-        const base = mesh.sources[doc.point_count + doc.edge_count + i].first_vertex;
+        const base = mesh.sources[doc.point_count + doc.edge_count + i].first_vertex - (mesh.positions.len - positions.len);
         const origin = doc.points[doc.index(patch.point).?].position;
         var grid = try patch.grid();
         var buf: [4096]Vec3 = undefined;

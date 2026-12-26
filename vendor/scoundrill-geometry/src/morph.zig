@@ -3,7 +3,14 @@ const std = @import("std");
 const g = @import("root.zig");
 const m = @import("math.zig");
 const Allocator = std.mem.Allocator;
-pub const Layer = struct { deltas: []const g.Vec3, weight: f64 };
+/// Optional contiguous support in the point domain. Omitted deltas are zero.
+/// Without a start index the caller must still supply a full dense layer.
+pub const Layer = struct { deltas: []const g.Vec3, weight: f64, first_vertex: ?usize = null };
+pub fn validateRange(n: usize, start: ?usize, len: usize) !void {
+    if (start) |first| {
+        if (first > n or len > n - first) return error.InvalidShapeSize;
+    } else if (len != n) return error.InvalidShapeSize;
+}
 pub const AbsoluteKey = struct { time: f64, positions: []const g.Vec3 };
 pub const Correspondence = struct { vertices: [3]u32, weights: [3]f32 };
 
@@ -57,7 +64,7 @@ fn validatePositions(positions: []const g.Vec3) !void {
 pub fn compose(a: Allocator, base: []const g.Vec3, layers: []const Layer) ![]g.Vec3 {
     try validatePositions(base);
     for (layers) |layer| {
-        if (layer.deltas.len != base.len) return error.InvalidShapeSize;
+        try validateRange(base.len, layer.first_vertex, layer.deltas.len);
         if (!std.math.isFinite(layer.weight)) return error.InvalidShapeWeight;
         try validatePositions(layer.deltas);
     }
@@ -65,7 +72,10 @@ pub fn compose(a: Allocator, base: []const g.Vec3, layers: []const Layer) ![]g.V
     errdefer a.free(out);
     for (out, base, 0..) |*p, source, i| for (0..3) |axis| {
         var value: f64 = source[axis];
-        for (layers) |layer| value += @as(f64, layer.deltas[i][axis]) * layer.weight;
+        for (layers) |layer| {
+            const first = layer.first_vertex orelse 0;
+            if (i >= first and i - first < layer.deltas.len) value += @as(f64, layer.deltas[i - first][axis]) * layer.weight;
+        }
         p[axis] = try m.checkedFloat(value);
     };
     return out;

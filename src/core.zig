@@ -80,11 +80,6 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
     const offsets = try a.alloc(u32, mesh.indices.len / 3 + 1);
     defer a.free(offsets);
     for (offsets, 0..) |*offset, i| offset.* = @intCast(i * 3);
-    const normal_ids = try a.alloc(?u32, mesh.indices.len);
-    defer a.free(normal_ids);
-    for (mesh.indices, normal_ids) |id, *n| n.* = id;
-    const weights = try rig_weights.auto(a, &mesh, &derived, &doc);
-    defer a.free(weights);
     const names = try a.alloc([]const u8, derived.boneCount());
     defer a.free(names);
     const name_buffers = try a.alloc([80]u8, derived.boneCount());
@@ -100,30 +95,20 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
     // roots as its root joint has outgoing branches. The export adds one
     // virtual root at that point; its rotations never animate, so rigid
     // leftovers attached to it stay exactly where the generator put them.
-    const covered = try a.alloc(bool, mesh.positions.len);
-    defer a.free(covered);
-    @memset(covered, false);
-    for (weights) |influence| covered[influence.vertex] = true;
-    // An unweighted vertex gains one root influence; the upper bound on the
-    // exported influence list is existing influences plus one per vertex.
     var exported_group_names: []const []const u8 = &.{};
-    const export_weights = try a.alloc(geometry.Influence, weights.len + mesh.positions.len);
+    const export_weights = if (derived.boneCount() != 0) try exportWeights(a, &mesh, &derived, &doc) else &.{};
     defer a.free(export_weights);
-    var used: usize = weights.len;
-    @memcpy(export_weights[0..weights.len], weights);
-    for (export_weights[0..weights.len]) |*influence| influence.group += 1; // shift past the virtual root
-    for (covered, 0..) |yes, i| if (!yes) {
-        export_weights[used] = .{ .vertex = @intCast(i), .group = 0, .weight = 1 };
-        used += 1;
-    };
 
     var animation_memory = std.heap.ArenaAllocator.init(a);
     defer animation_memory.deinit();
     const animations_allocator = animation_memory.allocator();
     const surface_frames = try surfaceFrames(animations_allocator, &doc, range);
-    // The interchange API accepts dense source arrays even for sparse GLB
-    // accessors. Bound their working set before starting a long bake.
-    if (surface_frames.len > 4096 or surface_frames.len > (512 * 1024 * 1024) / (2 * @sizeOf(surface.V) * @max(1, mesh.positions.len))) return error.SurfaceExportTooLarge;
+    // Regular meshes append patches in document order. Only retain the suffix
+    // beginning with the first animated patch across the exported clip.
+    const surface_start = for (doc.patches, 0..) |patch, i| {
+        if (patch.keys != null) break mesh.sources[doc.point_count + doc.edge_count + i].first_vertex;
+    } else mesh.positions.len;
+    if (surface_frames.len > 4096 or surface_frames.len > (512 * 1024 * 1024) / (2 * @sizeOf(surface.V) * @max(1, mesh.positions.len - surface_start))) return error.SurfaceExportTooLarge;
     const shapes = try animations_allocator.alloc(geometry.gltf.Shape, doc.anim.shape_count + surface_frames.len);
     const shape_weights = try animations_allocator.alloc(f32, shapes.len);
     var baked: usize = 0;
@@ -137,7 +122,7 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
     const fps: f64 = @floatFromInt(@max(1, doc.anim.data.clock.fps));
     for (surface_frames, 0..) |frame, i| {
         const slot = doc.anim.shape_count + i;
-        shapes[slot] = try surfaceShape(animations_allocator, &doc, &mesh, frame);
+        shapes[slot] = try surfaceShape(animations_allocator, &doc, &mesh, surface_start, frame);
         shape_weights[slot] = if (i == 0) 1 else 0;
         // Piecewise linear hat functions need at most three samples per
         // slot. Scoundrill merges their times with existing shape tracks.
@@ -236,24 +221,46 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
         skeleton = .{ .parents = skeleton_parents, .rest_local = skeleton_rest, .root = 0, .name = "figure", .inverse_bind = null };
         exported_group_names = group_names;
     }
-    return geometry.gltf.encodeGlb(a, .{
+    return geometry.gltf.encodeIndexedGlb(a, .{
         .name = "Stick Man",
         .color_attribute = "object-color",
         .mesh = .{
             .positions = mesh.positions,
             .normal_coordinates = mesh.normals,
-            .corner_normals = normal_ids,
             .face_offsets = offsets,
             .corner_vertices = mesh.indices,
             .attributes = &.{.{ .name = "object-color", .domain = .point, .data = .{ .color4 = mesh.colors } }},
             .group_names = exported_group_names,
-            .weights = if (derived.boneCount() != 0) export_weights[0..used] else &.{},
+            .weights = export_weights,
         },
         .shapes = shapes,
         .shape_weights = shape_weights,
         .skeleton = if (derived.boneCount() != 0) skeleton else null,
         .animations = if (channel_count != 0) &clip else &.{},
     });
+}
+
+fn exportWeights(a: std.mem.Allocator, mesh: *const surface.Mesh, derived: *const rig.Rig, doc: *const document.Document) ![]geometry.Influence {
+    var weights = try rig_weights.auto(a, mesh, derived, doc);
+    errdefer a.free(weights);
+    const covered = try a.alloc(bool, mesh.positions.len);
+    defer a.free(covered);
+    @memset(covered, false);
+    for (weights) |*influence| {
+        covered[influence.vertex] = true;
+        influence.group += 1;
+    }
+    const old = weights.len;
+    const missing = std.mem.countScalar(bool, covered, false);
+    if (missing != 0) {
+        weights = try a.realloc(weights, old + missing);
+        var cursor = old;
+        for (covered, 0..) |yes, i| if (!yes) {
+            weights[cursor] = .{ .vertex = @intCast(i), .group = 0, .weight = 1 };
+            cursor += 1;
+        };
+    }
+    return weights;
 }
 
 fn movingPatch(doc: *const document.Document, id: u32) ?document.patches_api.Patch {
@@ -283,13 +290,13 @@ fn surfaceFrames(a: std.mem.Allocator, doc: *const document.Document, range: ani
     }
     return times.items[0..n];
 }
-fn surfaceShape(a: std.mem.Allocator, doc: *const document.Document, mesh: *const surface.Mesh, frame: u32) !geometry.gltf.Shape {
-    const xyz = try a.dupe(surface.V, mesh.positions);
-    const normals = try a.dupe(surface.V, mesh.normals);
+fn surfaceShape(a: std.mem.Allocator, doc: *const document.Document, mesh: *const surface.Mesh, first: usize, frame: u32) !geometry.gltf.Shape {
+    const xyz = try a.dupe(surface.V, mesh.positions[first..]);
+    const normals = try a.dupe(surface.V, mesh.normals[first..]);
     try playback.sampleSurfaces(doc, mesh, @floatFromInt(frame), xyz, normals);
-    for (xyz, mesh.positions) |*v, base| v.* = surface.sub(v.*, base);
-    for (normals, mesh.normals) |*v, base| v.* = surface.sub(v.*, base);
-    return .{ .name = try std.fmt.allocPrint(a, "Surface frame {d}", .{frame}), .deltas = xyz, .normal_deltas = normals };
+    for (xyz, mesh.positions[first..]) |*v, base| v.* = surface.sub(v.*, base);
+    for (normals, mesh.normals[first..]) |*v, base| v.* = surface.sub(v.*, base);
+    return .{ .first_vertex = first, .name = try std.fmt.allocPrint(a, "Surface frame {d}", .{frame}), .deltas = xyz, .normal_deltas = normals };
 }
 
 fn shapeName(doc: *const document.Document, index: usize) []const u8 {
@@ -317,10 +324,7 @@ fn exportStatic(a: std.mem.Allocator, mesh: surface.Mesh) ![]u8 {
     const offsets = try a.alloc(u32, mesh.indices.len / 3 + 1);
     defer a.free(offsets);
     for (offsets, 0..) |*offset, i| offset.* = @intCast(i * 3);
-    const normal_ids = try a.alloc(?u32, mesh.indices.len);
-    defer a.free(normal_ids);
-    for (mesh.indices, normal_ids) |id, *n| n.* = id;
-    return geometry.gltf.encodeGlb(a, .{ .name = "Stick Man", .color_attribute = "object-color", .mesh = .{ .positions = mesh.positions, .normal_coordinates = mesh.normals, .corner_normals = normal_ids, .face_offsets = offsets, .corner_vertices = mesh.indices, .attributes = &.{.{ .name = "object-color", .domain = .point, .data = .{ .color4 = mesh.colors } }} } });
+    return geometry.gltf.encodeIndexedGlb(a, .{ .name = "Stick Man", .color_attribute = "object-color", .mesh = .{ .positions = mesh.positions, .normal_coordinates = mesh.normals, .face_offsets = offsets, .corner_vertices = mesh.indices, .attributes = &.{.{ .name = "object-color", .domain = .point, .data = .{ .color4 = mesh.colors } }} } });
 }
 
 pub fn exportGlb(a: std.mem.Allocator, doc: document.Document) ![]u8 {

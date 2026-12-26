@@ -132,6 +132,7 @@ pub fn timeout(args: Value) !i64 {
 }
 
 pub const Context = struct {
+    export_allocator: Allocator,
     a: Allocator,
     io: std.Io,
     root: []const u8,
@@ -437,10 +438,11 @@ pub const Context = struct {
         if (overwrite and destination == null) return error.InvalidArgument;
         const source = try ctx.snapshot(name);
         try ctx.checkRevision(args, source.revision);
-        var doc = try Document.decode(ctx.a, source.bytes);
+        var doc = try Document.decode(if (png) ctx.a else ctx.export_allocator, source.bytes);
         defer doc.deinit();
         if (!png) {
-            const bytes = try core.exportGlb(ctx.a, doc);
+            const bytes = try core.exportGlb(ctx.export_allocator, doc);
+            defer ctx.export_allocator.free(bytes);
             try ctx.publish(destination.?, bytes, overwrite, .default_file);
             return .{ .json = try json(ctx.a, .{ .path = output }) };
         }

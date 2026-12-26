@@ -109,5 +109,5 @@ lattices. Scenes without patches still use v6/v7.
 
 For large scenes, reduce tessellation or shorten the range if export
 reports `SurfaceExportTooLarge`. Limits are 4,096 surface targets,
-512 MiB of dense source deltas and one million additional attachment
+512 MiB of surface deltas starting at the first animated patch and one million additional attachment
 sampling intervals. The codec and mesh also require working memory.
