@@ -319,6 +319,7 @@ test {
     _ = remap;
     _ = mesh_edit;
     std.testing.refAllDecls(uv_ops);
+    std.testing.refAllDecls(patch);
     std.testing.refAllDecls(attributes);
     std.testing.refAllDecls(render);
     std.testing.refAllDecls(brush);

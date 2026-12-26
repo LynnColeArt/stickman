@@ -122,9 +122,7 @@ fn writeAnimDemos(a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     }
 }
 fn exportFile(a: std.mem.Allocator, io: std.Io, doc: core.document.Document, path: []const u8) !void {
-    const bytes = try core.exportGlb(a, doc);
-    defer a.free(bytes);
-    try ui.atomicWrite(a, io, path, bytes);
+    try core.exportGlbFile(a, io, doc, path, true);
 }
 
 test {

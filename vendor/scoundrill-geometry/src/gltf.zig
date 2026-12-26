@@ -62,29 +62,28 @@ fn set(a: A, o: *V, key: []const u8, x: anytype) !void {
 fn append(a: A, o: *V, x: anytype) !void {
     try o.array.append(try value(a, x));
 }
-fn u32bytes(list: *std.ArrayList(u8), a: A, x: u32) !void {
-    var bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, &bytes, x, .little);
-    try list.appendSlice(a, &bytes);
-}
 const Writer = struct {
     a: A,
-    bin_allocator: A,
-    bytes: std.ArrayList(u8) = .empty,
+    sink: ?*std.Io.Writer,
+    len: usize = 0,
     views: V,
     accessors: V,
-    fn init(a: A, bin_allocator: A) Writer {
-        return .{ .a = a, .bin_allocator = bin_allocator, .views = array(a), .accessors = array(a) };
+    fn init(a: A, sink: ?*std.Io.Writer) Writer {
+        return .{ .a = a, .sink = sink, .views = array(a), .accessors = array(a) };
+    }
+    fn word(self: *Writer, x: u32) !void {
+        if (self.sink) |sink| try sink.writeInt(u32, x, .little);
+        self.len += 4;
     }
     fn floats(self: *Writer, flat: []const f32, components: usize, kind: []const u8, bounds: bool) !usize {
         return self.floatAccessor(flat, components, kind, bounds, if (std.mem.eql(u8, kind, "MAT4")) null else 34962);
     }
     fn floatAccessor(self: *Writer, flat: []const f32, components: usize, kind: []const u8, bounds: bool, target: ?u32) !usize {
         if (flat.len == 0 or flat.len % components != 0) return error.InvalidGltfAccessor;
-        const offset = self.bytes.items.len;
+        const offset = self.len;
         for (flat) |x| {
             if (!std.math.isFinite(x)) return error.NonFiniteGltf;
-            try u32bytes(&self.bytes, self.bin_allocator, @bitCast(x));
+            try self.word(@bitCast(x));
         }
         return self.finish(offset, flat.len * 4, flat.len / components, 5126, kind, if (bounds) flat else null, components, target);
     }
@@ -103,20 +102,20 @@ const Writer = struct {
             }
         }
         if (rows.len < 64 or count * 4 >= rows.len * 3) return self.floats(try flatten(self.a, rows), 3, "VEC3", bounds);
-        const offset = self.bytes.items.len;
+        const offset = self.len;
         for (rows, 0..) |v, i| if (!std.meta.eql(v, zero)) {
-            try u32bytes(&self.bytes, self.bin_allocator, @intCast(i));
+            try self.word(@intCast(i));
         };
         // Even a completely stationary target needs a positive sparse count.
-        if (count == 0) try u32bytes(&self.bytes, self.bin_allocator, 0);
-        const start = self.bytes.items.len;
+        if (count == 0) try self.word(0);
+        const start = self.len;
         for (rows) |v| if (!std.meta.eql(v, zero)) {
-            for (v) |x| try u32bytes(&self.bytes, self.bin_allocator, @bitCast(x));
+            for (v) |x| try self.word(@bitCast(x));
         };
-        if (count == 0) try self.bytes.appendNTimes(self.bin_allocator, 0, 12);
+        if (count == 0) for (0..3) |_| try self.word(0);
         const index = self.views.array.items.len;
         try append(self.a, &self.views, .{ .buffer = 0, .byteOffset = offset, .byteLength = start - offset });
-        try append(self.a, &self.views, .{ .buffer = 0, .byteOffset = start, .byteLength = self.bytes.items.len - start });
+        try append(self.a, &self.views, .{ .buffer = 0, .byteOffset = start, .byteLength = self.len - start });
         var accessor = object(self.a);
         try set(self.a, &accessor, "type", "VEC3");
         try set(self.a, &accessor, "componentType", 5126);
@@ -130,16 +129,15 @@ const Writer = struct {
         return self.accessors.array.items.len - 1;
     }
     fn indices(self: *Writer, ids: []const u32) !usize {
-        const offset = self.bytes.items.len;
-        for (ids) |id| try u32bytes(&self.bytes, self.bin_allocator, id);
+        const offset = self.len;
+        for (ids) |id| try self.word(id);
         return self.finish(offset, ids.len * 4, ids.len, 5125, "SCALAR", null, 1, 34963);
     }
     fn joints(self: *Writer, ids: []const [4]u16) !usize {
-        const offset = self.bytes.items.len;
+        const offset = self.len;
         for (ids) |row| for (row) |id| {
-            var bytes: [2]u8 = undefined;
-            std.mem.writeInt(u16, &bytes, id, .little);
-            try self.bytes.appendSlice(self.bin_allocator, &bytes);
+            if (self.sink) |sink| try sink.writeInt(u16, id, .little);
+            self.len += 2;
         };
         return self.finish(offset, ids.len * 8, ids.len, 5123, "VEC4", null, 4, 34962);
     }
@@ -374,7 +372,16 @@ fn encodeAnimations(writer: *Writer, asset: Asset) !V {
 }
 
 pub fn encode(backing: A, asset: Asset) ![]u8 {
-    return encodeAsset(backing, asset, false, false);
+    var bin = std.Io.Writer.Allocating.init(backing);
+    defer bin.deinit();
+    var json = std.Io.Writer.Allocating.init(backing);
+    defer json.deinit();
+    _ = encodeAsset(backing, asset, false, .text, &json.writer, &bin) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
+    if (json.written().len > 128 * 1024 * 1024) return error.GltfTooLarge;
+    return json.toOwnedSlice();
 }
 
 fn gatherDeltas(rows: []g.Vec3, sources: []const u32, first: usize, deltas: []const g.Vec3) void {
@@ -462,24 +469,27 @@ fn FaceColumn(comptime T: type) type {
     };
 }
 
-fn encodeAsset(backing: A, asset: Asset, comptime binary: bool, implicit: bool) ![]u8 {
+// GLB orders the JSON before the data it describes. Plan the accessors
+// without storing BIN, then replay the same packing order into the sink.
+const Pass = enum { text, header, payload };
+fn encodeAsset(backing: A, asset: Asset, implicit: bool, comptime pass: Pass, out: *std.Io.Writer, buffer: ?*std.Io.Writer.Allocating) !usize {
     if (asset.schema_version != 1) return error.UnsupportedSchema;
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
     const a = arena.allocator();
     // Retire the render buffers and attribute packing scratch before writing
-    // the JSON and final GLB. Growing the binary stream must free old buffers.
+    // the JSON metadata.
     var scratch = std.heap.ArenaAllocator.init(backing);
     defer scratch.deinit();
     const temp = scratch.allocator();
     const rendered = try Layout.init(a, temp, asset, implicit);
     if (rendered.indices.len == 0) return error.EmptyGltfMesh;
-    var writer = Writer.init(a, backing);
-    defer writer.bytes.deinit(backing);
+    var writer = Writer.init(a, switch (pass) {
+        .text => &buffer.?.writer,
+        .header => null,
+        .payload => out,
+    });
     const n = rendered.vertex_sources.len;
-    // Reserve the binary stream once for the standard vertex and index data.
-    const stride: usize = 24 + @as(usize, if (asset.color_attribute != null) 16 else 0) + @as(usize, if (asset.skeleton != null) 24 else 0);
-    try writer.bytes.ensureTotalCapacityPrecise(backing, n * stride + rendered.indices.len * 4);
     const positions = try temp.alloc(g.Vec3, n);
     const normals = try temp.alloc(g.Vec3, n);
     var attributes = object(a);
@@ -676,6 +686,7 @@ fn encodeAsset(backing: A, asset: Asset, comptime binary: bool, implicit: bool) 
         if (asset.shapes.len != 0) try primitive.object.put(a, "targets", targets);
         try primitives.array.append(primitive);
     }
+    if (pass == .payload) return writer.len;
     const triangle_count = rendered.indices.len / 3;
     const faces = try a.dupe(u32, rendered.triangle_faces);
     const meta = .{
@@ -706,11 +717,11 @@ fn encodeAsset(backing: A, asset: Asset, comptime binary: bool, implicit: bool) 
     try scene.object.put(a, "nodes", scene_nodes);
     var scenes = array(a);
     try scenes.array.append(scene);
-    const uri: ?[]const u8 = if (binary) null else blk: {
+    const uri: ?[]const u8 = if (pass != .text) null else blk: {
         const prefix = "data:application/octet-stream;base64,";
-        const data = try a.alloc(u8, prefix.len + std.base64.standard.Encoder.calcSize(writer.bytes.items.len));
+        const data = try a.alloc(u8, prefix.len + std.base64.standard.Encoder.calcSize(writer.len));
         @memcpy(data[0..prefix.len], prefix);
-        _ = std.base64.standard.Encoder.encode(data[prefix.len..], writer.bytes.items);
+        _ = std.base64.standard.Encoder.encode(data[prefix.len..], buffer.?.written());
         break :blk data;
     };
     const root = .{
@@ -721,24 +732,36 @@ fn encodeAsset(backing: A, asset: Asset, comptime binary: bool, implicit: bool) 
         .materials = if (materials.array.items.len != 0) materials else null,
         .scenes = scenes,
         .scene = 0,
-        .buffers = .{.{ .byteLength = writer.bytes.items.len, .uri = uri }},
+        .buffers = .{.{ .byteLength = writer.len, .uri = uri }},
         .bufferViews = writer.views,
         .accessors = writer.accessors,
         .animations = if (animations.array.items.len != 0) animations else null,
     };
-    var json = std.Io.Writer.Allocating.init(backing);
-    defer json.deinit();
-    if (binary) {
-        try json.ensureUnusedCapacity(20);
-        json.writer.advance(20);
+    const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
+    if (pass == .text) {
+        try std.json.Stringify.value(root, options, out);
+        return writer.len;
     }
-    std.json.Stringify.value(root, .{ .emit_null_optional_fields = false }, &json.writer) catch return error.OutOfMemory;
-    _ = arena.reset(.free_all);
-    if (binary) return glbChunks(&json, writer.bytes.items);
-    const output = try json.toOwnedSlice();
-    errdefer backing.free(output);
-    if (output.len > 128 * 1024 * 1024) return error.GltfTooLarge;
-    return output;
+    var scratch_bytes: [8192]u8 = undefined;
+    var counter = std.Io.Writer.Discarding.init(&scratch_bytes);
+    try std.json.Stringify.value(root, options, &counter.writer);
+    const size = std.math.cast(usize, counter.fullCount()) orelse return error.GltfTooLarge;
+    const json_len = (try add(size, 3)) & ~@as(usize, 3);
+    // All accessors use 32-bit words or complete VEC4 sets of u16.
+    std.debug.assert(writer.len % 4 == 0);
+    const total = try add(28, try add(json_len, writer.len));
+    if (total > 128 * 1024 * 1024) return error.GltfTooLarge;
+    if (buffer) |dest| try dest.ensureTotalCapacityPrecise(total);
+    try out.writeAll("glTF");
+    try out.writeInt(u32, 2, .little);
+    try out.writeInt(u32, @intCast(total), .little);
+    try out.writeInt(u32, @intCast(json_len), .little);
+    try out.writeAll("JSON");
+    try std.json.Stringify.value(root, options, out);
+    try out.splatByteAll(' ', json_len - size);
+    try out.writeInt(u32, @intCast(writer.len), .little);
+    try out.writeAll("BIN\x00");
+    return writer.len;
 }
 fn add(x: usize, y: usize) !usize {
     return std.math.add(usize, x, y) catch error.InvalidGltfBounds;
@@ -1242,37 +1265,39 @@ fn decodeAnimations(reader: Reader, mesh_index: usize, shape_count: usize) ![]co
 
 /// Serialize the same profile as GLB2 with JSON/BIN chunks and four-byte padding.
 pub fn encodeGlb(a: A, asset: Asset) ![]u8 {
-    return encodeAsset(a, asset, true, false);
+    return ownedGlb(a, asset, false);
 }
 
 /// Single-index triangles with one normal per point and no UV or material seams.
 /// Normal indices are implicitly identical to corner_vertices.
 pub fn encodeIndexedGlb(a: A, asset: Asset) ![]u8 {
-    return encodeAsset(a, asset, true, true);
+    return ownedGlb(a, asset, true);
 }
 
-// Backfill the header and append BIN in the JSON allocation.
-fn glbChunks(json: *std.Io.Writer.Allocating, bin: []const u8) ![]u8 {
-    const end = json.written().len;
-    const json_len = (try add(end - 20, 3)) & ~@as(usize, 3);
-    const bin_len = (try add(bin.len, 3)) & ~@as(usize, 3);
-    const total = try add(28, try add(json_len, bin_len));
-    if (total > 128 * 1024 * 1024) return error.GltfTooLarge;
-    try json.ensureTotalCapacityPrecise(total);
-    const out = json.writer.buffer[0..total];
-    @memcpy(out[0..4], "glTF");
-    std.mem.writeInt(u32, out[4..8], 2, .little);
-    std.mem.writeInt(u32, out[8..12], @intCast(total), .little);
-    std.mem.writeInt(u32, out[12..16], @intCast(json_len), .little);
-    @memcpy(out[16..20], "JSON");
-    @memset(out[end .. 20 + json_len], ' ');
-    const offset = 20 + json_len;
-    std.mem.writeInt(u32, out[offset..][0..4], @intCast(bin_len), .little);
-    @memcpy(out[offset + 4 .. offset + 8], "BIN\x00");
-    @memcpy(out[offset + 8 ..][0..bin.len], bin);
-    @memset(out[offset + 8 + bin.len ..], 0);
-    json.writer.advance(total - end);
-    return json.toOwnedSlice();
+fn ownedGlb(a: A, asset: Asset, implicit: bool) ![]u8 {
+    var dest = std.Io.Writer.Allocating.init(a);
+    defer dest.deinit();
+    streamGlb(a, asset, implicit, &dest.writer, &dest) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
+    return dest.toOwnedSlice();
+}
+
+/// Forward-only GLB output. The caller flushes and discards partial output on error.
+pub fn writeGlb(a: A, asset: Asset, out: *std.Io.Writer) !void {
+    try streamGlb(a, asset, false, out, null);
+}
+
+/// Same input contract as encodeIndexedGlb, with caller-owned output.
+pub fn writeIndexedGlb(a: A, asset: Asset, out: *std.Io.Writer) !void {
+    try streamGlb(a, asset, true, out, null);
+}
+
+fn streamGlb(a: A, asset: Asset, implicit: bool, out: *std.Io.Writer, dest: ?*std.Io.Writer.Allocating) !void {
+    const expected = try encodeAsset(a, asset, implicit, .header, out, dest);
+    const actual = try encodeAsset(a, asset, implicit, .payload, out, null);
+    if (expected != actual) return error.InvalidGltfBounds;
 }
 
 const fixture = Asset{ .mesh = .{ .positions = &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 } }, .face_offsets = &.{ 0, 3 }, .corner_vertices = &.{ 0, 1, 2 }, .uv_coordinates = &.{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 } }, .corner_uvs = &.{ 0, 1, 2 }, .group_names = &.{"root"}, .weights = &.{ .{ .vertex = 0, .group = 0, .weight = 1 }, .{ .vertex = 1, .group = 0, .weight = 1 }, .{ .vertex = 2, .group = 0, .weight = 1 } }, .attributes = &.{.{ .name = "paint", .domain = .point, .data = .{ .color4 = &.{ .{ 1, 0, 0, 1 }, .{ 0, 1, 0, 1 }, .{ 0, 0, 1, 1 } } } }} }, .color_attribute = "paint", .skeleton = .{ .parents = &.{null}, .rest_local = &.{g.math.identity}, .root = 0, .name = "test-skin" }, .shapes = &.{.{ .name = "raise", .context = .{ .identity = "A", .pose = "bend" }, .revision = 3, .deltas = &.{ .{ 0, 0, 0.2 }, .{ 0, 0, 0.2 }, .{ 0, 0, 0.2 } } }} };
@@ -1534,10 +1559,30 @@ test "implicit normal indices require point normals and preserve explicit GLB ou
     asset.mesh.normal_coordinates = &.{ .{ 0, 0, 1 }, .{ 0, 0, 1 }, .{ 0, 0, 1 } };
     const compact = try encodeIndexedGlb(a, asset);
     defer a.free(compact);
+    const storage = try a.alloc(u8, compact.len);
+    defer a.free(storage);
+    var sink = std.Io.Writer.fixed(storage);
+    try writeIndexedGlb(a, asset, &sink);
+    try std.testing.expectEqualSlices(u8, compact, sink.buffered());
     asset.mesh.corner_normals = &.{ 0, 1, 2 };
     const explicit = try encodeGlb(a, asset);
     defer a.free(explicit);
     try std.testing.expectEqualSlices(u8, explicit, compact);
     try std.testing.expectError(error.InvalidNormalCount, encodeIndexedGlb(a, asset));
     try std.testing.expectError(error.UnsupportedGltfProfile, encodeIndexedGlb(a, fixture));
+}
+
+test "forward GLB propagates header and payload failures" {
+    const a = std.testing.allocator;
+    const bytes = try encodeGlb(a, fixture);
+    defer a.free(bytes);
+    const storage = try a.alloc(u8, bytes.len);
+    defer a.free(storage);
+    for ([_]usize{ 12, bytes.len - 1 }) |size| {
+        var short = std.Io.Writer.fixed(storage[0..size]);
+        try std.testing.expectError(error.WriteFailed, writeGlb(a, fixture, &short));
+    }
+    var sink = std.Io.Writer.fixed(storage);
+    try writeGlb(a, fixture, &sink);
+    try std.testing.expectEqualSlices(u8, bytes, sink.buffered());
 }

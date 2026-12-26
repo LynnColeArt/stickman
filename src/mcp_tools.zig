@@ -441,9 +441,7 @@ pub const Context = struct {
         var doc = try Document.decode(if (png) ctx.a else ctx.export_allocator, source.bytes);
         defer doc.deinit();
         if (!png) {
-            const bytes = try core.exportGlb(ctx.export_allocator, doc);
-            defer ctx.export_allocator.free(bytes);
-            try ctx.publish(destination.?, bytes, overwrite, .default_file);
+            try core.exportGlbFile(ctx.export_allocator, ctx.io, doc, destination.?, overwrite);
             return .{ .json = try json(ctx.a, .{ .path = output }) };
         }
         try ctx.doEdits(&doc, field(args, "operations"));

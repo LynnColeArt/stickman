@@ -1717,12 +1717,7 @@ fn exportClicked(_: ?*c.GtkWidget, _: ?*anyopaque) callconv(.c) void {
     finishDrag();
     const path = choose(true, true) orelse return;
     defer app.a.free(path);
-    const bytes = core.exportGlb(app.a, app.doc) catch |err| {
-        report(err);
-        return;
-    };
-    defer app.a.free(bytes);
-    atomicWrite(app.a, app.io, path, bytes) catch |err| {
+    core.exportGlbFile(app.a, app.io, app.doc, path, true) catch |err| {
         report(err);
         return;
     };
@@ -2623,11 +2618,9 @@ noinline fn smokeControls() !void {
     defer app.a.free(project);
     try saveAt(project);
     try loadAt(project);
-    const glb = try core.exportGlb(app.a, app.doc);
-    defer app.a.free(glb);
     const target = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "ui.glb" });
     defer app.a.free(target);
-    try atomicWrite(app.a, app.io, target, glb);
+    try core.exportGlbFile(app.a, app.io, app.doc, target, true);
     newClicked(null, null);
     if (app.doc.point_count != 0 or !equalSaved()) return error.FinalBlankSmokeFailed;
 }
@@ -3214,11 +3207,9 @@ noinline fn profileExportSmoke(project: []const u8) !void {
     app.selected = 1;
     refresh();
     resetCamera(null, null);
-    const glb = try core.exportGlb(app.a, app.doc);
-    defer app.a.free(glb);
     const target = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "carved.glb" });
     defer app.a.free(target);
-    try atomicWrite(app.a, app.io, target, glb);
+    try core.exportGlbFile(app.a, app.io, app.doc, target, true);
     try rebuild(); // A saved document may still have a pending preview when New is pressed.
     newClicked(null, null);
     try waitSurface();
@@ -3263,11 +3254,9 @@ fn colorSmoke() !void {
     refresh();
     resetCamera(null, null);
     try saveAt(project);
-    const glb = try core.exportGlb(app.a, app.doc);
-    defer app.a.free(glb);
     const path = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "colored.glb" });
     defer app.a.free(path);
-    try atomicWrite(app.a, app.io, path, glb);
+    try core.exportGlbFile(app.a, app.io, app.doc, path, true);
     status("Verified: independent object colors · undo/redo · save/reopen · colored GLB");
 }
 fn pointBlendSmoke() !void {
@@ -3298,11 +3287,9 @@ fn pointBlendSmoke() !void {
     undoClicked(null, null);
     try waitSurface();
     try saveAt(project);
-    const glb = try core.exportGlb(app.a, app.doc);
-    defer app.a.free(glb);
     const target = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "local-blend.glb" });
     defer app.a.free(target);
-    try atomicWrite(app.a, app.io, target, glb);
+    try core.exportGlbFile(app.a, app.io, app.doc, target, true);
     status("Verified: local hole blend · global unchanged · reset · history · project · GLB");
 }
 fn branchPickSmoke() !void {
@@ -3454,11 +3441,9 @@ fn branchBlendSmoke() !void {
     undoClicked(null, null);
     try waitSurface();
     try saveAt(project);
-    const glb = try core.exportGlb(app.a, app.doc);
-    defer app.a.free(glb);
     const target = try std.fs.path.join(app.a, &.{ app.smoke_dir.?, "branch-blend.glb" });
     defer app.a.free(target);
-    try atomicWrite(app.a, app.io, target, glb);
+    try core.exportGlbFile(app.a, app.io, app.doc, target, true);
     showTab(.branch);
     c.gtk_widget_grab_focus(app.area);
     // Finish the capture with the actual split command and its new point inspector.

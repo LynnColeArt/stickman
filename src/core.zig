@@ -68,12 +68,35 @@ fn bendChannelKeys(data: *const animation.Data, a: std.mem.Allocator, track: *co
 /// animation the document carries. Boneless, shapeless documents fall back
 /// to the static mesh profile.
 pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
+    return (try exportTo(a, doc, null)).?;
+}
+
+/// Keep partial GLBs private until every chunk has reached the file.
+pub fn exportGlbFile(a: std.mem.Allocator, io: std.Io, doc: document.Document, path: []const u8, overwrite: bool) !void {
+    var staged = try std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = overwrite, .permissions = .default_file });
+    defer staged.deinit(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var file = staged.file.writer(io, &buffer);
+    _ = exportTo(a, doc, &file.interface) catch |err| return file.err orelse err;
+    file.interface.flush() catch |err| return file.err orelse err;
+    if (overwrite) try staged.replace(io) else try staged.link(io);
+}
+
+fn emitGlb(a: std.mem.Allocator, out: ?*std.Io.Writer, asset: geometry.gltf.Asset) !?[]u8 {
+    if (out) |sink| {
+        try geometry.gltf.writeIndexedGlb(a, asset, sink);
+        return null;
+    }
+    return try geometry.gltf.encodeIndexedGlb(a, asset);
+}
+
+fn exportTo(a: std.mem.Allocator, doc: document.Document, destination: ?*std.Io.Writer) !?[]u8 {
     var mesh = try generation.generate(a, .{ .document = doc });
     defer mesh.deinit(a);
     var derived = try rig.derive(a, &doc);
     defer derived.deinit();
     if (derived.boneCount() == 0 and doc.anim.shape_count == 0 and !document.patches_api.animated(&doc)) {
-        return exportStatic(a, mesh);
+        return exportStatic(a, mesh, destination);
     }
     const range = doc.anim.data.exportRange();
     const root_position = doc.points[doc.index(derived.root_point).?].position;
@@ -221,7 +244,7 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
         skeleton = .{ .parents = skeleton_parents, .rest_local = skeleton_rest, .root = 0, .name = "figure", .inverse_bind = null };
         exported_group_names = group_names;
     }
-    return geometry.gltf.encodeIndexedGlb(a, .{
+    return emitGlb(a, destination, .{
         .name = "Stick Man",
         .color_attribute = "object-color",
         .mesh = .{
@@ -320,11 +343,11 @@ fn boneForTrack(skeleton: *const rig.Rig, edge: [2]u32) ?usize {
 }
 
 /// Static profile export with no skin information.
-fn exportStatic(a: std.mem.Allocator, mesh: surface.Mesh) ![]u8 {
+fn exportStatic(a: std.mem.Allocator, mesh: surface.Mesh, out: ?*std.Io.Writer) !?[]u8 {
     const offsets = try a.alloc(u32, mesh.indices.len / 3 + 1);
     defer a.free(offsets);
     for (offsets, 0..) |*offset, i| offset.* = @intCast(i * 3);
-    return geometry.gltf.encodeIndexedGlb(a, .{ .name = "Stick Man", .color_attribute = "object-color", .mesh = .{ .positions = mesh.positions, .normal_coordinates = mesh.normals, .face_offsets = offsets, .corner_vertices = mesh.indices, .attributes = &.{.{ .name = "object-color", .domain = .point, .data = .{ .color4 = mesh.colors } }} } });
+    return emitGlb(a, out, .{ .name = "Stick Man", .color_attribute = "object-color", .mesh = .{ .positions = mesh.positions, .normal_coordinates = mesh.normals, .face_offsets = offsets, .corner_vertices = mesh.indices, .attributes = &.{.{ .name = "object-color", .domain = .point, .data = .{ .color4 = mesh.colors } }} } });
 }
 
 pub fn exportGlb(a: std.mem.Allocator, doc: document.Document) ![]u8 {
@@ -661,4 +684,23 @@ test "ordinary morph weights and independent surfaces share one clipped timeline
         const h: f32 = if (p[0] < 5) 0 else if (p[0] < 15) 1 else 9.0 / 19.0;
         try std.testing.expectApproxEqAbs(h, delta[1], 1e-6);
     }
+}
+
+test "failed GLB generation preserves the destination and removes staging files" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "figure.glb", .data = "original" });
+    const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "figure.glb" });
+    defer a.free(path);
+    var doc = document.Document.figure();
+    defer doc.deinit();
+    try std.testing.expectError(error.OutOfMemory, exportGlbFile(std.testing.failing_allocator, io, doc, path, true));
+    const bytes = try tmp.dir.readFileAlloc(io, "figure.glb", a, .limited(16));
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("original", bytes);
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("figure.glb", (try entries.next(io)).?.name);
+    try std.testing.expect(try entries.next(io) == null);
 }

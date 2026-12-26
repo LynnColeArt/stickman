@@ -123,6 +123,11 @@ To package a source checkout on Apple silicon, install Zig **0.16.0**, `pkgconf`
 3. Drag the shaded body to move the whole connected figure. On a thin limb, **Shift-drag** any point or branch to pick up the whole figure. Add another isolated point to start a separate object.
 4. Choose **File → Save** to keep an editable, compressed `.stick` project. Use **Save As** with a `.stick.json` filename for plain JSON. Choose **File → Export GLB** to write the surface mesh with its vertex colors.
 
+GLB exports from the editor, CLI and MCP stream through a 64 KiB buffer
+to a temporary file in the destination directory. The final name appears
+only after the write succeeds. The mesh and animation data still occupy
+memory during export. The GLB profile limits each file to 128 MiB.
+
 ### Viewport controls
 
 | Gesture | Action |
