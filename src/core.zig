@@ -68,12 +68,11 @@ fn bendChannelKeys(data: *const animation.Data, a: std.mem.Allocator, track: *co
 /// animation the document carries. Boneless, shapeless documents fall back
 /// to the static mesh profile.
 pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
-    if (document.patches_api.animated(&doc)) return error.AnimatedSurfaceRequiresProject;
     var mesh = try generation.generate(a, .{ .document = doc });
     defer mesh.deinit(a);
     var derived = try rig.derive(a, &doc);
     defer derived.deinit();
-    if (derived.boneCount() == 0 and doc.anim.shape_count == 0) {
+    if (derived.boneCount() == 0 and doc.anim.shape_count == 0 and !document.patches_api.animated(&doc)) {
         return exportStatic(a, mesh);
     }
     const range = doc.anim.data.exportRange();
@@ -118,53 +117,52 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
         used += 1;
     };
 
-    const shapes = try a.alloc(geometry.gltf.Shape, doc.anim.shape_count);
-    defer a.free(shapes);
-    var shape_weights: []const f32 = &.{};
-    var static_weights: []f32 = &.{};
-    defer if (static_weights.len != 0) a.free(static_weights);
-    var baked_list: std.ArrayList([]surface.V) = .empty;
-    defer {
-        for (baked_list.items) |entry| a.free(entry);
-        baked_list.deinit(a);
-    }
-    if (doc.anim.shape_count != 0) {
-        static_weights = try a.alloc(f32, doc.anim.shape_count);
-        for (static_weights, 0..) |*weight, i| weight.* = defaultShapeWeight(&doc, i, range.first);
-        shape_weights = static_weights;
-        for (shapes, 0..) |*shape, i| {
-            const deltas = try playback.bakeShape(a, &doc, &mesh, i);
-            baked_list.append(a, deltas) catch |err| {
-                a.free(deltas);
-                return err;
-            };
-            shape.* = .{
-                .name = shapeName(&doc, i),
-                .deltas = deltas,
-            };
-        }
-    }
-
     var animation_memory = std.heap.ArenaAllocator.init(a);
     defer animation_memory.deinit();
     const animations_allocator = animation_memory.allocator();
-    const channels = try animations_allocator.alloc(geometry.gltf.Channel, doc.anim.data.track_count + derived.boneCount() * 3);
-    var channel_count: usize = 0;
+    const surface_frames = try surfaceFrames(animations_allocator, &doc, range);
+    // The interchange API accepts dense source arrays even for sparse GLB
+    // accessors. Bound their working set before starting a long bake.
+    if (surface_frames.len > 4096 or surface_frames.len > (512 * 1024 * 1024) / (2 * @sizeOf(surface.V) * @max(1, mesh.positions.len))) return error.SurfaceExportTooLarge;
+    const shapes = try animations_allocator.alloc(geometry.gltf.Shape, doc.anim.shape_count + surface_frames.len);
+    const shape_weights = try animations_allocator.alloc(f32, shapes.len);
+    var baked: usize = 0;
+    defer for (shapes[0..baked]) |shape| a.free(shape.deltas);
+    for (shapes[0..doc.anim.shape_count], 0..) |*shape, i| {
+        shape_weights[i] = defaultShapeWeight(&doc, i, range.first);
+        shape.* = .{ .name = shapeName(&doc, i), .deltas = try playback.bakeShape(a, &doc, &mesh, i) };
+        baked += 1;
+    }
+    const channels = try animations_allocator.alloc(geometry.gltf.Channel, doc.anim.data.track_count + derived.boneCount() * 3 + surface_frames.len);
     const fps: f64 = @floatFromInt(@max(1, doc.anim.data.clock.fps));
+    for (surface_frames, 0..) |frame, i| {
+        const slot = doc.anim.shape_count + i;
+        shapes[slot] = try surfaceShape(animations_allocator, &doc, &mesh, frame);
+        shape_weights[slot] = if (i == 0) 1 else 0;
+        // Piecewise linear hat functions need at most three samples per
+        // slot. Scoundrill merges their times with existing shape tracks.
+        const first = i -| 1;
+        const knots = surface_frames[first..@min(i + 2, surface_frames.len)];
+        const keys = try animations_allocator.alloc(geometry.gltf.ChannelKey, knots.len);
+        for (knots, keys) |f, *key| key.* = .{ .seconds = @as(f64, @floatFromInt(f - range.first)) / fps, .weight = if (f == frame) 1 else 0 };
+        channels[i] = .{ .target = 0, .kind = .weights, .slot = @intCast(slot), .keys = keys };
+    }
+    var channel_count: usize = surface_frames.len;
+    var follow_budget: usize = 1_000_000;
     for (derived.bones, 0..) |bone, index| {
         if (bone.edge != null) continue;
         if (bone.group) |id| {
             const scene = &doc.anim.data.scene;
             const group = scene.get(id).?;
             const tilted = if (group.attachment) |link| link.align_normal orelse false else false;
-            if (group.link.bind == null and !tilted) {
+            if (group.link.bind == null and !tilted and movingPatch(&doc, id) == null) {
                 for (scene.keys[0..scene.key_count]) |key| {
                     if (key.group == id) break;
                 } else continue;
             }
         }
         if (bone.group == null and doc.anim.data.scene.links[doc.index(bone.from).?].bind == null) continue;
-        try transformChannels(animations_allocator, &doc, &derived, index, root_position, range, fps, channels[channel_count..][0..3]);
+        try transformChannels(animations_allocator, &follow_budget, &doc, &derived, index, root_position, range, fps, channels[channel_count..][0..3]);
         channel_count += 3;
     }
     for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
@@ -256,6 +254,42 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
         .skeleton = if (derived.boneCount() != 0) skeleton else null,
         .animations = if (channel_count != 0) &clip else &.{},
     });
+}
+
+fn movingPatch(doc: *const document.Document, id: u32) ?document.patches_api.Patch {
+    const link = doc.anim.data.scene.get(id).?.attachment orelse return null;
+    const patch = document.patches_api.find(doc, link.point) orelse return null;
+    return if (patch.keys != null) patch.* else null;
+}
+
+// B-spline evaluation is linear in the controls. The union of all lattice
+// breakpoints therefore reproduces every surface position throughout the clip.
+fn surfaceFrames(a: std.mem.Allocator, doc: *const document.Document, range: animation.Loop) ![]const u32 {
+    if (!document.patches_api.animated(doc)) return &.{};
+    var times: std.ArrayList(u32) = .empty;
+    try times.append(a, range.first);
+    for (doc.patches) |patch| {
+        for (patch.keys orelse &.{}) |key| {
+            if (key.frame > range.first and key.frame < range.last) try times.append(a, key.frame);
+        }
+    }
+    if (range.last != range.first) try times.append(a, range.last);
+    std.mem.sort(u32, times.items, {}, std.sort.asc(u32));
+    var n: usize = 0;
+    for (times.items) |t| {
+        if (n != 0 and times.items[n - 1] == t) continue;
+        times.items[n] = t;
+        n += 1;
+    }
+    return times.items[0..n];
+}
+fn surfaceShape(a: std.mem.Allocator, doc: *const document.Document, mesh: *const surface.Mesh, frame: u32) !geometry.gltf.Shape {
+    const xyz = try a.dupe(surface.V, mesh.positions);
+    const normals = try a.dupe(surface.V, mesh.normals);
+    try playback.sampleSurfaces(doc, mesh, @floatFromInt(frame), xyz, normals);
+    for (xyz, mesh.positions) |*v, base| v.* = surface.sub(v.*, base);
+    for (normals, mesh.normals) |*v, base| v.* = surface.sub(v.*, base);
+    return .{ .name = try std.fmt.allocPrint(a, "Surface frame {d}", .{frame}), .deltas = xyz, .normal_deltas = normals };
 }
 
 fn shapeName(doc: *const document.Document, index: usize) []const u8 {
@@ -461,7 +495,7 @@ test "object layers beyond the old point and bone limits animate and export inde
 /// Emit local TRS, including static attachment offsets, against the same
 /// unposed inverse bind matrices as the viewport. Subdivide large rotations
 /// so shortest-path quaternion interpolation preserves full spins.
-fn transformChannels(a: std.mem.Allocator, doc: *const document.Document, skeleton: *const rig.Rig, index: usize, root: surface.V, range: animation.Loop, fps: f64, channels: *[3]geometry.gltf.Channel) !void {
+fn transformChannels(a: std.mem.Allocator, follow_budget: *usize, doc: *const document.Document, skeleton: *const rig.Rig, index: usize, root: surface.V, range: animation.Loop, fps: f64, channels: *[3]geometry.gltf.Channel) !void {
     const scene = &doc.anim.data.scene;
     const bone = skeleton.bones[index];
     const count = if (bone.group) |id| blk: {
@@ -471,7 +505,9 @@ fn transformChannels(a: std.mem.Allocator, doc: *const document.Document, skelet
         }
         break :blk total;
     } else if (doc.anim.data.positionTrackIndex(bone.from)) |at| doc.anim.data.tracks[at].key_count else 0;
-    const frames = try a.alloc(u32, count + 2);
+    const moving = if (bone.group) |id| movingPatch(doc, id) else null;
+    const keys: []const document.patches_api.Key = if (moving) |patch| patch.keys.? else &.{};
+    const frames = try a.alloc(u32, count + 2 + keys.len);
     frames[0] = range.first;
     var n: usize = 1;
     if (bone.group) |id| {
@@ -481,7 +517,20 @@ fn transformChannels(a: std.mem.Allocator, doc: *const document.Document, skelet
                 n += 1;
             }
         }
+        for (keys) |key| {
+            if (key.frame > range.first and key.frame < range.last) {
+                frames[n] = key.frame;
+                n += 1;
+            }
+        }
         std.mem.sort(u32, frames[0..n], {}, std.sort.asc(u32));
+        var unique: usize = 1;
+        for (frames[1..n]) |f| {
+            if (f == frames[unique - 1]) continue;
+            frames[unique] = f;
+            unique += 1;
+        }
+        n = unique;
     } else if (doc.anim.data.positionTrackIndex(bone.from)) |at| {
         const track = &doc.anim.data.tracks[at];
         if (track.interp != .linear) return error.UnsupportedGltfInterpolation;
@@ -508,7 +557,16 @@ fn transformChannels(a: std.mem.Allocator, doc: *const document.Document, skelet
         if (bone.group) |id| {
             for (scene.sample(id, start).radians, scene.sample(id, end).radians) |x, y| travel += @abs(x - y);
         }
-        const segments: usize = @max(1, @as(usize, @intFromFloat(@ceil(travel / 0.125))));
+        // Tilt and offset follow a normalized cross product. Preserve each
+        // rendered frame while the lattice moves, including clipped spans.
+        const changing = keys.len > 1 and first >= keys[0].frame and last <= keys[keys.len - 1].frame;
+        const link = if (changing) scene.get(bone.group.?).?.attachment.? else null;
+        const follow: usize = if (link) |l| if ((l.align_normal orelse false) or l.offset != 0) last - first else 1 else 1;
+        if (follow > 1) {
+            if (follow > follow_budget.*) return error.SurfaceExportTooLarge;
+            follow_budget.* -= follow;
+        }
+        const segments: usize = @max(follow, @as(usize, @intFromFloat(@ceil(travel / 0.125))));
         for (1..segments) |i| try samples.append(a, start + (end - start) * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(segments)));
         try samples.append(a, end);
     }
@@ -525,4 +583,78 @@ fn transformChannels(a: std.mem.Allocator, doc: *const document.Document, skelet
     }
     const target: u32 = @intCast(index + 1);
     channels.* = .{ .{ .target = target, .kind = .translation, .keys = t }, .{ .target = target, .kind = .rotation, .keys = r }, .{ .target = target, .kind = .scale, .keys = s } };
+}
+
+test "surface-only GLB clips interpolate both boundaries and preserve shading" {
+    const a = std.testing.allocator;
+    var doc: document.Document = .{ .symmetry = false };
+    defer doc.deinit();
+    const id = try doc.add(.{ 0, 0, 0 }, 0.1);
+    var net: [16]surface.V = undefined;
+    for (&net, 0..) |*p, i| p.* = .{ @as(f32, @floatFromInt(i % 4)) - 1, 0, @as(f32, @floatFromInt(i / 4)) - 1 };
+    try document.patches_api.put(&doc, .{ .point = id, .steps = 8, .columns = 4, .rows = 4, .controls = &net });
+    try document.patches_api.setKey(&doc, id, 1, &net);
+    for (&net) |*p| p[1] = p[0];
+    try document.patches_api.setKey(&doc, id, 49, &net);
+    for (&net) |*p| p[1] = 0;
+    try document.patches_api.setKey(&doc, id, 97, &net);
+    try std.testing.expectEqual(97, doc.anim.data.exportRange().last);
+    doc.anim.data.export_range = .{ .first = 25, .last = 73 };
+    const bytes = try exportGlb(a, doc);
+    defer a.free(bytes);
+    var decoded = try geometry.gltf.decode(a, bytes);
+    defer decoded.deinit();
+    const asset = decoded.asset;
+    try std.testing.expectEqual(3, asset.shapes.len);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 0, 0 }, asset.shape_weights);
+    for (asset.shapes, 0..) |shape, i| {
+        const slope: f32 = if (i == 1) 1 else 0.5;
+        for (asset.mesh.positions, shape.deltas, shape.normal_deltas.?) |p, delta, dn| {
+            try std.testing.expectApproxEqAbs(slope * p[0], delta[1], 0.00001);
+            try std.testing.expectApproxEqAbs(-slope / @sqrt(1 + slope * slope), dn[0], 0.00001);
+        }
+    }
+    for (asset.animations[0].channels) |channel| {
+        try std.testing.expectEqual(geometry.gltf.ChannelKind.weights, channel.kind);
+        try std.testing.expectEqual(3, channel.keys.len);
+        for (channel.keys, 0..) |key, i| {
+            try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(i)) * 24 / 30, key.seconds, 1e-6);
+            try std.testing.expectEqual(@as(f32, if (i == channel.slot) 1 else 0), key.weight.?);
+        }
+    }
+}
+
+test "ordinary morph weights and independent surfaces share one clipped timeline" {
+    const a = std.testing.allocator;
+    var doc: document.Document = .{ .symmetry = false };
+    defer doc.deinit();
+    var net: [16]surface.V = undefined;
+    for (&net, 0..) |*p, i| p.* = .{ @floatFromInt(i % 4), 0, @floatFromInt(i / 4) };
+    for ([_]u32{ 10, 20 }) |last| {
+        const id = try doc.add(.{ @floatFromInt(last), 0, 0 }, 0.1);
+        try document.patches_api.put(&doc, .{ .point = id, .steps = 2, .columns = 4, .rows = 4, .controls = &net });
+        try document.patches_api.setKey(&doc, id, 1, &net);
+        var lifted = net;
+        for (&lifted) |*p| p[1] = 1;
+        try document.patches_api.setKey(&doc, id, last, &lifted);
+    }
+    _ = try doc.add(.{ 0, 0, 0 }, 0.3);
+    _ = try doc.captureShape("bud");
+    try doc.anim.data.setWeightKey(0, 1, 0);
+    try doc.anim.data.setWeightKey(0, 5, 1);
+    const bytes = try exportGlb(a, doc);
+    defer a.free(bytes);
+    var result = try geometry.gltf.decode(a, bytes);
+    defer result.deinit();
+    const asset = result.asset;
+    try std.testing.expectEqual(4, asset.shapes.len);
+    try std.testing.expectEqualStrings("bud", asset.shapes[0].name);
+    const tracks = asset.animations[0].channels;
+    try std.testing.expectEqual(4, tracks.len);
+    try std.testing.expectEqual(@as(f32, 1), tracks[0].keys[1].weight.?);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0 / 9.0), tracks[2].keys[1].weight.?, 1e-6);
+    for (asset.mesh.positions, asset.shapes[2].deltas) |p, delta| {
+        const h: f32 = if (p[0] < 5) 0 else if (p[0] < 15) 1 else 9.0 / 19.0;
+        try std.testing.expectApproxEqAbs(h, delta[1], 1e-6);
+    }
 }

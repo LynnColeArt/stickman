@@ -112,6 +112,10 @@ pub fn motionAnchors(a: std.mem.Allocator, doc: *const d.Document, roots: []cons
 /// The group joint is at its pivot. Conjugate any attachment by the joint's
 /// rest origin before applying the independently keyed local motion.
 pub fn delta(doc: *const d.Document, bone: Bone, time: f64) !m.Mat4 {
+    return sampledDelta(doc, bone, time, time);
+}
+
+pub fn sampledDelta(doc: *const d.Document, bone: Bone, time: f64, lattice_time: ?f64) !m.Mat4 {
     const scene = &doc.anim.data.scene;
     const link = if (bone.group) |id| scene.get(id).?.link else scene.links[doc.index(bone.from).?];
     const p = bone.from_pos;
@@ -120,8 +124,7 @@ pub fn delta(doc: *const d.Document, bone: Bone, time: f64) !m.Mat4 {
         const local = try scene.sample(id, time).matrix();
         const attachment = scene.get(id).?.attachment orelse return m.mul(bind, local);
         if (doc.anim.data.surface_end == 0 and !(attachment.align_normal orelse false)) return m.mul(bind, local);
-        // The frame document borrows the already interpolated lattice.
-        const target = try d.patches_api.sample(doc, attachment);
+        const target = try d.patches_api.sampleAt(doc, attachment, lattice_time);
         var follow = try m.translation(s.sub(target.position, p));
         if (attachment.align_normal orelse false) {
             const n = target.normal;

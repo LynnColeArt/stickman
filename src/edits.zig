@@ -693,6 +693,23 @@ test "animated lattice and tilted attachment agree at a subframe after reopening
         try std.testing.expectApproxEqAbs(normal[i], pose.normals[mid][i], 0.00001);
         try std.testing.expectApproxEqAbs(center[i] + normal[i], pose.controls[1][i], 0.00001);
     }
+    const glb = try core.exportGlb(a, loaded);
+    defer a.free(glb);
+    var exported = try core.geometry.gltf.decode(a, glb);
+    defer exported.deinit();
+    var checked = false;
+    for (exported.asset.animations[0].channels) |channel| {
+        if (channel.target != 1 or channel.kind != .rotation) continue;
+        try std.testing.expectEqual(10, channel.keys.len);
+        for (channel.keys, 1..) |key, f| {
+            const sample = try document.patches_api.sampleAt(&loaded, .{ .point = 1, .uv = .{ 0.5, 0.5 } }, @floatFromInt(f));
+            const rot = try core.geometry.animation.matrix(.{ .rotation = key.rotation.? });
+            const up = try core.geometry.math.point(rot, .{ 0, 1, 0 });
+            for (up, sample.normal) |x, y| try std.testing.expectApproxEqAbs(x, y, 0.00001);
+        }
+        checked = true;
+    }
+    try std.testing.expect(checked);
     try (Edit{ .surface_unkey = .{ .point = 1, .frame = 10 } }).apply(&loaded);
     try std.testing.expectEqual(1, loaded.anim.data.clock.end);
 }

@@ -86,7 +86,28 @@ mesh can differ slightly from analytical contact.
 
 Use a common parent for global transforms. Independent transforms on
 the surface's ancestors do not propagate to the attached group. Bindings
-cannot nest or contain a surface. GLB supports static lattices. Export
-rejects keyed lattices to prevent silent loss of motion. Keep the .stick
-project for editable controls and bindings. Scenes without patches still
-use v6/v7.
+cannot nest or contain a surface.
+
+## Export an animated GLB
+
+Choose **File → Export GLB** or call `model_export` with `path` and
+`output`. A project with keyed surfaces uses the full timeline unless
+you select a range. Both endpoints are sampled, including cuts between
+keys. The first exported frame is time zero.
+
+Each distinct lattice key time inside the range adds a morph target
+shared by all surfaces. The exporter also includes the range endpoints.
+Position changes reproduce the linear motion of the lattice. Normals
+are sampled at the same times and interpolated by the viewer, so lighting
+can differ between keys. Sparse targets omit unchanged vertices.
+Existing shape tracks and skeletal wind share the same clip.
+
+Normal-aligned groups and normal offsets are sampled at each moving
+frame. Between frames the viewer interpolates the joint transforms.
+GLB preserves playback. Keep the .stick project to edit bindings and
+lattices. Scenes without patches still use v6/v7.
+
+For large scenes, reduce tessellation or shorten the range if export
+reports `SurfaceExportTooLarge`. Limits are 4,096 surface targets,
+512 MiB of dense source deltas and one million additional attachment
+sampling intervals. The codec and mesh also require working memory.

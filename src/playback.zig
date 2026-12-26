@@ -84,6 +84,27 @@ pub const Pose = struct {
     }
 };
 
+/// Write the keyed regions in regular mesh order. Playback supplies already
+/// interpolated nets. Export samples the document at each clip breakpoint.
+pub fn sampleSurfaces(doc: *const d.Document, mesh: *const s.Mesh, time: ?f64, positions: []Vec3, normals: []Vec3) !void {
+    for (doc.patches, 0..) |patch, i| {
+        if (patch.keys == null) continue;
+        const base = mesh.sources[doc.point_count + doc.edge_count + i].first_vertex;
+        const origin = doc.points[doc.index(patch.point).?].position;
+        var grid = try patch.grid();
+        var buf: [4096]Vec3 = undefined;
+        if (time) |t| grid.controls = patch.at(t, &buf);
+        const n: usize = patch.steps;
+        const scale: f64 = 1 / @as(f64, @floatFromInt(n));
+        for (0..n + 1) |j| for (0..n + 1) |k| {
+            const at = base + j * (n + 1) + k;
+            const v = try grid.sample(@as(f64, @floatFromInt(k)) * scale, @as(f64, @floatFromInt(j)) * scale);
+            positions[at] = s.add(origin, v.position);
+            normals[at] = v.normal;
+        };
+    }
+}
+
 /// Fill a reusable pose: allocation-free per frame whenever the mesh length
 /// is unchanged. This is the per-tick path; allocations happen only on mesh
 /// resize or first use.
@@ -140,7 +161,7 @@ pub fn poseInto(
     const count = rig.boneCount();
     const deltas = try a.alloc(m.Mat4, count);
     defer a.free(deltas);
-    for (rig.bones, deltas) |bone, *out_delta| out_delta.* = if (bone.edge == null) try rig_mod.delta(&frame, bone, time) else m.identity;
+    for (rig.bones, deltas) |bone, *out_delta| out_delta.* = if (bone.edge == null) try rig_mod.sampledDelta(&frame, bone, time, null) else m.identity;
     for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
         if (track.key_count == 0) continue;
         switch (track.kind) {
@@ -176,20 +197,7 @@ pub fn poseInto(
         @memcpy(composed.*, mesh.positions);
         if (moving) {
             @memcpy(pose_val.normals, mesh.normals);
-            for (frame.patches, 0..) |patch, i| {
-                if (patch.keys == null) continue;
-                const base = mesh.sources[doc.point_count + doc.edge_count + i].first_vertex;
-                const origin = doc.points[doc.index(patch.point).?].position;
-                const grid = try patch.grid();
-                const n: usize = patch.steps;
-                const scale: f64 = 1 / @as(f64, @floatFromInt(n));
-                for (0..n + 1) |j| for (0..n + 1) |k| {
-                    const at = base + j * (n + 1) + k;
-                    const v = try grid.sample(@as(f64, @floatFromInt(k)) * scale, @as(f64, @floatFromInt(j)) * scale);
-                    composed.*[at] = s.add(origin, v.position);
-                    pose_val.normals[at] = v.normal;
-                };
-            }
+            try sampleSurfaces(&frame, mesh, null, composed.*, pose_val.normals);
         }
         for (layers) |layer| {
             if (layer.weight <= 0) continue;

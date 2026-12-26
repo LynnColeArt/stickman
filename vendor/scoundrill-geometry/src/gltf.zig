@@ -4,7 +4,7 @@ const std = @import("std");
 const g = @import("root.zig");
 const A = std.mem.Allocator;
 const V = std.json.Value;
-pub const Shape = struct { name: []const u8, deltas: []const g.Vec3, context: ?g.corrective.Context = null, revision: ?u64 = null };
+pub const Shape = struct { name: []const u8, deltas: []const g.Vec3, normal_deltas: ?[]const g.Vec3 = null, context: ?g.corrective.Context = null, revision: ?u64 = null };
 const ShapeContext = struct { context: g.corrective.Context, revision: u64 };
 pub const Skeleton = struct { parents: []const ?u32, rest_local: []const g.math.Mat4, inverse_bind: ?[]const g.math.Mat4 = null, root: ?u32 = null, name: ?[]const u8 = null };
 /// LINEAR animation. Translation keys are absolute local offsets. Rotation keys replace the joint's local rest rotation
@@ -26,9 +26,14 @@ pub const Owned = struct {
 };
 const Buffer = struct { byteLength: usize, uri: ?[]const u8 = null };
 const View = struct { buffer: usize, byteOffset: usize = 0, byteLength: usize, byteStride: ?usize = null, target: ?u32 = null };
-const Accessor = struct { bufferView: usize, byteOffset: usize = 0, componentType: u32, count: usize, type: []const u8, normalized: bool = false, min: ?[]const f64 = null, max: ?[]const f64 = null };
+const Sparse = struct {
+    count: usize,
+    indices: struct { bufferView: usize, componentType: u32, byteOffset: usize = 0 },
+    values: struct { bufferView: usize, byteOffset: usize = 0 },
+};
+const Accessor = struct { bufferView: ?usize = null, sparse: ?Sparse = null, byteOffset: usize = 0, componentType: u32, count: usize, type: []const u8, normalized: bool = false, min: ?[]const f64 = null, max: ?[]const f64 = null };
 const Attributes = struct { POSITION: usize, NORMAL: ?usize = null, TANGENT: ?usize = null, TEXCOORD_0: ?usize = null, COLOR_0: ?usize = null, JOINTS_0: ?usize = null, WEIGHTS_0: ?usize = null };
-const Target = struct { POSITION: usize };
+const Target = struct { POSITION: usize, NORMAL: ?usize = null };
 const Primitive = struct { attributes: Attributes, indices: ?usize = null, material: ?u32 = null, mode: u32 = 4, targets: []const Target = &.{} };
 const TriangleMeta = struct { face_sets: []const ?u32, face_set_names: []const []const u8, face_objects: []const ?u32, object_names: []const []const u8, face_smooth: []const bool };
 const Extras = struct { SCG_attributes: []const g.attributes.Layer = &.{}, SCG_shape_contexts: []const ?ShapeContext = &.{}, SCG_color_attribute: ?[]const u8 = null, SCG_tangent_attribute: ?[]const u8 = null, SCG_triangle_meta: ?TriangleMeta = null, targetNames: []const []const u8 = &.{} };
@@ -81,6 +86,47 @@ const Writer = struct {
             try u32bytes(&self.bytes, self.a, @bitCast(x));
         }
         return self.finish(offset, flat.len * 4, flat.len / components, 5126, kind, if (bounds) flat else null, components, target);
+    }
+    // A morph often touches just one island of a much larger skinned mesh.
+    fn morph(self: *Writer, rows: []const g.Vec3, bounds: bool) !usize {
+        const zero: g.Vec3 = @splat(0);
+        var count: usize = 0;
+        var low = zero;
+        var high = zero;
+        for (rows) |v| {
+            if (!std.meta.eql(v, zero)) count += 1;
+            for (v, 0..) |x, j| {
+                if (!std.math.isFinite(x)) return error.NonFiniteGltf;
+                low[j] = @min(x, low[j]);
+                high[j] = @max(x, high[j]);
+            }
+        }
+        if (rows.len < 64 or count * 4 >= rows.len * 3) return self.floats(try flatten(self.a, rows), 3, "VEC3", bounds);
+        const offset = self.bytes.items.len;
+        for (rows, 0..) |v, i| if (!std.meta.eql(v, zero)) {
+            try u32bytes(&self.bytes, self.a, @intCast(i));
+        };
+        // Even a completely stationary target needs a positive sparse count.
+        if (count == 0) try u32bytes(&self.bytes, self.a, 0);
+        const start = self.bytes.items.len;
+        for (rows) |v| if (!std.meta.eql(v, zero)) {
+            for (v) |x| try u32bytes(&self.bytes, self.a, @bitCast(x));
+        };
+        if (count == 0) try self.bytes.appendNTimes(self.a, 0, 12);
+        const index = self.views.array.items.len;
+        try append(self.a, &self.views, .{ .buffer = 0, .byteOffset = offset, .byteLength = start - offset });
+        try append(self.a, &self.views, .{ .buffer = 0, .byteOffset = start, .byteLength = self.bytes.items.len - start });
+        var accessor = object(self.a);
+        try set(self.a, &accessor, "type", "VEC3");
+        try set(self.a, &accessor, "componentType", 5126);
+        try set(self.a, &accessor, "count", rows.len);
+        try set(self.a, &accessor, "sparse", Sparse{ .count = @max(count, 1), .indices = .{ .bufferView = index, .componentType = 5125 }, .values = .{ .bufferView = index + 1 } });
+        if (bounds) {
+            try set(self.a, &accessor, "min", low);
+            try set(self.a, &accessor, "max", high);
+        }
+        try self.accessors.array.append(accessor);
+        return self.accessors.array.items.len - 1;
     }
     fn indices(self: *Writer, ids: []const u32) !usize {
         const offset = self.bytes.items.len;
@@ -326,6 +372,10 @@ fn encodeAnimations(writer: *Writer, asset: Asset) !V {
 }
 
 pub fn encode(backing: A, asset: Asset) ![]u8 {
+    return encodeAsset(backing, asset, false);
+}
+
+fn encodeAsset(backing: A, asset: Asset, comptime binary: bool) ![]u8 {
     if (asset.schema_version != 1) return error.UnsupportedSchema;
     var arena = std.heap.ArenaAllocator.init(backing);
     defer arena.deinit();
@@ -473,12 +523,18 @@ pub fn encode(backing: A, asset: Asset) ![]u8 {
     var target_names = array(a);
     var shape_contexts = array(a);
     var has_contexts = false;
+    const rows = try a.alloc(g.Vec3, if (asset.shapes.len > 0) n else 0);
     for (asset.shapes) |shape| {
         if (shape.deltas.len != asset.mesh.positions.len) return error.InvalidShapeSize;
-        const rows = try a.alloc(g.Vec3, n);
+
         for (rows, rendered.vertex_sources) |*out, id| out.* = shape.deltas[id];
         var target = object(a);
-        try set(a, &target, "POSITION", try writer.floats(try flatten(a, rows), 3, "VEC3", true));
+        try set(a, &target, "POSITION", try writer.morph(rows, true));
+        if (shape.normal_deltas) |delta| {
+            if (delta.len != asset.mesh.positions.len) return error.InvalidShapeSize;
+            for (rows, rendered.vertex_sources) |*out, id| out.* = delta[id];
+            try set(a, &target, "NORMAL", try writer.morph(rows, false));
+        }
         try targets.array.append(target);
         try append(a, &target_names, shape.name);
         if (shape.context) |context| {
@@ -544,15 +600,24 @@ pub fn encode(backing: A, asset: Asset) ![]u8 {
     try scenes.array.append(scene);
     try root.object.put(a, "scenes", scenes);
     try set(a, &root, "scene", @as(u32, 0));
-    const encoded = try a.alloc(u8, std.base64.standard.Encoder.calcSize(writer.bytes.items.len));
-    _ = std.base64.standard.Encoder.encode(encoded, writer.bytes.items);
-    const uri = try std.mem.concat(a, u8, &.{ "data:application/octet-stream;base64,", encoded });
     var buffers = array(a);
-    try append(a, &buffers, .{ .byteLength = writer.bytes.items.len, .uri = uri });
+    if (binary) {
+        try append(a, &buffers, .{ .byteLength = writer.bytes.items.len });
+    } else {
+        const prefix = "data:application/octet-stream;base64,";
+        const uri = try a.alloc(u8, prefix.len + std.base64.standard.Encoder.calcSize(writer.bytes.items.len));
+        @memcpy(uri[0..prefix.len], prefix);
+        _ = std.base64.standard.Encoder.encode(uri[prefix.len..], writer.bytes.items);
+        var buffer = object(a);
+        try set(a, &buffer, "byteLength", writer.bytes.items.len);
+        try buffer.object.put(a, "uri", .{ .string = uri });
+        try buffers.array.append(buffer);
+    }
     try root.object.put(a, "buffers", buffers);
     try root.object.put(a, "bufferViews", writer.views);
     try root.object.put(a, "accessors", writer.accessors);
     if (animations.array.items.len != 0) try root.object.put(a, "animations", animations);
+    if (binary) return glbChunks(backing, try std.json.Stringify.valueAlloc(a, root, .{}), writer.bytes.items);
     const output = try std.json.Stringify.valueAlloc(backing, root, .{});
     errdefer backing.free(output);
     if (output.len > 128 * 1024 * 1024) return error.GltfTooLarge;
@@ -572,20 +637,54 @@ const Reader = struct {
     fn span(self: Reader, index: usize, components: usize, kind: []const u8) !Span {
         if (index >= self.doc.accessors.len) return error.InvalidGltfAccessor;
         const accessor = self.doc.accessors[index];
-        if (!std.mem.eql(u8, accessor.type, kind) or accessor.normalized or accessor.count == 0 or accessor.count > 10000000 or accessor.bufferView >= self.doc.bufferViews.len) return error.UnsupportedGltfAccessor;
+        if (!std.mem.eql(u8, accessor.type, kind) or accessor.normalized or accessor.count == 0 or accessor.count > 10000000 or accessor.sparse != null or accessor.bufferView == null or accessor.bufferView.? >= self.doc.bufferViews.len) return error.UnsupportedGltfAccessor;
         const size: usize = switch (accessor.componentType) {
             5121 => 1,
             5123 => 2,
             5125, 5126 => 4,
             else => return error.UnsupportedGltfAccessor,
         };
-        const view = self.doc.bufferViews[accessor.bufferView];
+        const view = self.doc.bufferViews[accessor.bufferView.?];
         if (view.buffer != 0) return error.UnsupportedGltfBuffer;
         const element = try mul(size, components);
         const stride = view.byteStride orelse element;
         if (stride < element or (view.byteStride != null and (stride < 4 or stride > 252 or stride % 4 != 0)) or accessor.byteOffset % size != 0 or view.byteOffset % size != 0) return error.InvalidGltfBounds;
         if (try add(view.byteOffset, view.byteLength) > self.bytes.len or try add(accessor.byteOffset, try add(try mul(accessor.count - 1, stride), element)) > view.byteLength) return error.InvalidGltfBounds;
         return .{ .offset = try add(view.byteOffset, accessor.byteOffset), .stride = stride, .count = accessor.count, .component = accessor.componentType };
+    }
+    fn packedView(self: Reader, id: usize, offset: usize, length: usize) ![]const u8 {
+        if (id >= self.doc.bufferViews.len) return error.InvalidGltfBounds;
+        const v = self.doc.bufferViews[id];
+        if (v.byteStride != null or v.target != null or offset % 4 != 0 or v.byteOffset % 4 != 0 or try add(offset, length) > v.byteLength) return error.InvalidGltfBounds;
+        return self.bytes[v.byteOffset + offset ..][0..length];
+    }
+    // Closed sparse profile: zero base, packed u32 indices and float triples.
+    fn sparseRows(self: Reader, acc: Accessor, out: ?[]g.Vec3) !void {
+        const sp = acc.sparse.?;
+        if (acc.bufferView != null or acc.byteOffset != 0 or acc.normalized or acc.componentType != 5126 or !std.mem.eql(u8, acc.type, "VEC3") or acc.count > 10000000 or sp.indices.componentType != 5125 or sp.count == 0 or sp.count > acc.count) return error.UnsupportedGltfAccessor;
+        const ids = try self.packedView(sp.indices.bufferView, sp.indices.byteOffset, sp.count * 4);
+        const data = try self.packedView(sp.values.bufferView, sp.values.byteOffset, sp.count * 12);
+        var prev: u32 = 0;
+        for (0..sp.count) |i| {
+            const id = std.mem.readInt(u32, ids[i * 4 ..][0..4], .little);
+            if (id >= acc.count or (i != 0 and id <= prev)) return error.InvalidGltfAccessor;
+            prev = id;
+            for (0..3) |j| {
+                const x: f32 = @bitCast(std.mem.readInt(u32, data[i * 12 + j * 4 ..][0..4], .little));
+                if (!std.math.isFinite(x)) return error.NonFiniteGltf;
+                if (out) |rows| rows[id][j] = x;
+            }
+        }
+    }
+    fn morph(self: Reader, id: usize, n: usize) ![]g.Vec3 {
+        if (id >= self.doc.accessors.len) return error.InvalidGltfAccessor;
+        const acc = self.doc.accessors[id];
+        if (acc.count != n) return error.InvalidShapeSize;
+        if (acc.sparse == null) return unflatten(3, self.a, try self.floats(id, 3, "VEC3"));
+        const rows = try self.a.alloc(g.Vec3, n);
+        @memset(rows, @splat(0));
+        try self.sparseRows(acc, rows);
+        return rows;
     }
     fn floats(self: Reader, index: usize, components: usize, kind: []const u8) ![]f32 {
         const s = try self.span(index, components, kind);
@@ -726,7 +825,7 @@ pub fn decode(backing: A, input: []const u8) !Owned {
     }
     for (doc.accessors, 0..) |accessor, i| {
         const components: usize = if (std.mem.eql(u8, accessor.type, "SCALAR")) 1 else if (std.mem.eql(u8, accessor.type, "VEC2")) 2 else if (std.mem.eql(u8, accessor.type, "VEC3")) 3 else if (std.mem.eql(u8, accessor.type, "VEC4")) 4 else if (std.mem.eql(u8, accessor.type, "MAT4")) 16 else return error.UnsupportedGltfAccessor;
-        _ = try reader.span(i, components, accessor.type);
+        if (accessor.sparse != null) try reader.sparseRows(accessor, null) else _ = try reader.span(i, components, accessor.type);
     }
     const model = doc.meshes[0];
     if (model.primitives.len == 0) return error.UnsupportedGltfProfile;
@@ -784,7 +883,7 @@ pub fn decode(backing: A, input: []const u8) !Owned {
     try offsets.append(a, 0);
     for (model.primitives) |primitive| {
         if (primitive.mode != 4 or !std.meta.eql(primitive.attributes, attr) or primitive.targets.len != first.targets.len) return error.UnsupportedGltfProfile;
-        for (primitive.targets, first.targets) |x, y| if (x.POSITION != y.POSITION) return error.UnsupportedGltfProfile;
+        for (primitive.targets, first.targets) |x, y| if (!std.meta.eql(x, y)) return error.UnsupportedGltfProfile;
         if (primitive.material) |id| if (id >= doc.materials.len) return error.InvalidFaceAttributeIndex;
         if (primitive.indices) |id| {
             const indices = try reader.uints(id, 1, "SCALAR");
@@ -921,7 +1020,8 @@ pub fn decode(backing: A, input: []const u8) !Owned {
     if (model.extras.targetNames.len != 0 and model.extras.targetNames.len != shapes.len) return error.InvalidShapeSize;
     if (model.extras.SCG_shape_contexts.len != 0 and model.extras.SCG_shape_contexts.len != shapes.len) return error.InvalidShapeSize;
     for (first.targets, shapes, 0..) |target, *shape, i| {
-        const deltas = try unflatten(3, a, try reader.floats(target.POSITION, 3, "VEC3"));
+        const deltas = try reader.morph(target.POSITION, n);
+        if (target.NORMAL != null and attr.NORMAL == null) return error.InvalidGltfNormal;
         if (deltas.len != n) return error.InvalidShapeSize;
         try positionBounds(reader, target.POSITION, deltas);
         const metadata = if (model.extras.SCG_shape_contexts.len == 0) null else model.extras.SCG_shape_contexts[i];
@@ -929,14 +1029,14 @@ pub fn decode(backing: A, input: []const u8) !Owned {
             try g.corrective.validateContext(data.context);
             try g.corrective.validateRevision(data.revision);
         }
-        shape.* = .{ .context = if (metadata) |data| data.context else null, .revision = if (metadata) |data| data.revision else null, .name = if (model.extras.targetNames.len != 0) model.extras.targetNames[i] else try std.fmt.allocPrint(a, "target-{d}", .{i}), .deltas = deltas };
+        shape.* = .{ .context = if (metadata) |data| data.context else null, .revision = if (metadata) |data| data.revision else null, .name = if (model.extras.targetNames.len != 0) model.extras.targetNames[i] else try std.fmt.allocPrint(a, "target-{d}", .{i}), .deltas = deltas, .normal_deltas = if (target.NORMAL) |id| try reader.morph(id, n) else null };
     }
     const animations = try decodeAnimations(reader, mesh_index, shapes.len);
     return .{ .arena = arena, .asset = .{ .mesh = mesh, .shapes = shapes, .skeleton = skeleton, .name = model.name orelse doc.nodes[mesh_index].name orelse "mesh", .node_name = doc.nodes[mesh_index].name, .scene_name = doc.scenes[0].name, .shape_weights = model.weights, .color_attribute = color_name, .tangent_attribute = tangent_name, .animations = animations } };
 }
 fn animationAccessor(reader: Reader, index: usize, components: usize, kind: []const u8) ![]f32 {
     const values = try reader.floats(index, components, kind);
-    const view = reader.doc.bufferViews[reader.doc.accessors[index].bufferView];
+    const view = reader.doc.bufferViews[reader.doc.accessors[index].bufferView.?];
     if (view.target != null or view.byteStride != null) return error.InvalidGltfAnimation;
     return values;
 }
@@ -1025,19 +1125,10 @@ fn decodeAnimations(reader: Reader, mesh_index: usize, shape_count: usize) ![]co
 
 /// Serialize the same profile as GLB2 with JSON/BIN chunks and four-byte padding.
 pub fn encodeGlb(a: A, asset: Asset) ![]u8 {
-    const text = try encode(a, asset);
-    defer a.free(text);
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const temp = arena.allocator();
-    var doc = try std.json.parseFromSliceLeaky(V, temp, text, .{ .allocate = .alloc_always });
-    const buffer = &doc.object.getPtr("buffers").?.array.items[0];
-    const uri = buffer.object.get("uri").?.string;
-    const encoded = uri["data:application/octet-stream;base64,".len..];
-    const bin = try temp.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(encoded));
-    try std.base64.standard.Decoder.decode(bin, encoded);
-    _ = buffer.object.swapRemove("uri");
-    const json = try std.json.Stringify.valueAlloc(temp, doc, .{});
+    return encodeAsset(a, asset, true);
+}
+
+fn glbChunks(a: A, json: []const u8, bin: []const u8) ![]u8 {
     const json_len = (try add(json.len, 3)) & ~@as(usize, 3);
     const bin_len = (try add(bin.len, 3)) & ~@as(usize, 3);
     const total = try add(28, try add(json_len, bin_len));
@@ -1241,4 +1332,47 @@ pub fn evaluate(a: A, asset: Asset, pose_delta: []const g.math.Mat4, shape_weigh
         return error.MissingGltfSkin;
     }
     return composed;
+}
+
+test "GLB carries point-domain morph normals and validates their count" {
+    const a = std.testing.allocator;
+    var asset = fixture;
+    var shape = asset.shapes[0];
+    asset.shapes = &.{shape};
+    shape.normal_deltas = &.{ .{ 0, 1, -1 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+    asset.shapes = &.{shape};
+    const bytes = try encodeGlb(a, asset);
+    defer a.free(bytes);
+    var decoded = try decode(a, bytes);
+    defer decoded.deinit();
+    try std.testing.expectEqualSlices(g.Vec3, shape.normal_deltas.?, decoded.asset.shapes[0].normal_deltas.?);
+    shape.normal_deltas = &.{};
+    asset.shapes = &.{shape};
+    try std.testing.expectError(error.InvalidShapeSize, encodeGlb(a, asset));
+}
+
+test "sparse GLB morph reconstitutes omitted vertices and rejects repeated indices" {
+    const a = std.testing.allocator;
+    var vertices: [66]g.Vec3 = undefined;
+    var corners: [66]u32 = undefined;
+    var offsets: [23]u32 = undefined;
+    for (&vertices, &corners, 0..) |*v, *id, i| {
+        id.* = @intCast(i);
+        v.* = .{ @floatFromInt(2 * (i / 3) + @as(usize, @intFromBool(i % 3 == 1))), @floatFromInt(@intFromBool(i % 3 == 2)), 0 };
+    }
+    for (&offsets, 0..) |*o, i| o.* = @intCast(i * 3);
+    var delta: [66]g.Vec3 = @splat(@splat(0));
+    delta[4][2] = 1;
+    delta[65][2] = -1;
+    const bytes = try encodeGlb(a, .{ .mesh = .{ .positions = &vertices, .corner_vertices = &corners, .face_offsets = &offsets }, .shapes = &.{.{ .name = "wave", .deltas = &delta, .normal_deltas = &delta }} });
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"sparse\"") != null);
+    var decoded = try decode(a, bytes);
+    defer decoded.deinit();
+    try std.testing.expectEqualSlices(g.Vec3, &delta, decoded.asset.shapes[0].deltas);
+    try std.testing.expectEqualSlices(g.Vec3, &delta, decoded.asset.shapes[0].normal_deltas.?);
+    const bin = 20 + std.mem.readInt(u32, bytes[12..16], .little) + 8;
+    const at = std.mem.indexOf(u8, bytes[bin..], &.{ 4, 0, 0, 0, 65, 0, 0, 0 }).?;
+    bytes[bin + at + 4] = 4;
+    try std.testing.expectError(error.InvalidGltfAccessor, decode(a, bytes));
 }

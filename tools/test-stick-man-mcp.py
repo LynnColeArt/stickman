@@ -100,7 +100,7 @@ async def check(workspace: Path) -> None:
         assert (await call("model_stats", path=patch)).structuredContent["keys"] == 2
         halfway = (await call("surface_sample", path=patch, point=1, uv=[0.5,0.5], frame=5)).structuredContent
         assert halfway["sample"]["position"] == [0.5,0.25,0.5]
-        await call("model_export", "AnimatedSurfaceRequiresProject", path=patch, output="moving.glb")
+        await call("model_export", path=patch, output="moving.glb")
         copied = (await call("model_new",path="garden-surface.stick",operations=[
             {"op":"add_point","position":[1,0,2]},
             {"op":"import_project","source":patch,"mode":"mesh_and_timeline","offset":[1,0,0]},

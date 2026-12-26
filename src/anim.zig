@@ -317,7 +317,7 @@ pub const Data = struct {
     pub fn exportRange(self: *const Data) Loop {
         return self.export_range orelse .{
             .first = 1,
-            .last = if (self.export_full) self.clock.end else default_export_end,
+            .last = if (self.export_full or self.surface_end != 0) self.clock.end else default_export_end,
         };
     }
 
