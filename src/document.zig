@@ -195,8 +195,11 @@ pub const Document = struct {
         // Already validated. Clone the lattice without re-evaluating the mesh.
         if (self.patches.len > 0) {
             result.patches = try heap.dupe(patches_api.Patch, self.patches);
-            for (result.patches) |*patch| patch.controls = &.{};
-            for (result.patches, self.patches) |*patch, source| patch.controls = try heap.dupe(Vec3, source.controls);
+            for (result.patches) |*patch| {
+                patch.controls = &.{};
+                patch.keys = null;
+            }
+            for (result.patches, self.patches) |*patch, source| patch.* = try source.clone();
         }
         result.points = try heap.dupe(Point, self.pointSlice());
         result.edges = try heap.dupe(Edge, self.edgeSlice());
@@ -217,7 +220,7 @@ pub const Document = struct {
     }
 
     pub fn deinit(self: *const Document) void {
-        for (self.patches) |p| heap.free(p.controls);
+        for (self.patches) |p| p.deinit();
         heap.free(self.patches);
         heap.free(self.points);
         heap.free(self.edges);
@@ -1036,7 +1039,7 @@ pub const Document = struct {
     /// two-revision commit classification.
     pub fn controlEql(self: *const Document, other: *const Document) bool {
         if (self.patches.len != other.patches.len) return false;
-        for (self.patches, other.patches) |a, b| if (a.point != b.point or a.columns != b.columns or a.rows != b.rows or a.steps != b.steps or !storage.equal(Vec3, a.controls, b.controls)) return false;
+        for (self.patches, other.patches) |a, b| if (a.point != b.point or a.columns != b.columns or a.rows != b.rows or a.steps != b.steps or !a.keysEqual(b) or !storage.equal(Vec3, a.controls, b.controls)) return false;
         if (self.point_count != other.point_count or self.edge_count != other.edge_count or self.next_id != other.next_id or self.symmetry != other.symmetry or self.segments != other.segments or self.rings != other.rings or !std.meta.eql(self.generation, other.generation)) return false;
         for (self.pointSlice(), other.pointSlice()) |a, b| if (!std.meta.eql(a, b)) return false;
         for (self.edgeSlice(), other.edgeSlice()) |a, b| if (!std.meta.eql(a, b)) return false;
@@ -1052,7 +1055,7 @@ pub const Document = struct {
         const encoded = try std.json.Stringify.valueAlloc(a, Disk{
             // Older v6 readers have fixed geometry arrays.
             .surfaces = if (self.patches.len > 0) self.patches else null,
-            .version = if (self.patches.len > 0) 8 else if (animation == null and self.point_count <= 128 and self.edge_count <= 256) 6 else 7,
+            .version = if (patches_api.advanced(self)) 9 else if (self.patches.len > 0) 8 else if (animation == null and self.point_count <= 128 and self.edge_count <= 256) 6 else 7,
             .next_id = self.next_id,
             .symmetry = self.symmetry,
             .segments = self.segments,
@@ -1259,7 +1262,7 @@ pub const Document = struct {
                 @memcpy(doc.points[0..doc.point_count], disk.points);
                 for (disk.edges, 0..) |e, i| doc.edges[i] = .{ .a = e.a, .b = e.b, .width_scale = e.width_scale, .depth_scale = e.depth_scale, .negative = e.negative };
             },
-            6, 7, 8 => {
+            6, 7, 8, 9 => {
                 const parsed = try std.json.parseFromSlice(Disk, a, bytes, .{});
                 defer parsed.deinit();
                 const disk = parsed.value;
@@ -1269,10 +1272,11 @@ pub const Document = struct {
                 @memcpy(doc.points[0..doc.point_count], disk.points);
                 @memcpy(doc.edges[0..doc.edge_count], disk.edges);
                 for (disk.surfaces orelse &.{}) |patch| {
-                    if (disk.version != 8 or patches_api.find(&doc, patch.point) != null) return error.InvalidSurface;
+                    if (disk.version < 8 or patches_api.find(&doc, patch.point) != null) return error.InvalidSurface;
                     try patches_api.put(&doc, patch);
                 }
                 if (disk.animation) |animation| try doc.applyAnim(animation);
+                if (disk.version < 9 and patches_api.advanced(&doc)) return error.InvalidSurface;
                 // Recompute derived clock state without pruning: a file with
                 // a dangling track is rejected by validate(), not repaired.
                 doc.anim.data.fixup();
@@ -1303,7 +1307,10 @@ pub const History = struct {
     fn size(doc: *const Document) usize {
         const data = &doc.anim.data;
         var total: usize = @sizeOf(Document) + @sizeOf(*Document);
-        for (doc.patches) |patch| total += std.mem.sliceAsBytes(patch.controls).len;
+        for (doc.patches) |patch| {
+            total += std.mem.sliceAsBytes(patch.controls).len;
+            if (patch.keys) |keys| total += keys.len * (@sizeOf(patches_api.Key) + std.mem.sliceAsBytes(patch.controls).len);
+        }
         inline for (.{ doc.patches, doc.points, doc.edges, doc.anim.object_names, doc.anim.shapes, data.pool, data.tracks, data.scene.items, data.scene.links, data.scene.keys }) |buf| {
             total += std.mem.sliceAsBytes(buf).len;
         }
@@ -1451,7 +1458,7 @@ test "version migration, anisotropic profiles and subtractive structures roundtr
     defer before.deinit();
     try std.testing.expectError(error.InvalidDimensions, doc.dimensions(1, .{ 0, 1, 1 }));
     try std.testing.expect(doc.eql(&before));
-    try std.testing.expectError(error.UnsupportedVersion, Document.decode(a, "{\"version\":9,\"points\":[],\"edges\":[]}"));
+    try std.testing.expectError(error.UnsupportedVersion, Document.decode(a, "{\"version\":10,\"points\":[],\"edges\":[]}"));
 }
 
 test "object colors isolate disconnected structures and survive history and format migration" {

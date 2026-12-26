@@ -41,7 +41,9 @@ pub const RenameLayer = struct {
 pub const Edit = union(enum) {
     surface_create: struct { columns: u16, rows: u16, controls: []const Vec3, steps: u16 = 32, position: Vec3 = @splat(0), rgb: Vec3 = @splat(0.5) },
     surface_update: struct { point: u32, controls: ?[]const Vec3 = null, steps: ?u16 = null },
-    surface_attach: struct { point: u32, group: u32, child: ?[]const u8 = null, uv: [2]f32, offset: f32 = 0 },
+    surface_key: struct { point: u32, frame: u32, controls: []const Vec3 },
+    surface_unkey: struct { point: u32, frame: u32 },
+    surface_attach: struct { point: u32, group: u32, child: ?[]const u8 = null, uv: [2]f32, offset: f32 = 0, align_normal: bool = false },
     surface_detach: struct { group: u32 },
     duplicate: @import("core").compose.Duplicate,
     create_group: struct { name: []const u8, points: []const u32 = &.{}, groups: []const u32 = &.{}, parent: ?u32 = null, pivot: ?Vec3 = null, frame: u32 = 1 },
@@ -112,6 +114,8 @@ pub const Edit = union(enum) {
                 try document.patches_api.put(doc, p);
                 try document.patches_api.refresh(doc, op.point);
             },
+            .surface_key => |op| try document.patches_api.setKey(doc, op.point, op.frame, op.controls),
+            .surface_unkey => |op| try document.patches_api.setKey(doc, op.point, op.frame, null),
             .surface_attach => |op| {
                 var group = op.group;
                 if (op.child) |name| {
@@ -122,7 +126,7 @@ pub const Edit = union(enum) {
                     };
                     group = found orelse return error.InvalidGroup;
                 }
-                try document.patches_api.attach(doc, group, .{ .point = op.point, .uv = op.uv, .offset = op.offset });
+                try document.patches_api.attach(doc, group, .{ .point = op.point, .uv = op.uv, .offset = op.offset, .align_normal = if (op.align_normal) true else null });
             },
             .surface_detach => |op| try document.patches_api.attach(doc, op.group, null),
             .duplicate => |op| try @import("core").compose.duplicate(doc, op),
@@ -654,4 +658,41 @@ test "patch edits move rest pivots without extra joints and survive history" {
     try std.testing.expectEqual(@as(f32, 2.25), reopened.points[1].position[1]);
     try reopened.delete(1);
     try std.testing.expectEqual(@as(usize, 0), reopened.patches.len);
+}
+
+test "animated lattice and tilted attachment agree at a subframe after reopening" {
+    const core = @import("core");
+    const a = std.testing.allocator;
+    var doc: Document = .{ .symmetry = false };
+    defer doc.deinit();
+    var net: [16]Vec3 = undefined;
+    for (&net, 0..) |*v, i| v.* = .{ @as(f32, @floatFromInt(i % 4)) - 1, 0, @as(f32, @floatFromInt(i / 4)) - 1 };
+    try (Edit{ .surface_create = .{ .columns = 4, .rows = 4, .steps = 2, .controls = &net } }).apply(&doc);
+    try (Edit{ .surface_key = .{ .point = 1, .frame = 1, .controls = &net } }).apply(&doc);
+    for (&net) |*v| v[1] = 2 * v[0] + 2;
+    try (Edit{ .surface_key = .{ .point = 1, .frame = 10, .controls = &net } }).apply(&doc);
+    _ = try doc.add(.{ 0, 1, 0 }, 0.1);
+    try (Edit{ .create_group = .{ .points = &.{2}, .name = "Grass", .pivot = .{ 0, 0, 0 } } }).apply(&doc);
+    try (Edit{ .surface_attach = .{ .point = 1, .group = 1, .uv = .{ 0.5, 0.5 }, .align_normal = true } }).apply(&doc);
+    const bytes = try doc.encode(a);
+    defer a.free(bytes);
+    var loaded = try Document.decode(a, bytes);
+    defer loaded.deinit();
+    try std.testing.expect(doc.eql(&loaded));
+    try std.testing.expectEqual(10, loaded.anim.data.clock.end);
+    var mesh = try core.generation.generate(a, .{ .document = loaded });
+    defer mesh.deinit(a);
+    var player = core.playback.Player.init(a);
+    defer player.deinit();
+    const pose = (try player.poseFrame(&loaded, &mesh, 1, 1, 5.5)).?;
+    const mid = mesh.positions.len - 5;
+    const center = Vec3{ 0.5, 1.5, 0.5 };
+    const normal = Vec3{ -0.70710678, 0.70710678, 0 };
+    for (0..3) |i| {
+        try std.testing.expectApproxEqAbs(center[i], pose.positions[mid][i], 0.00001);
+        try std.testing.expectApproxEqAbs(normal[i], pose.normals[mid][i], 0.00001);
+        try std.testing.expectApproxEqAbs(center[i] + normal[i], pose.controls[1][i], 0.00001);
+    }
+    try (Edit{ .surface_unkey = .{ .point = 1, .frame = 10 } }).apply(&loaded);
+    try std.testing.expectEqual(1, loaded.anim.data.clock.end);
 }

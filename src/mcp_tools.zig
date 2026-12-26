@@ -353,6 +353,9 @@ pub const Context = struct {
                 if (roots[slot] != roots[i]) continue;
                 for (track.keys(data)) |key| try frames.append(ctx.a, key.frame);
             }
+            if (core.document.patches_api.find(&doc, point.id)) |patch| {
+                for (patch.keys orelse &.{}) |key| try frames.append(ctx.a, key.frame);
+            }
             std.mem.sort(u32, frames.items, {}, std.sort.asc(u32));
             var unique_count: usize = 0;
             for (frames.items) |frame| {
@@ -400,6 +403,8 @@ pub const Context = struct {
         const operations = field(args, "operations");
         try ctx.doEdits(&doc, operations);
         const roots = try doc.objectRoots(ctx.a);
+        var surface_keys: usize = 0;
+        for (doc.patches) |patch| surface_keys += if (patch.keys) |keys| keys.len else 0;
         var objects: usize = 0;
         var low = @as([3]f32, @splat(std.math.inf(f32)));
         var high = @as([3]f32, @splat(-std.math.inf(f32)));
@@ -419,7 +424,7 @@ pub const Context = struct {
             .edges = doc.edge_count,
             .objects = objects,
             .groups = data.scene.count,
-            .keys = data.used + data.scene.key_count,
+            .keys = data.used + data.scene.key_count + surface_keys,
             .point_bounds = if (doc.point_count == 0) null else .{ .min = low, .max = high },
         }) };
     }
@@ -469,7 +474,8 @@ pub const Context = struct {
                 defer doc.deinit();
                 const point = try std.json.parseFromValueLeaky(u32, ctx.a, field(args, "point"), .{});
                 const uv = try std.json.parseFromValueLeaky([2]f32, ctx.a, field(args, "uv"), .{});
-                const value = try core.document.patches_api.sample(&doc, .{ .point = point, .uv = uv });
+                const time: ?f64 = if (get(args, "frame")) |v| @floatFromInt(try frameValue(v)) else null;
+                const value = try core.document.patches_api.sampleAt(&doc, .{ .point = point, .uv = uv }, time);
                 return .{ .json = try json(ctx.a, .{ .revision = source.revision, .sample = value }) };
             },
             .model_stats => return ctx.stats(path, args),

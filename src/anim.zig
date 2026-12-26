@@ -266,6 +266,7 @@ pub const Clock = struct {
 pub const groups = @import("groups.zig");
 const empty_key: Key = .{ .frame = 0, .value = .{ .weight = 0 } };
 pub const Data = struct {
+    surface_end: u32 = 0,
     pool: []Key = &.{},
     used: usize = 0,
 
@@ -415,7 +416,7 @@ pub const Data = struct {
     }
 
     pub fn deepestFrame(self: *const Data) u32 {
-        var deepest: u32 = 1;
+        var deepest: u32 = @max(1, self.surface_end);
         for (self.scene.keys[0..self.scene.key_count]) |k| deepest = @max(k.frame, deepest);
         for (self.tracks[0..self.track_count]) |*t| {
             if (t.key_count != 0) deepest = @max(deepest, t.keys(self)[t.key_count - 1].frame);

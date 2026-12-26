@@ -68,6 +68,7 @@ fn bendChannelKeys(data: *const animation.Data, a: std.mem.Allocator, track: *co
 /// animation the document carries. Boneless, shapeless documents fall back
 /// to the static mesh profile.
 pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
+    if (document.patches_api.animated(&doc)) return error.AnimatedSurfaceRequiresProject;
     var mesh = try generation.generate(a, .{ .document = doc });
     defer mesh.deinit(a);
     var derived = try rig.derive(a, &doc);
@@ -154,7 +155,9 @@ pub fn exportFigure(a: std.mem.Allocator, doc: document.Document) ![]u8 {
         if (bone.edge != null) continue;
         if (bone.group) |id| {
             const scene = &doc.anim.data.scene;
-            if (scene.get(id).?.link.bind == null) {
+            const group = scene.get(id).?;
+            const tilted = if (group.attachment) |link| link.align_normal orelse false else false;
+            if (group.link.bind == null and !tilted) {
                 for (scene.keys[0..scene.key_count]) |key| {
                     if (key.group == id) break;
                 } else continue;

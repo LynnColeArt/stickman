@@ -1,6 +1,7 @@
 //! One bone tree per connected object. An animated object position adds a
 //! translation joint above its branches, including objects with only one point.
 const std = @import("std");
+const s = @import("surface.zig");
 const d = @import("document.zig");
 const geometry = @import("geometry");
 const m = geometry.math;
@@ -115,7 +116,22 @@ pub fn delta(doc: *const d.Document, bone: Bone, time: f64) !m.Mat4 {
     const link = if (bone.group) |id| scene.get(id).?.link else scene.links[doc.index(bone.from).?];
     const p = bone.from_pos;
     const bind = if (link.bind != null) try m.around(try link.matrix(), .{ -p[0], -p[1], -p[2] }) else m.identity;
-    if (bone.group) |id| return m.mul(bind, try scene.sample(id, time).matrix());
+    if (bone.group) |id| {
+        const local = try scene.sample(id, time).matrix();
+        const attachment = scene.get(id).?.attachment orelse return m.mul(bind, local);
+        if (doc.anim.data.surface_end == 0 and !(attachment.align_normal orelse false)) return m.mul(bind, local);
+        // The frame document borrows the already interpolated lattice.
+        const target = try d.patches_api.sample(doc, attachment);
+        var follow = try m.translation(s.sub(target.position, p));
+        if (attachment.align_normal orelse false) {
+            const n = target.normal;
+            const axis = s.V{ n[2], 0, -n[0] };
+            const len = @sqrt(s.dot(axis, axis));
+            const tilt = if (len > 0) try m.rotation(axis, std.math.atan2(@as(f64, len), @as(f64, n[1]))) else if (n[1] < 0) try m.rotation(.{ 1, 0, 0 }, std.math.pi) else m.identity;
+            follow = m.mul(follow, tilt);
+        }
+        return m.mul(bind, m.mul(follow, local));
+    }
     if (doc.anim.data.positionTrackIndex(bone.from)) |index| {
         const track = &doc.anim.data.tracks[index];
         if (track.key_count > 0) return m.mul(bind, try m.translation(try track.samplePosition(&doc.anim.data, time)));

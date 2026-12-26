@@ -1832,7 +1832,9 @@
           "surface_create": "#/$defs/SurfaceCreate",
           "surface_update": "#/$defs/SurfaceUpdate",
           "surface_attach": "#/$defs/SurfaceAttach",
-          "surface_detach": "#/$defs/SurfaceDetach"
+          "surface_detach": "#/$defs/SurfaceDetach",
+          "surface_key": "#/$defs/SurfaceKey",
+          "surface_unkey": "#/$defs/SurfaceUnkey"
         },
         "propertyName": "op"
       },
@@ -1938,6 +1940,12 @@
         },
         {
           "$ref": "#/$defs/SurfaceDetach"
+        },
+        {
+          "$ref": "#/$defs/SurfaceKey"
+        },
+        {
+          "$ref": "#/$defs/SurfaceUnkey"
         }
       ]
     },
@@ -2113,6 +2121,11 @@
         },
         "child": {
           "type": "string"
+        },
+        "align_normal": {
+          "type": "boolean",
+          "default": false,
+          "description": "Tilt group +Y onto the sampled normal before local motion."
         }
       },
       "required": [
@@ -2147,6 +2160,85 @@
       "required": [
         "op",
         "group"
+      ]
+    },
+    "SurfaceKey": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "surface_key"
+        },
+        "point": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            {
+              "type": "string",
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$"
+            }
+          ]
+        },
+        "frame": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "controls": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3
+          },
+          "minItems": 16,
+          "maxItems": 4096,
+          "description": "Row-major local XYZ controls, u fastest. Outer rows and columns provide cubic support."
+        }
+      },
+      "required": [
+        "op",
+        "point",
+        "frame",
+        "controls"
+      ]
+    },
+    "SurfaceUnkey": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "op": {
+          "const": "surface_unkey"
+        },
+        "point": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            {
+              "type": "string",
+              "pattern": "^@[A-Za-z_][A-Za-z0-9_-]{0,63}$"
+            }
+          ]
+        },
+        "frame": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "op",
+        "point",
+        "frame"
       ]
     }
   },
@@ -4994,7 +5086,7 @@
     },
     {
       "name": "surface_sample",
-      "description": "Evaluate rest position, analytic tangents and unit normal at normalized UV.",
+      "description": "Evaluate position, tangents and unit normal at normalized UV. Optional frame samples the keyed lattice. Omit for rest.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5017,6 +5109,11 @@
           },
           "expected_revision": {
             "type": "string"
+          },
+          "frame": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
           }
         },
         "required": [

@@ -91,11 +91,22 @@ async def check(workspace: Path) -> None:
         assert raised["model"]["points"][1]["position"] == [0.5,1,0.5]
         await call("model_preview", path=patch, view={"fit":True})
         await call("model_export", path=patch, output="terrain.glb")
+        moving = (await call("model_edit", path=patch, expected_revision=raised["revision"], operations=[
+            {"op":"surface_key", "point":1, "frame":9, "controls":[[x,x,z] for x,_,z in net]},
+            {"op":"surface_key", "point":1, "frame":1, "controls":net},
+            {"op":"surface_attach", "point":1, "group":1, "uv":[0.5,0.5], "align_normal":True},
+        ])).structuredContent
+        assert moving["model"]["version"] == 9
+        assert (await call("model_stats", path=patch)).structuredContent["keys"] == 2
+        halfway = (await call("surface_sample", path=patch, point=1, uv=[0.5,0.5], frame=5)).structuredContent
+        assert halfway["sample"]["position"] == [0.5,0.25,0.5]
+        await call("model_export", "AnimatedSurfaceRequiresProject", path=patch, output="moving.glb")
         copied = (await call("model_new",path="garden-surface.stick",operations=[
             {"op":"add_point","position":[1,0,2]},
             {"op":"import_project","source":patch,"mode":"mesh_and_timeline","offset":[1,0,0]},
         ])).structuredContent["model"]
         assert copied["surfaces"][0]["point"] == 2
+        assert [k["frame"] for k in copied["surfaces"][0]["keys"]] == [1,9]
         assert copied["animation"]["hierarchy"]["groups"][1]["attachment"]["point"] == 2
 
         inspected = await call("model_info", path=legacy.name)

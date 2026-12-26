@@ -569,6 +569,11 @@ fn drawStrip(_: ?*c.GtkWidget, cr: ?*c.cairo_t, _: ?*anyopaque) callconv(.c) c.g
             }
             continue;
         }
+        if (row.object) {
+            if (core.document.patches_api.find(doc, row.layer.?)) |patch| {
+                for (patch.keys orelse &.{}) |key| painter.key(i, key.frame, panel.playhead == key.frame);
+            }
+        }
         if (row.object) for (data.tracks[0..data.track_count]) |*track| {
             if (track.kind != .bend or roots[doc.index(track.edge[0]).?] != row.layer.?) continue;
             for (track.keys(data)) |key| painter.key(i, key.frame, false);

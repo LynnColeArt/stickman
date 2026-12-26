@@ -209,6 +209,7 @@ fn transfer(dst: *Document, src: *const Document, pick: Duplicate, wrapper: ?[]c
     for (src.patches) |p| if (ids.get(p.point)) |mapped| {
         var patch = p;
         patch.point = mapped;
+        if (!animated) patch.keys = null;
         try d.patches_api.put(dst, patch);
     };
     for (scene.items[first_group..scene.count]) |*g| if (g.attachment) |*link| {

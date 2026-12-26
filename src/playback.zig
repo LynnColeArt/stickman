@@ -125,10 +125,22 @@ pub fn poseInto(
         if (accum.len != 0) a.free(accum.*);
         accum.* = try a.alloc([3]f32, mesh.normals.len);
     }
+    // Blend each net once per frame. The rig and the open mesh share it.
+    var frame_arena = std.heap.ArenaAllocator.init(a);
+    defer frame_arena.deinit();
+    const arena = frame_arena.allocator();
+    var frame = doc.*;
+    const moving = doc.anim.data.surface_end > 0;
+    if (moving) {
+        frame.patches = try arena.dupe(d.patches_api.Patch, doc.patches);
+        for (frame.patches) |*patch| if (patch.keys != null) {
+            patch.controls = patch.at(time, try arena.alloc(Vec3, patch.controls.len));
+        };
+    }
     const count = rig.boneCount();
     const deltas = try a.alloc(m.Mat4, count);
     defer a.free(deltas);
-    for (rig.bones, deltas) |bone, *out_delta| out_delta.* = if (bone.edge == null) try rig_mod.delta(doc, bone, time) else m.identity;
+    for (rig.bones, deltas) |bone, *out_delta| out_delta.* = if (bone.edge == null) try rig_mod.delta(&frame, bone, time) else m.identity;
     for (doc.anim.data.tracks[0..doc.anim.data.track_count]) |*track| {
         if (track.key_count == 0) continue;
         switch (track.kind) {
@@ -156,12 +168,29 @@ pub fn poseInto(
         }
     }
     const input: []const Vec3 = blk: {
-        if (layers.len == 0) break :blk mesh.positions;
+        if (layers.len == 0 and !moving) break :blk mesh.positions;
         if (composed.len != mesh.positions.len) {
             if (composed.len != 0) a.free(composed.*);
             composed.* = try a.alloc(Vec3, mesh.positions.len);
         }
         @memcpy(composed.*, mesh.positions);
+        if (moving) {
+            @memcpy(pose_val.normals, mesh.normals);
+            for (frame.patches, 0..) |patch, i| {
+                if (patch.keys == null) continue;
+                const base = mesh.sources[doc.point_count + doc.edge_count + i].first_vertex;
+                const origin = doc.points[doc.index(patch.point).?].position;
+                const grid = try patch.grid();
+                const n: usize = patch.steps;
+                const scale: f64 = 1 / @as(f64, @floatFromInt(n));
+                for (0..n + 1) |j| for (0..n + 1) |k| {
+                    const at = base + j * (n + 1) + k;
+                    const v = try grid.sample(@as(f64, @floatFromInt(k)) * scale, @as(f64, @floatFromInt(j)) * scale);
+                    composed.*[at] = s.add(origin, v.position);
+                    pose_val.normals[at] = v.normal;
+                };
+            }
+        }
         for (layers) |layer| {
             if (layer.weight <= 0) continue;
             if (layer.deltas.len != mesh.positions.len) return error.CorrespondenceLost;
@@ -177,7 +206,7 @@ pub fn poseInto(
     for (accum.*) |*row| row.* = .{ 0, 0, 0 };
     for (weights) |influence| {
         const skin = palette.skin[influence.group];
-        const source = mesh.normals[influence.vertex];
+        const source = if (moving) pose_val.normals[influence.vertex] else mesh.normals[influence.vertex];
         const target = &accum.*[influence.vertex];
         for (0..3) |axis| {
             target[axis] += influence.weight * @as(f32, @floatCast(
@@ -188,7 +217,7 @@ pub fn poseInto(
     for (pose_val.normals, 0..) |*posed_normal, i| {
         const row = accum.*[i];
         const length = @sqrt(row[0] * row[0] + row[1] * row[1] + row[2] * row[2]);
-        posed_normal.* = if (length > 1e-9) .{ row[0] / length, row[1] / length, row[2] / length } else mesh.normals[i];
+        posed_normal.* = if (length > 1e-9) .{ row[0] / length, row[1] / length, row[2] / length } else if (moving) posed_normal.* else mesh.normals[i];
     }
 }
 
@@ -334,7 +363,7 @@ pub const Player = struct {
     }
 
     pub fn poseFrame(self: *Player, doc: *const d.Document, mesh: *const s.Mesh, geometry_revision: u64, animation_revision: u64, time: f64) !?*const Pose {
-        if (doc.point_count == 0 or (doc.anim.data.track_count == 0 and !doc.anim.data.scene.active())) {
+        if (doc.point_count == 0 or (doc.anim.data.track_count == 0 and !doc.anim.data.scene.active() and doc.anim.data.surface_end == 0)) {
             self.dropPosed();
             return null;
         }

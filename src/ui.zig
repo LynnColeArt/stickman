@@ -633,7 +633,7 @@ fn startPlayback() void {
         status("Add points first — animation deforms the generated surface");
         return;
     }
-    if (app.doc.anim.data.track_count == 0 and app.doc.anim.data.scene.key_count == 0) {
+    if (app.doc.anim.data.track_count == 0 and app.doc.anim.data.scene.key_count == 0 and app.doc.anim.data.surface_end == 0) {
         status("Add a keyframe to play the timeline");
         return;
     }
@@ -1018,7 +1018,7 @@ fn cancelDrag() void {
 }
 fn poseEditing() bool {
     const panel = app.panel orelse return false;
-    return !panel.rest_edit and (panel.playhead > 1 or app.doc.anim.data.track_count != 0 or app.doc.anim.data.scene.active());
+    return !panel.rest_edit and (panel.playhead > 1 or app.doc.anim.data.surface_end > 0 or app.doc.anim.data.track_count != 0 or app.doc.anim.data.scene.active());
 }
 
 fn beginPositionKey(id: u32) void {
@@ -1682,7 +1682,7 @@ fn importMode(source: *const D) ?core.compose.Mode {
     const mesh: c_int = 1;
     const timeline: c_int = 2;
     const data = &source.anim.data;
-    if (data.track_count == 0 and data.scene.key_count == 0 and source.anim.shape_count == 0) return .mesh_only;
+    if (data.track_count == 0 and data.scene.key_count == 0 and source.anim.shape_count == 0 and data.surface_end == 0) return .mesh_only;
     const dialog = c.gtk_message_dialog_new(@ptrCast(app.window), c.GTK_DIALOG_MODAL, c.GTK_MESSAGE_QUESTION, c.GTK_BUTTONS_NONE, "%s", @as([*:0]const u8, "Import mesh only, or mesh and timeline?"));
     defer c.gtk_widget_destroy(dialog);
     c.gtk_message_dialog_format_secondary_text(@ptrCast(dialog), "%s", @as([*:0]const u8, "Both options add an editable group. Mesh only uses the rest pose. Mesh and timeline keeps the original keyframes at your project's frame rate."));

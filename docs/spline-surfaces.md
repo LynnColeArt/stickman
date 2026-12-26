@@ -1,7 +1,8 @@
 # Spline surfaces and group attachments
 
 Build the editor and MCP server from this checkout with Zig 0.16.0.
-Both ends of a shared session must support version 8 projects.
+Use matching builds for shared sessions. Static surfaces use version 8.
+Keyed surfaces and normal alignment require version 9.
 
 In **Surface → Regular**, choose **Add spline plane** for a six-meter
 square with a 9 × 9 control lattice. Use **Sculpt spline** to raise or
@@ -10,7 +11,7 @@ The radius is in parameter space. A smooth falloff weights the controls,
 so a small radius between controls can miss all of them.
 
 Choose **Attach or detach group** to snap an existing group's pivot to a
-surface sample. The group keeps its orientation. Offset moves it along the
+surface sample. By default the group keeps its orientation. Check **Align group +Y** to tilt it with the slope. Offset moves it along the
 surface normal. Sculpting again translates its rest geometry and pivots.
 Detach keeps the current placement. Undo and redo include these operations.
 
@@ -58,12 +59,34 @@ are (S+1)² vertices and 2S² triangles, subject to the scene triangle budget.
 Open patches cannot be connected to branches, mirrored or fused. Each patch
 uses one point, independent of the tessellation. Group joints still count.
 
-Attachments are rest edits. Each change translates the bound subtree so
-its pivot matches S(u,v) + offset × normal. The normal is analytical, so
-contact with a coarse triangle approximation can differ slightly. Existing
-animation runs afterward. This version has no per-frame lattice keys,
-orientation tracking or constraint solver for separately animated ancestors.
-Use a common parent when moving a patch and its plants together on the
-timeline. Bindings cannot nest or contain a surface. GLB carries the
-tessellated mesh and animation. Keep the .stick project for editable
-lattices and attachments. Scenes without patches still use v6/v7.
+## Animate the lattice
+
+In **Sculpt spline**, set displacement to zero and click **Key frame 1**
+to capture the starting lattice. Seek to frame 49 and key a displacement.
+Seek to frame 97 and key the inverse displacement with the same center and
+radius to close the loop. The object row shows the keys. **Remove key**
+removes the key at the playhead. **Apply** edits the rest lattice only.
+
+In MCP use `surface_key` with `point`, one-based `frame` and `controls`
+to insert or replace an absolute local lattice. Use `surface_unkey` with
+`point` and `frame` to remove it. Include `frame` in `surface_sample` to
+evaluate the keyed lattice. Omit it to inspect the rest surface.
+
+Playback linearly interpolates all XYZ coordinates between keys and holds
+the first and last outside the keyed interval. Keep the lattice regular
+throughout the motion. A fold that collapses a tangent can make a frame
+undefined. The surface keeps its topology throughout playback.
+
+Each attached pivot follows S(u,v) + offset × normal. Set `align_normal`
+to true in `surface_attach` for the shortest rotation from +Y to the
+analytical normal. At exactly −Y the rotation uses X. Local group motion
+and branch bends run on top. Rest edits translate the subtree. Detaching
+clears the constraint and leaves the rest placement. A coarse triangle
+mesh can differ slightly from analytical contact.
+
+Use a common parent for global transforms. Independent transforms on
+the surface's ancestors do not propagate to the attached group. Bindings
+cannot nest or contain a surface. GLB supports static lattices. Export
+rejects keyed lattices to prevent silent loss of motion. Keep the .stick
+project for editable controls and bindings. Scenes without patches still
+use v6/v7.

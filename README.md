@@ -10,7 +10,7 @@ Stick Man 0.6.0 adds an embedded MCP modeling guide, private edit previews witho
 
 ## Spline surfaces (source build)
 
-Create and sculpt regular B-spline patches in the Surface inspector. Attach groups by UV and offset, or call the same operations through MCP. [Editor and MCP example](docs/spline-surfaces.md)
+Create, sculpt and key B-spline patches in the Surface inspector. Attach groups by UV and offset with optional normal alignment. The same operations are available over MCP. Animated surfaces require v9 projects and do not export to GLB. [Editor and MCP example](docs/spline-surfaces.md)
 
 ## MCP gallery
 

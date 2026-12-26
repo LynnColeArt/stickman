@@ -76,6 +76,15 @@ fn dialog(binding: bool) void {
         ui.pack(box, groups, false);
         _ = c.gtk_dialog_add_button(@ptrCast(win), "Detach", 1);
     }
+    const tilt = if (binding) c.gtk_check_button_new_with_label("Align group +Y to surface normal") else null;
+    const frame = if (app.panel) |panel| panel.playhead else 1;
+    if (binding) {
+        ui.pack(box, tilt, false);
+    } else {
+        const text = std.fmt.bufPrintZ(&buf, "Key frame {d}", .{frame}) catch unreachable;
+        _ = c.gtk_dialog_add_button(@ptrCast(win), text, 2);
+        _ = c.gtk_dialog_add_button(@ptrCast(win), "Remove key", 3);
+    }
     const u = field(box, "U", 0, 1, 0.5);
     const v = field(box, "V", 0, 1, 0.5);
     const strength = field(box, if (binding) "Normal offset (m)" else "Y displacement (m)", -20, 20, if (binding) 0 else 0.5);
@@ -84,14 +93,17 @@ fn dialog(binding: bool) void {
     _ = c.gtk_dialog_add_button(@ptrCast(win), "Apply", c.GTK_RESPONSE_ACCEPT);
     c.gtk_widget_show_all(win);
     const result = c.gtk_dialog_run(@ptrCast(win));
-    if (result != c.GTK_RESPONSE_ACCEPT and result != 1) return;
+    if (result != c.GTK_RESPONSE_ACCEPT and result != 1 and result != 2 and result != 3) return;
     const patch = app.doc.patches[@intCast(c.gtk_combo_box_get_active(patches))];
     if (binding) {
         const id = scene.items[@intCast(c.gtk_combo_box_get_active(groups))].id;
         if (result == 1) return submit(.{ .surface_detach = .{ .group = id } });
-        return submit(.{ .surface_attach = .{ .point = patch.point, .group = id, .uv = .{ read(u), read(v) }, .offset = read(strength) } });
+        return submit(.{ .surface_attach = .{ .point = patch.point, .group = id, .uv = .{ read(u), read(v) }, .offset = read(strength), .align_normal = c.gtk_toggle_button_get_active(@ptrCast(tilt)) != 0 } });
     }
-    const net = app.a.dupe(V, patch.controls) catch |err| return ui.report(err);
+    if (result == 3) return submit(.{ .surface_unkey = .{ .point = patch.point, .frame = frame } });
+    var buf_net: [4096]V = undefined;
+    const base = if (result == 2) patch.at(@floatFromInt(frame), &buf_net) else patch.controls;
+    const net = app.a.dupe(V, base) catch |err| return ui.report(err);
     defer app.a.free(net);
     const r = read(radius);
     const center = [2]f32{ read(u), read(v) };
@@ -102,5 +114,6 @@ fn dialog(binding: bool) void {
         const w = @max(0, 1 - (x * x + z * z) / (r * r));
         p[1] += delta * w * w;
     }
+    if (result == 2) return submit(.{ .surface_key = .{ .point = patch.point, .frame = frame, .controls = net } });
     submit(.{ .surface_update = .{ .point = patch.point, .controls = net } });
 }
