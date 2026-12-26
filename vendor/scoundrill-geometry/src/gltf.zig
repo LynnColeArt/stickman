@@ -88,12 +88,13 @@ const Writer = struct {
         return self.finish(offset, flat.len * 4, flat.len / components, 5126, kind, if (bounds) flat else null, components, target);
     }
     // A morph often touches just one island of a much larger skinned mesh.
-    fn morph(self: *Writer, rows: []const g.Vec3, bounds: bool) !usize {
+    fn morph(self: *Writer, backing: A, rows: MorphRows, bounds: bool) !usize {
         const zero: g.Vec3 = @splat(0);
         var count: usize = 0;
         var low = zero;
         var high = zero;
-        for (rows) |v| {
+        for (rows.sources) |id| {
+            const v = rows.at(id);
             if (!std.meta.eql(v, zero)) count += 1;
             for (v, 0..) |x, j| {
                 if (!std.math.isFinite(x)) return error.NonFiniteGltf;
@@ -101,17 +102,24 @@ const Writer = struct {
                 high[j] = @max(x, high[j]);
             }
         }
-        if (rows.len < 64 or count * 4 >= rows.len * 3) return self.floats(try flatten(self.a, rows), 3, "VEC3", bounds);
+        const n = rows.sources.len;
+        if (n < 64 or count * 4 >= n * 3) {
+            const dense = try backing.alloc(g.Vec3, n);
+            defer backing.free(dense);
+            for (dense, rows.sources) |*v, id| v.* = rows.at(id);
+            return self.floats(try flatten(self.a, dense), 3, "VEC3", bounds);
+        }
         const offset = self.len;
-        for (rows, 0..) |v, i| if (!std.meta.eql(v, zero)) {
+        for (rows.sources, 0..) |id, i| if (!std.meta.eql(rows.at(id), zero)) {
             try self.word(@intCast(i));
         };
         // Even a completely stationary target needs a positive sparse count.
         if (count == 0) try self.word(0);
         const start = self.len;
-        for (rows) |v| if (!std.meta.eql(v, zero)) {
-            for (v) |x| try self.word(@bitCast(x));
-        };
+        for (rows.sources) |id| {
+            const v = rows.at(id);
+            if (!std.meta.eql(v, zero)) for (v) |x| try self.word(@bitCast(x));
+        }
         if (count == 0) for (0..3) |_| try self.word(0);
         const index = self.views.array.items.len;
         try append(self.a, &self.views, .{ .buffer = 0, .byteOffset = offset, .byteLength = start - offset });
@@ -119,7 +127,7 @@ const Writer = struct {
         var accessor = object(self.a);
         try set(self.a, &accessor, "type", "VEC3");
         try set(self.a, &accessor, "componentType", 5126);
-        try set(self.a, &accessor, "count", rows.len);
+        try set(self.a, &accessor, "count", n);
         try set(self.a, &accessor, "sparse", Sparse{ .count = @max(count, 1), .indices = .{ .bufferView = index, .componentType = 5125 }, .values = .{ .bufferView = index + 1 } });
         if (bounds) {
             try set(self.a, &accessor, "min", low);
@@ -136,14 +144,6 @@ const Writer = struct {
         }
         self.len += ids.len * 4;
         return self.finish(offset, ids.len * 4, ids.len, 5125, "SCALAR", null, 1, 34963);
-    }
-    fn joints(self: *Writer, ids: []const [4]u16) !usize {
-        const offset = self.len;
-        for (ids) |row| for (row) |id| {
-            if (self.sink) |sink| try sink.writeInt(u16, id, .little);
-            self.len += 2;
-        };
-        return self.finish(offset, ids.len * 8, ids.len, 5123, "VEC4", null, 4, 34962);
     }
     fn finish(self: *Writer, offset: usize, length: usize, count: usize, component: u32, kind: []const u8, bounds: ?[]const f32, components: usize, target: ?u32) !usize {
         const view_id = self.views.array.items.len;
@@ -388,9 +388,16 @@ pub fn encode(backing: A, asset: Asset) ![]u8 {
     return json.toOwnedSlice();
 }
 
-fn gatherDeltas(rows: []g.Vec3, sources: []const u32, first: usize, deltas: []const g.Vec3) void {
-    for (rows, sources) |*out, id| out.* = if (id >= first and id - first < deltas.len) deltas[id - first] else @splat(0);
-}
+const MorphRows = struct {
+    sources: []const u32,
+    first: usize,
+    deltas: []const g.Vec3,
+
+    fn at(self: MorphRows, id: u32) g.Vec3 {
+        if (id < self.first or id - self.first >= self.deltas.len) return @splat(0);
+        return self.deltas[id - self.first];
+    }
+};
 
 /// A single-index triangle mesh already identifies all attribute seams.
 /// Keep the first-use permutation and borrow the source data. More general
@@ -429,7 +436,7 @@ const Layout = struct {
         if (implicit and (mesh.corner_normals.len != 0 or mesh.normal_coordinates.len != mesh.positions.len)) return error.InvalidNormalCount;
         const ids = try temp.alloc(u32, mesh.positions.len);
         @memset(ids, unused);
-        const order = try temp.alloc(u32, mesh.positions.len);
+        const order = try a.alloc(u32, mesh.positions.len);
         const indices = mesh.corner_vertices;
         var count: usize = 0;
         for (indices) |source| {
@@ -439,20 +446,39 @@ const Layout = struct {
                 count += 1;
             }
         }
-        const layers = try a.alloc(g.attributes.Layer, mesh.attributes.len);
-        for (mesh.attributes, layers) |layer, *out| {
-            out.* = layer;
-            out.data = switch (layer.data) {
-                inline else => |values, tag| blk: {
-                    const gathered = try a.alloc(std.meta.Child(@TypeOf(values)), count);
-                    for (gathered, order[0..count]) |*v, id| v.* = values[id];
-                    break :blk @unionInit(g.attributes.Data, @tagName(tag), gathered);
-                },
-            };
-        }
         const draws = try temp.alloc(g.render.Draw, 1);
         draws[0] = .{ .material = null, .first_index = 0, .index_count = @intCast(indices.len) };
-        return .{ .vertex_sources = order[0..count], .indices = indices, .draws = draws, .attributes = layers, .weights = mesh.weights, .remap = ids };
+        return .{ .vertex_sources = order[0..count], .indices = indices, .draws = draws, .attributes = mesh.attributes, .weights = mesh.weights, .remap = ids };
+    }
+};
+
+// Indexed layers stay in source order. Use the same permutation for the
+// binary vertex attributes and their lossless JSON counterparts.
+const AttributeLayers = struct {
+    layers: []const g.attributes.Layer,
+    order: ?[]const u32,
+
+    pub fn jsonStringify(self: AttributeLayers, json: *std.json.Stringify) !void {
+        const order = self.order orelse return json.write(self.layers);
+        try json.beginArray();
+        for (self.layers) |layer| {
+            try json.beginObject();
+            inline for (.{ "name", "domain", "interpolation" }) |field| {
+                try json.objectField(field);
+                try json.write(@field(layer, field));
+            }
+            try json.objectField("data");
+            try json.beginObject();
+            try json.objectField(@tagName(layer.data));
+            try json.beginArray();
+            switch (layer.data) {
+                inline else => |values| for (order) |id| try json.write(values[id]),
+            }
+            try json.endArray();
+            try json.endObject();
+            try json.endObject();
+        }
+        try json.endArray();
     }
 };
 
@@ -480,25 +506,24 @@ fn packAttributes(writer: *Writer, backing: A, temp: A, asset: Asset, rendered: 
     const a = writer.a;
     const n = rendered.vertex_sources.len;
     var attributes = object(a);
-    const positions = try backing.alloc(g.Vec3, n);
-    defer backing.free(positions);
-    const normals = try backing.alloc(g.Vec3, n);
-    defer backing.free(normals);
+    const column = try backing.alloc(g.Vec3, n);
+    defer backing.free(column);
     if (rendered.remap != null) {
-        for (rendered.vertex_sources, positions, normals) |source, *position, *normal| {
-            position.* = asset.mesh.positions[source];
+        for (rendered.vertex_sources, column) |source, *pos| pos.* = asset.mesh.positions[source];
+    } else for (rendered.vertices, column) |v, *pos| {
+        if (v.flags & g.render.has_normal == 0) return error.InvalidGltfNormal;
+        pos.* = v.position;
+    }
+    try set(a, &attributes, "POSITION", try writer.floats(try flatten(temp, column), 3, "VEC3", true));
+    if (rendered.remap != null) {
+        for (rendered.vertex_sources, column) |source, *normal| {
             const v = asset.mesh.normal_coordinates[source];
             const unit = g.render.normalized(.{ v[0], v[1], v[2] });
             normal.* = .{ @floatCast(unit[0]), @floatCast(unit[1]), @floatCast(unit[2]) };
             if (std.meta.eql(normal.*, g.Vec3{ 0, 0, 0 })) return error.InvalidGltfNormal;
         }
-    } else for (rendered.vertices, positions, normals) |v, *pos, *normal| {
-        if (v.flags & g.render.has_normal == 0) return error.InvalidGltfNormal;
-        pos.* = v.position;
-        normal.* = v.normal;
-    }
-    try set(a, &attributes, "POSITION", try writer.floats(try flatten(temp, positions), 3, "VEC3", true));
-    try set(a, &attributes, "NORMAL", try writer.floats(try flatten(temp, normals), 3, "VEC3", false));
+    } else for (rendered.vertices, column) |v, *normal| normal.* = v.normal;
+    try set(a, &attributes, "NORMAL", try writer.floats(try flatten(temp, column), 3, "VEC3", false));
     var uv_count: usize = 0;
     var all_tangent = true;
     for (rendered.vertices) |v| {
@@ -515,17 +540,20 @@ fn packAttributes(writer: *Writer, backing: A, temp: A, asset: Asset, rendered: 
         var found = false;
         for (rendered.attributes) |layer| if (std.mem.eql(u8, layer.name, name)) {
             if (layer.data != .color4) return error.InvalidGltfTangent;
-            for (layer.data.color4, 0..) |t, i| {
+            const offset = writer.len;
+            for (rendered.vertex_sources, 0..) |source, i| {
+                const t = layer.data.color4[if (rendered.remap != null) source else i];
                 if (t[3] != 1 and t[3] != -1) return error.InvalidGltfTangent;
                 var length: f64 = 0;
                 var dot: f64 = 0;
                 for (0..3) |axis| {
                     length += @as(f64, t[axis]) * t[axis];
-                    dot += @as(f64, t[axis]) * normals[i][axis];
+                    dot += @as(f64, t[axis]) * column[i][axis];
                 }
                 if (@abs(length - 1) > 1e-5 or @abs(dot) > 1e-5) return error.InvalidGltfTangent;
+                for (t) |x| try writer.word(@bitCast(x));
             }
-            try set(a, &attributes, "TANGENT", try writer.floats(try flatten(temp, layer.data.color4), 4, "VEC4", false));
+            try set(a, &attributes, "TANGENT", try writer.finish(offset, n * 16, n, 5126, "VEC4", null, 4, 34962));
             found = true;
         };
         if (!found) return error.InvalidGltfTangent;
@@ -541,12 +569,88 @@ fn packAttributes(writer: *Writer, backing: A, temp: A, asset: Asset, rendered: 
                 break layer.data.color4;
             }
         } else return error.UnknownRenderColor;
-        for (colors) |color| for (color) |x| {
-            if (x < 0 or x > 1) return error.InvalidGltfColor;
-        };
-        try set(a, &attributes, "COLOR_0", try writer.floats(try flatten(temp, colors), 4, "VEC4", false));
+        const offset = writer.len;
+        for (rendered.vertex_sources, 0..) |source, i| {
+            const color = colors[if (rendered.remap != null) source else i];
+            for (color) |x| {
+                if (x < 0 or x > 1) return error.InvalidGltfColor;
+                try writer.word(@bitCast(x));
+            }
+        }
+        try set(a, &attributes, "COLOR_0", try writer.finish(offset, n * 16, n, 5126, "VEC4", null, 4, 34962));
     }
     return attributes;
+}
+
+// Keep transforms typed through serialization instead of building a JSON
+// object tree for every bone. Field order is part of our deterministic output.
+const OutputNode = struct {
+    mesh: ?u32 = null,
+    name: []const u8,
+    skin: ?u32 = null,
+    matrix: ?[16]f64 = null,
+    translation: ?[3]f64 = null,
+    rotation: ?[4]f64 = null,
+    scale: ?[3]f64 = null,
+    children: ?[]const u32 = null,
+};
+
+// Link influences in input order. GLB separates joints and weights, so walk
+// the chains twice and keep just one padded VEC4 row live at a time.
+fn packSkin(writer: *Writer, backing: A, rendered: Layout, attributes: *V) !void {
+    const n = rendered.vertex_sources.len;
+    const end = std.math.maxInt(u32);
+    if (rendered.weights.len > end) return error.GltfTooLarge;
+    const heads = try backing.alloc(u32, n);
+    defer backing.free(heads);
+    @memset(heads, end);
+    const next = try backing.alloc(u32, rendered.weights.len);
+    defer backing.free(next);
+    var i = rendered.weights.len;
+    while (i != 0) {
+        i -= 1;
+        const w = rendered.weights[i];
+        if (w.weight == 0) continue;
+        const vertex = if (rendered.remap) |map| map[w.vertex] else w.vertex;
+        if (vertex == Layout.unused) continue;
+        next[i] = heads[vertex];
+        heads[vertex] = @intCast(i);
+    }
+
+    const joints = writer.len;
+    for (heads) |head| {
+        var ids: [4]u16 = @splat(0);
+        var count: usize = 0;
+        var sum: f64 = 0;
+        var link = head;
+        while (link != end) : (link = next[link]) {
+            const w = rendered.weights[link];
+            if (count == 4) return error.TooManyGltfInfluences;
+            for (ids[0..count]) |id| if (id == w.group) return error.DuplicateInfluence;
+            ids[count] = @intCast(w.group);
+            count += 1;
+            sum += w.weight;
+        }
+        if (count == 0) return error.UnweightedGltfVertex;
+        if (@abs(sum - 1) > 2e-7 * @as(f64, @floatFromInt(count))) return error.UnnormalizedGltfWeights;
+        if (writer.sink) |out| for (ids) |id| try out.writeInt(u16, id, .little);
+    }
+    writer.len += n * 8;
+    try set(writer.a, attributes, "JOINTS_0", try writer.finish(joints, n * 8, n, 5123, "VEC4", null, 4, 34962));
+
+    const weights = writer.len;
+    if (writer.sink) |out| {
+        for (heads) |head| {
+            var link = head;
+            for (0..4) |_| {
+                const weight: f32 = if (link == end) 0 else rendered.weights[link].weight;
+                try out.writeInt(u32, @bitCast(weight), .little);
+                if (link != end) link = next[link];
+            }
+        }
+    }
+    writer.len += n * 16;
+    try set(writer.a, attributes, "WEIGHTS_0", try writer.finish(weights, n * 16, n, 5126, "VEC4", null, 4, 34962));
 }
 
 // GLB orders the JSON before the data it describes. Plan the accessors
@@ -569,12 +673,11 @@ fn encodeAsset(backing: A, asset: Asset, implicit: bool, comptime pass: Pass, ou
         .header => null,
         .payload => out,
     });
-    const n = rendered.vertex_sources.len;
     var attributes = try packAttributes(&writer, backing, temp, asset, rendered);
-    var nodes = array(a);
-    var mesh_node = object(a);
-    try set(a, &mesh_node, "mesh", @as(u32, 0));
-    try set(a, &mesh_node, "name", asset.node_name orelse asset.name);
+    const joint_count = if (asset.skeleton) |sk| sk.parents.len else 0;
+    if (joint_count > 65535) return error.InvalidGltfSkin;
+    const nodes = try a.alloc(OutputNode, 1 + joint_count);
+    nodes[0] = .{ .mesh = 0, .name = asset.node_name orelse asset.name };
     var skins = array(a);
     var scene_nodes = array(a);
     try append(a, &scene_nodes, @as(u32, 0));
@@ -589,67 +692,31 @@ fn encodeAsset(backing: A, asset: Asset, implicit: bool, comptime pass: Pass, ou
             _ = try g.math.inverse(bind);
             inverse[i] = columnMajor(bind);
         }
-        {
-            const ids = try backing.alloc([4]u16, n);
-            defer backing.free(ids);
-            const weights = try backing.alloc([4]f32, n);
-            defer backing.free(weights);
-            const counts = try backing.alloc(u8, n);
-            defer backing.free(counts);
-            @memset(ids, .{ 0, 0, 0, 0 });
-            @memset(weights, .{ 0, 0, 0, 0 });
-            @memset(counts, 0);
-            for (rendered.weights) |w| {
-                if (w.weight == 0) continue;
-                const vertex = if (rendered.remap) |map| map[w.vertex] else w.vertex;
-                if (vertex == Layout.unused) continue;
-                const count = counts[vertex];
-                if (count == 4) return error.TooManyGltfInfluences;
-                for (0..count) |j| if (ids[vertex][j] == w.group) return error.DuplicateInfluence;
-                ids[vertex][count] = @intCast(w.group);
-                weights[vertex][count] = w.weight;
-                counts[vertex] += 1;
-            }
-            for (weights) |row| {
-                var sum: f64 = 0;
-                var count: u32 = 0;
-                for (row) |w| {
-                    sum += w;
-                    if (w > 0) count += 1;
-                }
-                if (count == 0) return error.UnweightedGltfVertex;
-                if (@abs(sum - 1) > 2e-7 * @as(f64, @floatFromInt(count))) return error.UnnormalizedGltfWeights;
-            }
-            try set(a, &attributes, "JOINTS_0", try writer.joints(ids));
-            try set(a, &attributes, "WEIGHTS_0", try writer.floats(try flatten(temp, weights), 4, "VEC4", false));
+        try packSkin(&writer, backing, rendered, &attributes);
+        nodes[0].skin = 0;
+        const animated_joints = try animatedTargets(temp, asset.animations, joint_count);
+        const joints = try a.alloc(u32, joint_count);
+        const children = try temp.alloc(std.ArrayList(u32), joint_count);
+        @memset(children, .empty);
+        // worldTransforms already checked the hierarchy. Append in node
+        // order so sibling ordering is stable, including forward references.
+        for (skeleton.parents, 0..) |parent, i| {
+            joints[i] = @intCast(i + 1);
+            if (parent) |id| try children[id].append(a, joints[i]) else try append(a, &scene_nodes, joints[i]);
         }
-        try set(a, &mesh_node, "skin", @as(u32, 0));
-        try nodes.array.append(mesh_node);
-        var joints = array(a);
-        const animated_joints = try animatedTargets(a, asset.animations, skeleton.parents.len);
-        for (skeleton.parents, skeleton.rest_local, 0..) |parent, matrix, i| {
+        for (skeleton.rest_local, nodes[1..], 0..) |matrix, *node, i| {
             try g.math.validateAffine(matrix);
-            var node = object(a);
-            try set(a, &node, "name", asset.mesh.group_names[i]);
+            node.* = .{ .name = asset.mesh.group_names[i] };
             if (animated_joints[i]) {
                 const trs = try jointTrs(matrix);
-                try set(a, &node, "translation", trs.translation);
-                try set(a, &node, "rotation", trs.rotation);
-                try set(a, &node, "scale", trs.scale);
-            } else {
-                try set(a, &node, "matrix", columnMajor(matrix));
-            }
-            var children = array(a);
-            for (skeleton.parents, 0..) |p, j| if (p != null and p.? == i) {
-                try append(a, &children, j + 1);
-            };
-            if (children.array.items.len != 0) try node.object.put(a, "children", children);
-            try nodes.array.append(node);
-            try append(a, &joints, i + 1);
-            if (parent == null) try append(a, &scene_nodes, i + 1);
+                node.translation = trs.translation;
+                node.rotation = trs.rotation;
+                node.scale = trs.scale;
+            } else node.matrix = columnMajor(matrix);
+            if (children[i].items.len != 0) node.children = children[i].items;
         }
         var skin = object(a);
-        try skin.object.put(a, "joints", joints);
+        try set(a, &skin, "joints", joints);
         if (skeleton.root) |root_joint| {
             if (root_joint >= skeleton.parents.len or skeleton.parents[root_joint] != null) return error.InvalidGltfSkin;
             for (skeleton.parents, 0..) |parent, i| if (parent == null and i != root_joint) return error.InvalidGltfSkin;
@@ -660,25 +727,22 @@ fn encodeAsset(backing: A, asset: Asset, implicit: bool, comptime pass: Pass, ou
         try skins.array.append(skin);
     } else {
         if (asset.mesh.weights.len != 0 or asset.mesh.group_names.len != 0) return error.MissingGltfSkin;
-        try nodes.array.append(mesh_node);
     }
     const animations = try encodeAnimations(&writer, asset);
     var targets = array(a);
     var target_names = array(a);
     var shape_contexts = array(a);
     var has_contexts = false;
-    // Morph scratch need not overlap position, normal or skin packing.
-    const rows = try temp.alloc(g.Vec3, if (asset.shapes.len == 0) 0 else n);
     for (asset.shapes) |shape| {
         try g.morph.validateRange(asset.mesh.positions.len, shape.first_vertex, shape.deltas.len);
 
-        gatherDeltas(rows, rendered.vertex_sources, shape.first_vertex orelse 0, shape.deltas);
+        var rows = MorphRows{ .sources = rendered.vertex_sources, .first = shape.first_vertex orelse 0, .deltas = shape.deltas };
         var target = object(a);
-        try set(a, &target, "POSITION", try writer.morph(rows, true));
+        try set(a, &target, "POSITION", try writer.morph(backing, rows, true));
         if (shape.normal_deltas) |delta| {
             if (delta.len != shape.deltas.len) return error.InvalidShapeSize;
-            gatherDeltas(rows, rendered.vertex_sources, shape.first_vertex orelse 0, delta);
-            try set(a, &target, "NORMAL", try writer.morph(rows, false));
+            rows.deltas = delta;
+            try set(a, &target, "NORMAL", try writer.morph(backing, rows, false));
         }
         try targets.array.append(target);
         try append(a, &target_names, shape.name);
@@ -718,7 +782,7 @@ fn encodeAsset(backing: A, asset: Asset, implicit: bool, comptime pass: Pass, ou
     const extras = .{
         .SCG_color_attribute = asset.color_attribute,
         .SCG_tangent_attribute = asset.tangent_attribute,
-        .SCG_attributes = if (rendered.attributes.len != 0) rendered.attributes else null,
+        .SCG_attributes = if (rendered.attributes.len != 0) AttributeLayers{ .layers = rendered.attributes, .order = if (rendered.remap != null) rendered.vertex_sources else null } else null,
         .targetNames = if (asset.shapes.len != 0) target_names else null,
         .SCG_shape_contexts = if (has_contexts) shape_contexts else null,
         .SCG_triangle_meta = meta,
@@ -1619,4 +1683,48 @@ test "indexed packing skips unused points and remaps repeated corners in first-u
     defer decoded.deinit();
     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 2, 1, 3 }, decoded.asset.mesh.corner_vertices);
     try std.testing.expectEqualSlices(g.Vec3, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 1, 1, 0 } }, decoded.asset.mesh.positions);
+}
+
+test "indexed skin preserves interleaved influences and permutes point layers with geometry" {
+    const a = std.testing.allocator;
+    var asset = fixture;
+    asset.mesh.corner_uvs = &.{};
+    asset.mesh.uv_coordinates = &.{};
+    asset.mesh.normal_coordinates = &.{ .{ 0, 0, 1 }, .{ 0, 0, 1 }, .{ 0, 0, 1 } };
+    asset.mesh.corner_vertices = &.{ 2, 0, 1 };
+    asset.mesh.attributes = &.{
+        fixture.mesh.attributes[0],
+        .{ .name = "labels", .domain = .point, .interpolation = .nearest, .data = .{ .integer = &.{ 5, 8, 13 } } },
+    };
+    asset.mesh.group_names = &.{ "root", "child" };
+    asset.skeleton = .{ .parents = &.{ null, 0 }, .rest_local = &.{ g.math.identity, g.math.identity }, .root = 0 };
+    var influences = [_]g.Influence{
+        .{ .vertex = 2, .group = 1, .weight = 0.25 },
+        .{ .vertex = 1, .group = 0, .weight = 1 },
+        .{ .vertex = 2, .group = 0, .weight = 0 },
+        .{ .vertex = 0, .group = 1, .weight = 1 },
+        .{ .vertex = 2, .group = 0, .weight = 0.75 },
+    };
+    asset.mesh.weights = &influences;
+    const bytes = try encodeIndexedGlb(a, asset);
+    defer a.free(bytes);
+    var decoded = try decode(a, bytes);
+    defer decoded.deinit();
+    const mesh = decoded.asset.mesh;
+    try std.testing.expectEqualSlices(i32, &.{ 13, 5, 8 }, mesh.attributes[1].data.integer);
+    try std.testing.expectEqual(asset.mesh.attributes[0].data.color4[2], mesh.attributes[0].data.color4[0]);
+    try std.testing.expectEqualSlices(g.Influence, &.{
+        .{ .vertex = 0, .group = 1, .weight = 0.25 },
+        .{ .vertex = 0, .group = 0, .weight = 0.75 },
+        .{ .vertex = 1, .group = 1, .weight = 1 },
+        .{ .vertex = 2, .group = 0, .weight = 1 },
+    }, mesh.weights);
+    influences[4].group = 1;
+    try std.testing.expectError(error.DuplicateInfluence, encodeIndexedGlb(a, asset));
+    influences[4].group = 0;
+    influences[4].weight = 0.25;
+    try std.testing.expectError(error.UnnormalizedGltfWeights, encodeIndexedGlb(a, asset));
+    influences[3].weight = 0;
+    influences[4].weight = 0.75;
+    try std.testing.expectError(error.UnweightedGltfVertex, encodeIndexedGlb(a, asset));
 }
